@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.1-experimental");
+WUPS_PLUGIN_VERSION("v1.3.2-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -135,6 +135,8 @@ static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
 static unsigned pendingFilter=0, appliedFilter=0;
 static bool filterPending=false;
+static bool foregroundOwned=false;
+static bool exitRequested=false;
 static const char* filterStatus="Stock / not applied";
 static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
@@ -301,11 +303,11 @@ void ConfigMenuClosedCallback()
 {
     if (!gApplyOnMenuClose)
     {
-        if(filterPending) { filterPending=false; applyScaler(pendingFilter); pendingFilter=appliedFilter; }
+        if(filterPending) { filterPending=false; if(foregroundOwned && !exitRequested) applyScaler(pendingFilter); pendingFilter=appliedFilter; }
         return;
     }
     filterPending=false;
-    if(!restoreScaler()) { gApplyOnMenuClose=false; return; }
+    if(!foregroundOwned || exitRequested || !restoreScaler()) { gApplyOnMenuClose=false; return; }
     pendingFilter=0;
 
     // One-shot: never repeat the launch on a subsequent menu close.
@@ -343,13 +345,37 @@ INITIALIZE_PLUGIN()
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
+// Match ScalerProbe: restore before surrendering foreground ownership.
+// Never access display registers from late application teardown.
+ON_APPLICATION_START()
+{
+    scalerActive=false; appliedFilter=0; pendingFilter=0; filterPending=false;
+    foregroundOwned=true; exitRequested=false;
+    filterStatus="Stock / not applied";
+}
+ON_ACQUIRED_FOREGROUND()
+{
+    foregroundOwned=true;
+}
+ON_APPLICATION_REQUESTS_EXIT()
+{
+    exitRequested=true;
+    filterPending=false;
+    if(foregroundOwned && scalerActive) restoreScaler();
+}
+ON_RELEASE_FOREGROUND()
+{
+    filterPending=false;
+    if(foregroundOwned && scalerActive) restoreScaler();
+    foregroundOwned=false;
+    pendingFilter=appliedFilter;
+}
 ON_APPLICATION_ENDS()
 {
-    restoreScaler();
-    pendingFilter=appliedFilter; filterPending=false;
+    foregroundOwned=false; exitRequested=true;
+    scalerActive=false; appliedFilter=0; pendingFilter=0; filterPending=false;
 }
-
 DEINITIALIZE_PLUGIN()
 {
-    restoreScaler();
+    // No MMIO during loader teardown.
 }
