@@ -2,7 +2,7 @@ name: Build Wii U Aroma Plugin
 
 on:
   push:
-    branches: [main, master, experiment/live-resolution-apply]
+    branches: [main, master, experiment/live-resolution-apply, experiment/hardware-scaler]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -34,7 +34,7 @@ jobs:
       - name: Upload WPS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QuickResolution-Plugin
+          name: QuickResolution-Plugin-${{ github.ref_name == 'experiment/hardware-scaler' && 'experimental' || 'standard' }}
           path: QuickResolution.wps
           if-no-files-found: error
           compression-level: 0
