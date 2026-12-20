@@ -78,7 +78,7 @@ static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
 
 // All profiles use the validated 8H/6V layout and identical phase offsets.
 static const char* profileName(unsigned profile) {
-    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline"};
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep"};
     return names[profile];
 }
 static double cubicWeight(double x,double B,double C) {
@@ -131,6 +131,53 @@ static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
 }
 
 
+static bool hybridTable(unsigned hybrid,uint32_t (&target)[3][9][4]) {
+    if(hybrid) {
+        const double mix[3][3]={{0.70,0.15,0.15},{0.50,0.20,0.30},{0.40,0.20,0.40}};
+        const double* m=mix[hybrid-1];
+        for(unsigned p=0;p<9;p++) {
+            double t=double(p)/16, w[6]{}, l[6]{}, sum=0;
+            const double pi=3.14159265358979323846;
+            for(unsigned j=0;j<6;j++) {
+                double x=double(j)-2-t;
+                l[j]=std::abs(x)<1e-10?1:std::abs(x)>=3?0:std::sin(pi*x)*std::sin(pi*x/3)/(pi*pi*x*x/3);
+                sum+=l[j];
+            }
+            int q[6]{}, total=0;
+            double n=t*t*(3-2*t);
+            for(unsigned j=0;j<6;j++) {
+                w[j]=m[0]*l[j]/sum+m[1]*cubicWeight(double(j)-2-t,0,0.5)+m[2]*(j==2?1-n:j==3?n:0);
+                int step=j==2||j==3?32:8;
+                q[j]=int(std::round(w[j]*4096/step))*step;
+                total+=q[j];
+            }
+            int residual=4096-total;
+            if(p==8) { if(residual%16) return false; q[0]+=residual/2; q[5]+=residual/2; }
+            else q[0]+=residual;
+            total=0;
+            for(unsigned j=0;j<6;j++) {
+                bool center=j==2||j==3;
+                if(center?(q[j]<0||q[j]>8160||q[j]%32):(q[j]<-2048||q[j]>2040||q[j]%8)) return false;
+                if(p==8 && q[j]!=q[5-j]) return false;
+                total+=q[j];
+            }
+            if(total!=4096) return false;
+            for(unsigned b=0;b<2;b++) for(unsigned k=0;k<3;k++) target[b][p][k]=(uint32_t(q[2*k])&0x3fff)|((uint32_t(q[2*k+1])&0x3fff)<<16);
+        }
+    }
+ return true;
+}
+static uint32_t wideAux[9][2]{};
+static bool auxDirty=false, nearestActive=false;
+static bool restoreAux() {
+ if(!auxDirty) return true;
+ if(rd(TAP)!=0x705 || rd(EN)!=0) return false;
+ bool ok=true;
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) ok=putField(0x30000u|(p<<8)|k,wideAux[p][k],0x80008000u)&&ok;
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) { uint32_t v=0; ok=readWord(0x30000u|(p<<8)|k,v)&&v==wideAux[p][k]&&ok; }
+ if(ok) auxDirty=false;
+ return ok;
+}
 static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
 static bool recoveryFailed=false;
@@ -145,12 +192,19 @@ static bool geometryOK() {
 }
 static bool restoreScaler() {
  if(recoveryFailed) return false;
+ if(nearestActive) {
+ if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
+ wr(H,0); wr(V,0x01000000u);
+ if(rd(H)!=0 || rd(V)!=0x01000000u) { recoveryFailed=true; return false; }
+ nearestActive=false; scalerActive=false; appliedFilter=0; filterStatus="Stock verified"; return true;
+ }
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
   filterStatus="Display changed - reboot before further tests"; return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
+ if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux restore failed - reboot"; return false; }
  wr(TAP,0x303); wr(HP0,0x2D400); wr(HP1,0x2D400); wr(VP0,0x2D400);
  bool ok=rd(TAP)==0x303;
  for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<(b==2?4u:3u);k++)
@@ -166,10 +220,17 @@ static bool restoreScaler() {
 }
 static bool applyScaler(unsigned filter) {
  if(!restoreScaler()) return false;
+ if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
- if(filter>5 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ if(filter>10 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ if(filter==10) {
+ wr(H,1); wr(V,0x01000001u);
+ if(rd(H)!=1 || rd(V)!=0x01000001u) { wr(H,0); wr(V,0x01000000u); recoveryFailed=rd(H)!=0||rd(V)!=0x01000000u; return false; }
+ nearestActive=true; scalerActive=true; appliedFilter=filter; filterStatus="Nearest"; return true;
+ }
  uint32_t target[3][9][4]{};
- for(unsigned b=0;b<3;b++) if(!profileTable(b<2?6:8,filter-1,target[b])) return false;
+ for(unsigned b=0;b<3;b++) if(!profileTable(b<2?6:8,filter>=6?0:filter-1,target[b])) return false;
+ if((filter==6||filter==7) && !hybridTable(filter==6?2:3,target)) return false;
  savedIndex=rd(CI); bool ok=snapshot(stock,stockNext); wr(CI,savedIndex);
  if(!ok || rd(CI)!=savedIndex || stock[0][0][0]!=0x10000000u || stock[2][0][0]!=0x10000000u || stock[0][8][1]!=0x3f000900u || stock[2][8][1]!=0x3f000900u) { filterStatus="Stock capture refused"; return false; }
  wr(EN,0); if(rd(EN)!=0) { filterStatus="Disable failed - reboot"; return false; }
@@ -179,9 +240,40 @@ static bool applyScaler(unsigned filter) {
  uint32_t now[4][9][4]{}, next[4][9][4]{};
  ok=snapshot(now,next)&&ok;
  for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=target[b][p][b<2&&k==3?2:k]) ok=false;
+ if(filter>=6 && ok) {
+ unsigned bank3=filter==8?2:3;
+    uint32_t aux[9][2]{};
+    for(unsigned p=0;p<9;p++) {
+        double t=double(p)/16.0;
+        int a=0,d=0,c=int(p*256);
+        if(bank3==2) {
+            a=int(std::round(cubicWeight(1+t,0,0.5)*512))*8;
+            d=int(std::round(cubicWeight(2-t,0,0.5)*512))*8;
+            c=int(std::round(cubicWeight(1-t,0,0.5)*128))*32;
+            // Ensure outer sum is divisible by central quantization.
+            if(p==8) { a=-256; d=-256; c=2304; }
+            else d-=((a+d)%32+32)%32;
+        } else if(bank3==3) c=int(std::round(t*t*(3-2*t)*128))*32;
+        int b=4096-a-c-d;
+        if(a< -2048 || a>2040 || d< -2048 || d>2040 || b<0 || b>8160 || c<0 || c>8160 || b%32 || c%32) ok=false;
+        aux[p][0]=(uint32_t(a)&0x3fff)|(uint32_t(b)<<16);
+        aux[p][1]=uint32_t(c)|((uint32_t(d)&0x3fff)<<16);
+    }
+
+ if(ok) {
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) wideAux[p][k]=now[3][p][k];
+ auxDirty=true;
+ for(unsigned p=0;p<9&&ok;p++) for(unsigned k=0;k<2&&ok;k++) ok=putField(0x30000u|(p<<8)|k,aux[p][k],0x80008000u);
+ uint32_t check[4][9][4]{},cn[4][9][4]{};
+ ok=snapshot(check,cn)&&ok;
+ for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(check[b][p][k]!=now[b][p][k]) ok=false;
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) if(check[3][p][k]!=aux[p][k]) ok=false;
+ }
+ }
  wr(CI,savedIndex); ok=ok&&rd(CI)==savedIndex;
  // On failure restore in stock mode before enabling scanout.
  if(!ok) {
+  if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux recovery failed - reboot"; return false; }
   wr(TAP,0x303); wr(HP0,0x2D400); wr(HP1,0x2D400); wr(VP0,0x2D400);
   bool recovered=rd(TAP)==0x303;
   for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<(b==2?4u:3u);k++) recovered=putField((b<<16)|(p<<8)|k,stock[b][p][k],0x80008000u)&&recovered;
@@ -196,8 +288,8 @@ static bool applyScaler(unsigned filter) {
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
  return rd(EN)==1;
 }
-constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"}};
-void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=5) { pendingFilter=value; filterPending=true; } }
+constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"}};
+void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) { pendingFilter=value; filterPending=true; } }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
