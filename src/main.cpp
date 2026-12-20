@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.5-experimental");
+WUPS_PLUGIN_VERSION("v1.3.6-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -359,6 +359,15 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 
     // Stage the request only. Let Aroma close and save its configuration
     // before changing the live output or requesting a title relaunch.
+    // Restore while the configuration menu is still open, not during
+    // the visible AVM transition. Keep the desired filter for the next title.
+    if(exitRequested || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+       (!foregroundOwned || !restoreScaler()))) {
+        gApplyOnMenuClose=false;
+        gRelaunchTitleId=0;
+        filterStatus="Resolution blocked: unsafe scaler state - reboot";
+        return;
+    }
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
 }
@@ -466,7 +475,7 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     foregroundOwned=true;
-    if(!exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+    if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
