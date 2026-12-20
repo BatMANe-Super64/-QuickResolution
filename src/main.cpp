@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.3-experimental");
+WUPS_PLUGIN_VERSION("v1.3.4-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -401,8 +401,17 @@ void ConfigMenuClosedCallback()
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
+    if(filterPending) desiredFilter=pendingFilter;
     filterPending=false;
-    if(!foregroundOwned || exitRequested || !restoreScaler()) { gApplyOnMenuClose=false; return; }
+    // Resolution switching does not require scaler foreground ownership
+    // when no custom hardware state needs restoration.
+    if(exitRequested || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+       (!foregroundOwned || !restoreScaler()))) {
+        gApplyOnMenuClose=false;
+        gRelaunchTitleId=0;
+        filterStatus="Resolution blocked: unsafe scaler state - reboot";
+        return;
+    }
     pendingFilter=desiredFilter;
 
     // One-shot: never repeat the launch on a subsequent menu close.
@@ -412,6 +421,7 @@ void ConfigMenuClosedCallback()
 
     if (!SetResolution(static_cast<uint32_t>(gPendingResolution)))
     {
+        filterStatus="Resolution apply failed (AVM)";
         return;
     }
 
