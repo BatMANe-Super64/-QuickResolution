@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.4-experimental");
+WUPS_PLUGIN_VERSION("v1.3.5-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -419,8 +419,12 @@ void ConfigMenuClosedCallback()
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
+    // Suppress scaler reapplication on the outgoing title, including
+    // foreground notifications delivered during the AVM mode switch.
+    exitRequested=true;
     if (!SetResolution(static_cast<uint32_t>(gPendingResolution)))
     {
+        exitRequested=false;
         filterStatus="Resolution apply failed (AVM)";
         return;
     }
