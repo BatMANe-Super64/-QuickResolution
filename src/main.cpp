@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.6-experimental");
+WUPS_PLUGIN_VERSION("v1.3.7-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -357,19 +357,15 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
         return;
     }
 
-    // Stage the request only. Let Aroma close and save its configuration
-    // before changing the live output or requesting a title relaunch.
-    // Restore while the configuration menu is still open, not during
-    // the visible AVM transition. Keep the desired filter for the next title.
+    // Suppress outgoing reapplication before restoring any custom state.
+    gRelaunchTitleId = OSGetTitleID();
+    gApplyOnMenuClose = true;
     if(exitRequested || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
-       (!foregroundOwned || !restoreScaler()))) {
+       (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
         filterStatus="Resolution blocked: unsafe scaler state - reboot";
-        return;
     }
-    gRelaunchTitleId = OSGetTitleID();
-    gApplyOnMenuClose = true;
 }
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle)
@@ -415,7 +411,7 @@ void ConfigMenuClosedCallback()
     // Resolution switching does not require scaler foreground ownership
     // when no custom hardware state needs restoration.
     if(exitRequested || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
-       (!foregroundOwned || !restoreScaler()))) {
+       (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
         filterStatus="Resolution blocked: unsafe scaler state - reboot";
@@ -424,13 +420,11 @@ void ConfigMenuClosedCallback()
     pendingFilter=desiredFilter;
 
     // One-shot: never repeat the launch on a subsequent menu close.
+    exitRequested=true;
     gApplyOnMenuClose = false;
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
-    // Suppress scaler reapplication on the outgoing title, including
-    // foreground notifications delivered during the AVM mode switch.
-    exitRequested=true;
     if (!SetResolution(static_cast<uint32_t>(gPendingResolution)))
     {
         exitRequested=false;
