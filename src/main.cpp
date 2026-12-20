@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.2-experimental");
+WUPS_PLUGIN_VERSION("v1.3.3-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -133,6 +133,8 @@ static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
 
 static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
+static bool recoveryFailed=false;
+static unsigned desiredFilter=0;
 static unsigned pendingFilter=0, appliedFilter=0;
 static bool filterPending=false;
 static bool foregroundOwned=false;
@@ -142,6 +144,7 @@ static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
 static bool restoreScaler() {
+ if(recoveryFailed) return false;
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
@@ -186,6 +189,7 @@ static bool applyScaler(unsigned filter) {
   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=stock[b][p][k]||next[b][p][k]!=stockNext[b][p][k]) recovered=false;
   wr(CI,savedIndex); recovered=recovered&&rd(CI)==savedIndex&&rd(HP0)==0x2D400&&rd(HP1)==0x2D400&&rd(VP0)==0x2D400;
   if(recovered) wr(EN,1);
+  recoveryFailed=!recovered||rd(EN)!=1;
   filterStatus=recovered&&rd(EN)==1?"Candidate rejected - stock restored":"Recovery failed - reboot"; return false;
  }
  wr(EN,1); scalerActive=true; appliedFilter=filter;
@@ -275,7 +279,6 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
-        root.add(WUPSConfigItemStub::Create("After Apply, close Aroma menu to restart"));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
             std::optional<const std::string>("resolution"),
@@ -303,12 +306,12 @@ void ConfigMenuClosedCallback()
 {
     if (!gApplyOnMenuClose)
     {
-        if(filterPending) { filterPending=false; if(foregroundOwned && !exitRequested) applyScaler(pendingFilter); pendingFilter=appliedFilter; }
+        if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
     filterPending=false;
     if(!foregroundOwned || exitRequested || !restoreScaler()) { gApplyOnMenuClose=false; return; }
-    pendingFilter=0;
+    pendingFilter=desiredFilter;
 
     // One-shot: never repeat the launch on a subsequent menu close.
     gApplyOnMenuClose = false;
@@ -349,31 +352,34 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
-    scalerActive=false; appliedFilter=0; pendingFilter=0; filterPending=false;
-    foregroundOwned=true; exitRequested=false;
+    if(scalerActive) recoveryFailed=true;
+    appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
+    foregroundOwned=false; exitRequested=false;
     filterStatus="Stock / not applied";
 }
 ON_ACQUIRED_FOREGROUND()
 {
     foregroundOwned=true;
+    if(!exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
     exitRequested=true;
     filterPending=false;
-    if(foregroundOwned && scalerActive) restoreScaler();
+    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
 }
 ON_RELEASE_FOREGROUND()
 {
     filterPending=false;
-    if(foregroundOwned && scalerActive) restoreScaler();
+    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
     foregroundOwned=false;
-    pendingFilter=appliedFilter;
+    pendingFilter=desiredFilter;
 }
 ON_APPLICATION_ENDS()
 {
     foregroundOwned=false; exitRequested=true;
-    scalerActive=false; appliedFilter=0; pendingFilter=0; filterPending=false;
+    if(scalerActive) recoveryFailed=true;
+    appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
 }
 DEINITIALIZE_PLUGIN()
 {
