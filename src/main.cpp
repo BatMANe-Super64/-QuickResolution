@@ -20,9 +20,10 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.22-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.23-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
+WUPS_USE_STORAGE("quickresolution");
 
 namespace
 {
@@ -307,7 +308,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static unsigned colourChecks=0;
  static OSTime colourNextCheck=0;
  static bool colourSavePending=false;
- static void armColourChecks(){colourChecks=12;colourNextCheck=OSGetTime()+OSMillisecondsToTicks(1500);}
+ static void armColourChecks(){colourChecks=30;colourNextCheck=OSGetTime()+OSMillisecondsToTicks(500);}
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
@@ -692,6 +693,7 @@ ON_APPLICATION_START()
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
     colourMenuOpen=false;colourChecks=0;
     foregroundOwned=false; exitRequested=false;
+    armColourChecks();
     filterStatus="Stock / not applied";
 }
 ON_ACQUIRED_FOREGROUND()
@@ -747,10 +749,11 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
+   foregroundOwned=true;
    --colourChecks;
-   colourNextCheck=OSGetTime()+OSMillisecondsToTicks(1000);
+   colourNextCheck=OSGetTime()+OSMillisecondsToTicks(500);
    bool current=colourActive&&!colourFault;
    if(current&&matrixActive) current=matrixMatch(matrixCurrent);
    if(current&&lutActive){
@@ -758,7 +761,7 @@ DEINITIALIZE_PLUGIN()
      for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) current=false;
    }
    if(current) return;
-   if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
-   applyColour(desiredColour);
+   if(colourActive||colourFault){if(!recoverColourAtForeground()){colourStatus="Colour: waiting for verified stock";return;}}
+   if(applyColour(desiredColour)) colourQueued=false;
  }
  WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
