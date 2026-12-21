@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.8-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.9-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -301,15 +301,16 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourTransfer(uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
    uint32_t saved[5]; for(unsigned i=0;i<5;i++) saved[i]=rd(lut(regs[i]));
-   if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) return false;
-   if(rd(lut(0x1930))!=0x10101u) return false;
+   if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) {colourStatus="Colour: selector snapshot refused";return false;}
+   if(rd(lut(0x1930))!=0x10101u) {colourStatus="Colour: TV LUT control mismatch";return false;}
    auto set=[](unsigned r,uint32_t v){wr(lut(r),v);return rd(lut(r))==v;};
    bool ok=set(0x1920,0)&&set(0x1926,0)&&set(0x1921,1)&&set(0x1922,0);
+   if(!ok) colourStatus="Colour: selector setup failed";
    if(write&&ok) ok=set(0x1927,63);
    if(ok) for(unsigned i=0;i<384;i++) {
      if(write) wr(lut(0x1924),data[i]); else data[i]=rd(lut(0x1924));
    }
-   ok=(rd(lut(0x1922))==0)&&ok;
+   if(rd(lut(0x1922))!=0) {colourStatus="Colour: LUT index did not wrap";ok=false;}
    for(unsigned i=0;i<5;i++) ok=set(regs[i],saved[i])&&ok;
    return ok;
  }
@@ -330,9 +331,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool applyColour(unsigned p) {
    if(colourFault||!restoreColour()) return false;
    if(!p) return true;
-   if(p>5) return false;
+   if(p>7) return false;
    uint32_t check[384]{}, target[384]{};
-   if(!colourTransfer(colourStock,false)||!colourTransfer(check,false)||!colourEqual(check,colourStock)) return false;
+   if(!colourTransfer(colourStock,false)||!colourTransfer(check,false)) return false;
+   if(!colourEqual(check,colourStock)) {colourStatus="Colour: capture mismatch";return false;}
    for(unsigned i=0;i<384;i++) {
      unsigned j=i/3;
      uint32_t expected=((j==127?448u:512u)<<16)|(j*512u);
@@ -344,11 +346,14 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==1) y=std::pow(x,0.85);
      if(p==2) y=std::pow(x,1.15);
      if(p==3) y=x+0.20*x*(1-x)*(2*x-1);
+     if(p==6) y=x*x*(3-2*x);
      if(p==4||p==5) y=x+(p==4?0.30:0.55)*x*(1-x)*(1.5-x);
      q[i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&q[i]<q[i-1]) return false;
    }
    for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[i+1]-q[i])<<16)|q[i];
+   // Descending staircase with zero delta avoids assuming signed slope support.
+   if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
    bool ok=colourTransfer(target,true)&&colourTransfer(check,false)&&colourEqual(check,target);
    if(!ok) {
      bool recovered=colourTransfer(colourStock,true)&&colourTransfer(check,false)&&colourEqual(check,colourStock);
@@ -357,8 +362,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
    colourActive=true; colourStatus="Colour: experimental TV LUT verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=5){pendingColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=7){pendingColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
@@ -474,7 +479,7 @@ void ConfigMenuClosedCallback()
 {
     if (!gApplyOnMenuClose)
     {
-        if(colourPending) { colourPending=false; if(foregroundOwned&&!exitRequested) applyColour(pendingColour); }
+        if(colourPending) { colourPending=false; if(foregroundOwned&&!exitRequested) applyColour(pendingColour); else colourStatus="Colour: foreground unavailable"; }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
