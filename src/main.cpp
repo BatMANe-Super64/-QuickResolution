@@ -18,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.16-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.17-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -368,13 +368,14 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    }
    colourStatus="Colour: both matrices verified";return true;
  }
+ static unsigned activeLutBanks=2;
  static bool rollbackColour() {
    uint32_t check[384]{};
    bool ok=true;
-   for(unsigned b=0;b<2;b++) { bool wrote=colourTransfer(b,colourStock[b],true); ok=wrote&&ok; }
-   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,colourStock[b]); ok=verified&&ok; }
+   for(unsigned b=0;b<activeLutBanks;b++) { bool wrote=colourTransfer(b,colourStock[b],true); ok=wrote&&ok; }
+   for(unsigned b=0;b<activeLutBanks;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,colourStock[b]); ok=verified&&ok; }
    lutActive=!ok; colourActive=matrixActive||lutActive; colourFault=!ok;
-   colourStatus=ok?"Colour: both stock verified":"Colour recovery failed - reboot";
+   colourStatus=ok?"Colour: stock verified":"Colour recovery failed - reboot";
    return ok;
  }
  static bool restoreColour() {
@@ -382,12 +383,12 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    if(colourFault) return false;
    if(matrixActive) {
      if(!matrixMatch(matrixCurrent)){colourFault=true;colourStatus="Matrix changed externally - reboot";return false;}
-     if(lutActive) { uint32_t check[384]{}; for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)){colourFault=true;colourStatus="LUT changed externally - reboot";return false;} }
+     if(lutActive) { uint32_t check[384]{}; for(unsigned b=0;b<activeLutBanks;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)){colourFault=true;colourStatus="LUT changed externally - reboot";return false;} }
      if(!restoreMatrix()) return false;
      if(!lutActive) return true;
    }
    uint32_t check[384]{};
-   for(unsigned b=0;b<2;b++) {
+   for(unsigned b=0;b<activeLutBanks;b++) {
      if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) {
        colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
      }
@@ -397,10 +398,11 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool applyColour(unsigned p) {
    if(colourFault||!restoreColour()) return false;
    if(!p) return true;
-   if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
+   if(p==15) return applyMatrix(p);
+   activeLutBanks=(p>=18 && p<=21)?1:2;
    if(p>21) return false;
    uint32_t check[384]{}, target[384]{};
-   for(unsigned b=0;b<2;b++) {
+   for(unsigned b=0;b<activeLutBanks;b++) {
      if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
      if(!colourEqual(check,colourStock[b])) {colourStatus="Colour: capture mismatch";return false;}
      for(unsigned i=0;i<384;i++) {
@@ -418,7 +420,12 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==2) y=std::pow(x,1.15);
      if(p==3) y=x+0.20*x*(1-x)*(2*x-1);
      if(p==6) y=x*x*(3-2*x);
-     if(p==21) y=x+0.65*x*(1-x)*(2*x-1);
+     // TV-only colour-definition curves, derived from validated balanced contrast.
+     // Preserve black, middle grey, white, and neutral RGB equality.
+     if(p>=18 && p<=21) {
+       const double strength=p==18?-0.35:p==19?0.35:p==20?0.85:0.65;
+       y=x+strength*x*(1-x)*(2*x-1);
+     }
      if(p==4||p==5) y=x+(p==4?0.30:0.55)*x*(1-x)*(1.5-x);
      if(p>=8 && p<=11) {
        static constexpr double shadow[4][3]={{0.65,0.25,-0.85},{-0.85,0.15,0.75},{0.45,-0.55,0.65},{-0.85,0.55,0.75}};
@@ -436,20 +443,19 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    // Descending staircase with zero delta avoids assuming signed slope support.
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
    if((p==16||p==17)&&!applyMatrix(15)) return false;
-   if(p==21&&!applyMatrix(19)) return false;
    lutActive=true;
    bool ok=true;
-   for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target,true);
-   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target); ok=verified&&ok; }
+   for(unsigned b=0;b<activeLutBanks&&ok;b++) ok=colourTransfer(b,target,true);
+   for(unsigned b=0;b<activeLutBanks;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target); ok=verified&&ok; }
    if(!ok) {
      bool recovered=rollbackColour();
      if(matrixActive) {bool m=restoreMatrix(); recovered=m&&recovered; colourFault=!recovered;}
      colourStatus=recovered?"Colour rejected - both stock restored":"Colour recovery failed - reboot"; return false;
    }
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
-   colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
+   colourActive=true; colourStatus=activeLutBanks==1?"Colour: TV LUT verified":"Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"}};
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Tone (TV LUT)"},{19,"Vivid Natural (TV LUT)"},{20,"Technicolor (TV LUT)"},{21,"Vivid Sharp (TV LUT)"}};
  void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
@@ -537,7 +543,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV LUT profiles marked)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
