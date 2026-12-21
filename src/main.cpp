@@ -18,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.16-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.19-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -324,7 +324,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool matrixActive=false, lutActive=false;
  static uint32_t matrixCurrent[2][13]{};
  static constexpr uint32_t matrixStock[2][13]={{0},{1,0x7020,0x80009A20,0x8000F5C0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0x8000E640,0x8000A9A0,0x7020,0x02000000}};
- static constexpr uint32_t matrixMono[2][13]={{1,0x5560,0x5540,0x5560,0,0x5560,0x5540,0x5560,0,0x5560,0x5540,0x5560,0},{1,0,0,0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0,0,0,0x02000000}};
+ static constexpr uint32_t matrixMono[2][13]={{1,0x5560,0x5540,0x5560,0x86000000,0x5560,0x5540,0x5560,0x86000000,0x5560,0x5540,0x5560,0x86000000},{1,0,0,0,0x02000000,0x4920,0x4900,0x4920,0x86898000,0,0,0,0x02000000}};
  static constexpr unsigned matrixChroma[]={1,2,3,9,10,11};
  static uintptr_t matrixAddr(unsigned b,unsigned i){return lut(0x18E0+b*0x200+i);}
  static bool matrixMatch(const uint32_t (&want)[2][13]){
@@ -335,7 +335,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool restoreMatrix(){
    wr(matrixAddr(0,0),0);
    for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),0);
-   for(unsigned i:matrixChroma) wr(matrixAddr(1,i),matrixStock[1][i]);
+   for(unsigned i=1;i<13;i++) if(rd(matrixAddr(1,i))!=matrixStock[1][i]) wr(matrixAddr(1,i),matrixStock[1][i]);
    bool ok=matrixMatch(matrixStock);
    matrixActive=!ok;colourActive=matrixActive||lutActive;colourFault=!ok;
    colourStatus=ok?"Colour: both matrices stock verified":"Matrix recovery failed - reboot";
@@ -349,18 +349,29 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
    if(p>=18 && p<=20){
      const double sat=p==18?0.65:p==19?1.15:1.30;
+     // Preserve original GamePad luminance for saturation profiles.
+     for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
        unsigned i=1+4*row+c;
-       double v=sat*(row==c?1.0:0.0)+(1.0-sat)/3.0;
+       double v=sat*(row==c?1.0:0.0)+(1.0-sat)*double(matrixMono[0][1+c])/65536.0;
        int q=int(std::round(v*2048.0))*32;
        matrixCurrent[0][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
+     }
+     // Quantize off-diagonal terms first, then enforce unity row sum.
+     for(unsigned row=0;row<3;row++){
+       int sum=0;
+       for(unsigned c=0;c<3;c++) if(c!=row){
+         uint32_t raw=matrixCurrent[0][1+4*row+c];
+         sum+=int(raw&0xffffu)-(raw&0x80000000u?65536:0);
+       }
+       matrixCurrent[0][1+5*row]=uint32_t(65536-sum);
      }
      for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
    }
    matrixActive=true;colourActive=true;
    for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),matrixCurrent[0][i]);
    wr(matrixAddr(0,0),1);
-   for(unsigned i:matrixChroma) wr(matrixAddr(1,i),matrixCurrent[1][i]);
+   for(unsigned i=1;i<13;i++) if(matrixCurrent[1][i]!=matrixStock[1][i]) wr(matrixAddr(1,i),matrixCurrent[1][i]);
    if(!matrixMatch(matrixCurrent)){
      bool ok=restoreMatrix();
      if(ok) colourStatus="Matrix rejected - stock verified";
