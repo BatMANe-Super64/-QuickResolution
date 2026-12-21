@@ -18,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.11-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.12-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -343,7 +343,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool applyColour(unsigned p) {
    if(colourFault||!restoreColour()) return false;
    if(!p) return true;
-   if(p>7) return false;
+   if(p>11) return false;
    uint32_t check[384]{}, target[384]{};
    for(unsigned b=0;b<2;b++) {
      if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
@@ -354,7 +354,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
        if(colourStock[b][i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
      }
    }
-   unsigned q[129]{};
+   unsigned q[3][129]{};
+   // Experimental RGB slot order; verify with a primary-colour test on both outputs.
+   for(unsigned c=0;c<3;c++) {
    for(unsigned i=0;i<=128;i++) {
      double x=double(i)/128.0,y=x;
      if(p==1) y=std::pow(x,0.85);
@@ -362,10 +364,20 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==3) y=x+0.20*x*(1-x)*(2*x-1);
      if(p==6) y=x*x*(3-2*x);
      if(p==4||p==5) y=x+(p==4?0.30:0.55)*x*(1-x)*(1.5-x);
-     q[i]=unsigned(std::round(y*1023.0))*64u;
-     if(i&&q[i]<q[i-1]) return false;
+     if(p>=8) {
+       // Endpoint-preserving split-tone curves, in presumed RGB slot order.
+       static constexpr double shadow[4][3]={{0.10,0.02,-0.16},{-0.14,0.04,0.15},{0.08,-0.06,0.10},{-0.20,0.12,0.18}};
+       static constexpr double light[4][3]={{0.22,0.08,-0.20},{-0.12,0.05,0.16},{0.12,0.03,0.08},{0.24,0.02,-0.18}};
+       double k=shadow[p-8][c]*(1-x)+light[p-8][c]*x;
+       y=x+x*(1-x)*k;
+       if(p==10) y+=0.08*x*(1-x)*(1-2*x);
+     }
+     if(!(y>=0.0 && y<=1.0)) return false;
+     q[c][i]=unsigned(std::round(y*1023.0))*64u;
+     if(i&&q[c][i]<q[c][i-1]) return false;
    }
-   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[i+1]-q[i])<<16)|q[i];
+   }
+   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
    // Descending staircase with zero delta avoids assuming signed slope support.
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
    bool ok=true;
@@ -378,8 +390,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=7){pendingColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=11){pendingColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
