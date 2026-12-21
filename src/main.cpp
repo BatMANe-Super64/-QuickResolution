@@ -18,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.13-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.14-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -320,6 +320,41 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) if(a[i]!=b[i]) return false;
    return true;
  }
+ // Silver Screen: independently validated TV and DRC matrix configurations.
+ static bool matrixActive=false;
+ static constexpr uint32_t matrixStock[2][13]={{0},{1,0x7020,0x80009A20,0x8000F5C0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0x8000E640,0x8000A9A0,0x7020,0x02000000}};
+ static constexpr uint32_t matrixMono[2][13]={{1,0x5560,0x5540,0x5560,0,0x5560,0x5540,0x5560,0,0x5560,0x5540,0x5560,0},{1,0,0,0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0,0,0,0x02000000}};
+ static constexpr unsigned matrixChroma[]={1,2,3,9,10,11};
+ static uintptr_t matrixAddr(unsigned b,unsigned i){return lut(0x18E0+b*0x200+i);}
+ static bool matrixMatch(const uint32_t (&want)[2][13]){
+   bool ok=true;
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) ok=(rd(matrixAddr(b,i))==want[b][i])&&ok;
+   return ok;
+ }
+ static bool restoreMatrix(){
+   wr(matrixAddr(0,0),0);
+   for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),0);
+   for(unsigned i:matrixChroma) wr(matrixAddr(1,i),matrixStock[1][i]);
+   bool ok=matrixMatch(matrixStock);
+   matrixActive=!ok;colourActive=!ok;colourFault=!ok;
+   colourStatus=ok?"Colour: both matrices stock verified":"Matrix recovery failed - reboot";
+   return ok;
+ }
+ static bool applyMatrix(){
+   if(rd(lut(0x1850))!=0||rd(lut(0x1A50))!=1||!matrixMatch(matrixStock)||!matrixMatch(matrixStock)){
+     colourStatus="Matrix: stock guard refused";return false;
+   }
+   matrixActive=true;colourActive=true;
+   for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),matrixMono[0][i]);
+   wr(matrixAddr(0,0),1);
+   for(unsigned i:matrixChroma) wr(matrixAddr(1,i),0);
+   if(!matrixMatch(matrixMono)){
+     bool ok=restoreMatrix();
+     if(ok) colourStatus="Matrix rejected - stock verified";
+     return false;
+   }
+   colourStatus="Silver Screen: both matrices verified";return true;
+ }
  static bool rollbackColour() {
    uint32_t check[384]{};
    bool ok=true;
@@ -332,6 +367,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool restoreColour() {
    if(!colourActive) return !colourFault;
    if(colourFault) return false;
+   if(matrixActive) {
+     if(!matrixMatch(matrixMono)){colourFault=true;colourStatus="Matrix changed externally - reboot";return false;}
+     return restoreMatrix();
+   }
    uint32_t check[384]{};
    for(unsigned b=0;b<2;b++) {
      if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) {
@@ -343,6 +382,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool applyColour(unsigned p) {
    if(colourFault||!restoreColour()) return false;
    if(!p) return true;
+   if(p==15) return applyMatrix();
    if(p>14) return false;
    uint32_t check[384]{}, target[384]{};
    for(unsigned b=0;b<2;b++) {
@@ -388,8 +428,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=14){pendingColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=15){pendingColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
