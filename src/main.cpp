@@ -18,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.19-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.20-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -299,6 +299,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourActive=false, colourFault=false, colourPending=false;
  static bool colourQueued=false;
  static unsigned pendingColour=0;
+ static unsigned desiredColour=0;
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
@@ -405,6 +406,23 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    }
    return rollbackColour();
  }
+ // A title transition may reset hardware before our release callback.
+ // Clear stale ownership only after positively identifying stock hardware.
+ static bool recoverColourAtForeground(){
+   if(!colourFault && !colourActive) return true;
+   if(rd(lut(0x1850))!=0 || rd(lut(0x1A50))!=1 || !matrixMatch(matrixStock)) return false;
+   uint32_t check[384]{};
+   for(unsigned b=0;b<2;b++){
+     if(!colourTransfer(b,check,false)) return false;
+     for(unsigned i=0;i<384;i++){
+       unsigned j=i/3;
+       if(check[i]!=(((j==127?448u:512u)<<16)|(j*512u))) return false;
+     }
+   }
+   matrixActive=false;lutActive=false;colourActive=false;colourFault=false;
+   colourStatus="Colour: stock reset verified";
+   return true;
+ }
  static bool applyColour(unsigned p) {
    if(colourFault||!restoreColour()) return false;
    if(!p) return true;
@@ -461,7 +479,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
  constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;colourPending=true;} }
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
@@ -579,7 +597,7 @@ void ConfigMenuClosedCallback()
     {
         if(colourPending) {
             colourPending=false;
-            if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { colourQueued=false; applyColour(pendingColour); }
+            if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { if(colourFault) recoverColourAtForeground(); colourQueued=false; applyColour(pendingColour); }
             else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
@@ -643,7 +661,7 @@ INITIALIZE_PLUGIN()
 ON_APPLICATION_START()
 {
     if(colourActive) colourFault=true;
-    pendingColour=0; colourPending=false; colourQueued=false;
+    pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
     foregroundOwned=false; exitRequested=false;
@@ -652,6 +670,7 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     foregroundOwned=true;
+    if(colourFault) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
@@ -659,7 +678,7 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
-    colourQueued=false; colourPending=false; pendingColour=0;
+    colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
     filterPending=false;
@@ -667,7 +686,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
-    if(!colourQueued && !colourPending) pendingColour=0;
+    if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
