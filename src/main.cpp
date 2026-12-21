@@ -18,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.20-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.21-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -424,7 +424,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    return true;
  }
  static bool applyColour(unsigned p) {
-   if(colourFault||!restoreColour()) return false;
+   if(colourFault || (colourActive && !restoreColour())) {
+     if(!recoverColourAtForeground()){colourStatus="Colour: reset not stock - retry in foreground";return false;}
+   }
    if(!p) return true;
    if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
    if(p>21) return false;
@@ -595,6 +597,8 @@ void ConfigMenuClosedCallback()
 {
     if (!gApplyOnMenuClose)
     {
+        // HOME may resume without a fresh application-start callback.
+        if(ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {foregroundOwned=true;exitRequested=false;}
         if(colourPending) {
             colourPending=false;
             if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { if(colourFault) recoverColourAtForeground(); colourQueued=false; applyColour(pendingColour); }
@@ -661,6 +665,7 @@ INITIALIZE_PLUGIN()
 ON_APPLICATION_START()
 {
     if(colourActive) colourFault=true;
+    colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
@@ -670,7 +675,8 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     foregroundOwned=true;
-    if(colourFault) recoverColourAtForeground();
+    exitRequested=false;
+    if(colourFault || colourActive) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
@@ -696,7 +702,8 @@ ON_RELEASE_FOREGROUND()
 ON_APPLICATION_ENDS()
 {
     if(colourActive) colourFault=true;
-    pendingColour=0; colourPending=false; colourQueued=false;
+    pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
+    colourStatus="Colour: awaiting foreground verification";
     foregroundOwned=false; exitRequested=true;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
