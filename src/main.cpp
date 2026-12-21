@@ -8,6 +8,7 @@
 #include <wups/config_api.h>
 #include <sysapp/launch.h>
 #include <coreinit/title.h>
+#include <proc_ui/procui.h>
 
 #include <cmath>
 #include <cstdint>
@@ -17,7 +18,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.10-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.11-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -294,18 +295,18 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
 
  // Independent TV PWL experiment. No scaler register writes.
  static constexpr uintptr_t lut(unsigned r) { return 0xFC200000u+4*r; }
- static uint32_t colourStock[384]{}, colourCurrent[384]{};
+ static uint32_t colourStock[2][384]{}, colourCurrent[384]{};
  static bool colourActive=false, colourFault=false, colourPending=false;
  static bool colourQueued=false;
  static unsigned pendingColour=0;
  static const char* colourStatus="Colour: stock";
- static bool colourTransfer(uint32_t* data,bool write) {
+ static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
    uint32_t saved[5]; for(unsigned i=0;i<5;i++) saved[i]=rd(lut(regs[i]));
    if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) {colourStatus="Colour: selector snapshot refused";return false;}
-   if(rd(lut(0x1930))!=0x10101u) {colourStatus="Colour: TV LUT control mismatch";return false;}
+   if(bank>1||rd(lut(0x1930+bank*0x200))!=0x10101u) {colourStatus="Colour: LUT control mismatch";return false;}
    auto set=[](unsigned r,uint32_t v){wr(lut(r),v);return rd(lut(r))==v;};
-   bool ok=set(0x1920,0)&&set(0x1926,0)&&set(0x1921,1)&&set(0x1922,0);
+   bool ok=set(0x1920,bank)&&set(0x1926,bank)&&set(0x1921,1)&&set(0x1922,0);
    if(!ok) colourStatus="Colour: selector setup failed";
    if(write&&ok) ok=set(0x1927,63);
    if(ok) for(unsigned i=0;i<384;i++) {
@@ -319,27 +320,39 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) if(a[i]!=b[i]) return false;
    return true;
  }
+ static bool rollbackColour() {
+   uint32_t check[384]{};
+   bool ok=true;
+   for(unsigned b=0;b<2;b++) { bool wrote=colourTransfer(b,colourStock[b],true); ok=wrote&&ok; }
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,colourStock[b]); ok=verified&&ok; }
+   colourActive=!ok; colourFault=!ok;
+   colourStatus=ok?"Colour: both stock verified":"Colour recovery failed - reboot";
+   return ok;
+ }
  static bool restoreColour() {
    if(!colourActive) return !colourFault;
+   if(colourFault) return false;
    uint32_t check[384]{};
-   if(!colourTransfer(check,false)||!colourEqual(check,colourCurrent)) {
-     colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
+   for(unsigned b=0;b<2;b++) {
+     if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) {
+       colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
+     }
    }
-   bool ok=colourTransfer(colourStock,true)&&colourTransfer(check,false)&&colourEqual(check,colourStock);
-   colourActive=!ok; colourFault=!ok; colourStatus=ok?"Colour: stock verified":"Colour restore failed - reboot";
-   return ok;
+   return rollbackColour();
  }
  static bool applyColour(unsigned p) {
    if(colourFault||!restoreColour()) return false;
    if(!p) return true;
    if(p>7) return false;
    uint32_t check[384]{}, target[384]{};
-   if(!colourTransfer(colourStock,false)||!colourTransfer(check,false)) return false;
-   if(!colourEqual(check,colourStock)) {colourStatus="Colour: capture mismatch";return false;}
-   for(unsigned i=0;i<384;i++) {
-     unsigned j=i/3;
-     uint32_t expected=((j==127?448u:512u)<<16)|(j*512u);
-     if(colourStock[i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
+   for(unsigned b=0;b<2;b++) {
+     if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
+     if(!colourEqual(check,colourStock[b])) {colourStatus="Colour: capture mismatch";return false;}
+     for(unsigned i=0;i<384;i++) {
+       unsigned j=i/3;
+       uint32_t expected=((j==127?448u:512u)<<16)|(j*512u);
+       if(colourStock[b][i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
+     }
    }
    unsigned q[129]{};
    for(unsigned i=0;i<=128;i++) {
@@ -355,13 +368,15 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[i+1]-q[i])<<16)|q[i];
    // Descending staircase with zero delta avoids assuming signed slope support.
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
-   bool ok=colourTransfer(target,true)&&colourTransfer(check,false)&&colourEqual(check,target);
+   bool ok=true;
+   for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target,true);
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target); ok=verified&&ok; }
    if(!ok) {
-     bool recovered=colourTransfer(colourStock,true)&&colourTransfer(check,false)&&colourEqual(check,colourStock);
-     colourFault=!recovered; colourStatus=recovered?"Colour rejected - stock restored":"Colour recovery failed - reboot"; return false;
+     bool recovered=rollbackColour();
+     colourStatus=recovered?"Colour rejected - both stock restored":"Colour recovery failed - reboot"; return false;
    }
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
-   colourActive=true; colourStatus="Colour: experimental TV LUT verified"; return true;
+   colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
  constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"}};
  void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=7){pendingColour=value;colourPending=true;} }
@@ -435,7 +450,7 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
-    if(exitRequested || colourFault || (colourActive && (!foregroundOwned || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+    if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
@@ -451,7 +466,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (experimental TV)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
@@ -482,7 +497,7 @@ void ConfigMenuClosedCallback()
     {
         if(colourPending) {
             colourPending=false;
-            if(foregroundOwned&&!exitRequested) { colourQueued=false; applyColour(pendingColour); }
+            if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { colourQueued=false; applyColour(pendingColour); }
             else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
@@ -494,7 +509,7 @@ void ConfigMenuClosedCallback()
     filterPending=false;
     // Resolution switching does not require scaler foreground ownership
     // when no custom hardware state needs restoration.
-    if(exitRequested || colourFault || (colourActive && (!foregroundOwned || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+    if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
@@ -563,7 +578,7 @@ ON_ACQUIRED_FOREGROUND()
 ON_APPLICATION_REQUESTS_EXIT()
 {
     colourQueued=false; colourPending=false; pendingColour=0;
-    if(foregroundOwned && colourActive) restoreColour();
+    if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
@@ -571,7 +586,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 ON_RELEASE_FOREGROUND()
 {
     if(!colourQueued && !colourPending) pendingColour=0;
-    if(foregroundOwned && colourActive) restoreColour();
+    if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
     foregroundOwned=false;
