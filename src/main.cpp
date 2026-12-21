@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.7-experimental");
+WUPS_PLUGIN_VERSION("v1.3.8-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -291,6 +291,75 @@ static bool applyScaler(unsigned filter) {
 constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"}};
 void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) { pendingFilter=value; filterPending=true; } }
 
+
+ // Independent TV PWL experiment. No scaler register writes.
+ static constexpr uintptr_t lut(unsigned r) { return 0xFC200000u+4*r; }
+ static uint32_t colourStock[384]{}, colourCurrent[384]{};
+ static bool colourActive=false, colourFault=false, colourPending=false;
+ static unsigned pendingColour=0;
+ static const char* colourStatus="Colour: stock";
+ static bool colourTransfer(uint32_t* data,bool write) {
+   const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
+   uint32_t saved[5]; for(unsigned i=0;i<5;i++) saved[i]=rd(lut(regs[i]));
+   if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) return false;
+   if(rd(lut(0x1930))!=0x10101u) return false;
+   auto set=[](unsigned r,uint32_t v){wr(lut(r),v);return rd(lut(r))==v;};
+   bool ok=set(0x1920,0)&&set(0x1926,0)&&set(0x1921,1)&&set(0x1922,0);
+   if(write&&ok) ok=set(0x1927,63);
+   if(ok) for(unsigned i=0;i<384;i++) {
+     if(write) wr(lut(0x1924),data[i]); else data[i]=rd(lut(0x1924));
+   }
+   ok=(rd(lut(0x1922))==0)&&ok;
+   for(unsigned i=0;i<5;i++) ok=set(regs[i],saved[i])&&ok;
+   return ok;
+ }
+ static bool colourEqual(const uint32_t* a,const uint32_t* b) {
+   for(unsigned i=0;i<384;i++) if(a[i]!=b[i]) return false;
+   return true;
+ }
+ static bool restoreColour() {
+   if(!colourActive) return !colourFault;
+   uint32_t check[384]{};
+   if(!colourTransfer(check,false)||!colourEqual(check,colourCurrent)) {
+     colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
+   }
+   bool ok=colourTransfer(colourStock,true)&&colourTransfer(check,false)&&colourEqual(check,colourStock);
+   colourActive=!ok; colourFault=!ok; colourStatus=ok?"Colour: stock verified":"Colour restore failed - reboot";
+   return ok;
+ }
+ static bool applyColour(unsigned p) {
+   if(colourFault||!restoreColour()) return false;
+   if(!p) return true;
+   if(p>5) return false;
+   uint32_t check[384]{}, target[384]{};
+   if(!colourTransfer(colourStock,false)||!colourTransfer(check,false)||!colourEqual(check,colourStock)) return false;
+   for(unsigned i=0;i<384;i++) {
+     unsigned j=i/3;
+     uint32_t expected=((j==127?448u:512u)<<16)|(j*512u);
+     if(colourStock[i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
+   }
+   unsigned q[129]{};
+   for(unsigned i=0;i<=128;i++) {
+     double x=double(i)/128.0,y=x;
+     if(p==1) y=std::pow(x,0.85);
+     if(p==2) y=std::pow(x,1.15);
+     if(p==3) y=x+0.20*x*(1-x)*(2*x-1);
+     if(p==4||p==5) y=x+(p==4?0.30:0.55)*x*(1-x)*(1.5-x);
+     q[i]=unsigned(std::round(y*1023.0))*64u;
+     if(i&&q[i]<q[i-1]) return false;
+   }
+   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[i+1]-q[i])<<16)|q[i];
+   bool ok=colourTransfer(target,true)&&colourTransfer(check,false)&&colourEqual(check,target);
+   if(!ok) {
+     bool recovered=colourTransfer(colourStock,true)&&colourTransfer(check,false)&&colourEqual(check,colourStock);
+     colourFault=!recovered; colourStatus=recovered?"Colour rejected - stock restored":"Colour recovery failed - reboot"; return false;
+   }
+   for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
+   colourActive=true; colourStatus="Colour: experimental TV LUT verified"; return true;
+ }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=5){pendingColour=value;colourPending=true;} }
+
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
 AVMTvResolution gPendingResolution = kDefaultResolution;
@@ -360,7 +429,7 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
-    if(exitRequested || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+    if(exitRequested || colourFault || (colourActive && (!foregroundOwned || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
@@ -375,6 +444,8 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     {
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
+        root.add(WUPSConfigItemStub::Create(colourStatus));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (experimental TV)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
@@ -403,6 +474,7 @@ void ConfigMenuClosedCallback()
 {
     if (!gApplyOnMenuClose)
     {
+        if(colourPending) { colourPending=false; if(foregroundOwned&&!exitRequested) applyColour(pendingColour); }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
@@ -410,7 +482,7 @@ void ConfigMenuClosedCallback()
     filterPending=false;
     // Resolution switching does not require scaler foreground ownership
     // when no custom hardware state needs restoration.
-    if(exitRequested || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+    if(exitRequested || colourFault || (colourActive && (!foregroundOwned || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
@@ -461,6 +533,8 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
+    if(colourActive) colourFault=true;
+    pendingColour=0; colourPending=false;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
     foregroundOwned=false; exitRequested=false;
@@ -473,12 +547,16 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
+    colourPending=false; pendingColour=0;
+    if(foregroundOwned && colourActive) restoreColour();
     exitRequested=true;
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
 }
 ON_RELEASE_FOREGROUND()
 {
+    colourPending=false; pendingColour=0;
+    if(foregroundOwned && colourActive) restoreColour();
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
     foregroundOwned=false;
@@ -486,6 +564,8 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
+    if(colourActive) colourFault=true;
+    pendingColour=0; colourPending=false;
     foregroundOwned=false; exitRequested=true;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
