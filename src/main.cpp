@@ -17,7 +17,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.9-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.10-colour-experimental");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -296,6 +296,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static constexpr uintptr_t lut(unsigned r) { return 0xFC200000u+4*r; }
  static uint32_t colourStock[384]{}, colourCurrent[384]{};
  static bool colourActive=false, colourFault=false, colourPending=false;
+ static bool colourQueued=false;
  static unsigned pendingColour=0;
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(uint32_t* data,bool write) {
@@ -479,10 +480,16 @@ void ConfigMenuClosedCallback()
 {
     if (!gApplyOnMenuClose)
     {
-        if(colourPending) { colourPending=false; if(foregroundOwned&&!exitRequested) applyColour(pendingColour); else colourStatus="Colour: foreground unavailable"; }
+        if(colourPending) {
+            colourPending=false;
+            if(foregroundOwned&&!exitRequested) { colourQueued=false; applyColour(pendingColour); }
+            else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
+            else { colourQueued=false; colourStatus="Colour: exit in progress"; }
+        }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
+    colourQueued=false; colourPending=false;
     if(filterPending) desiredFilter=pendingFilter;
     filterPending=false;
     // Resolution switching does not require scaler foreground ownership
@@ -539,7 +546,7 @@ INITIALIZE_PLUGIN()
 ON_APPLICATION_START()
 {
     if(colourActive) colourFault=true;
-    pendingColour=0; colourPending=false;
+    pendingColour=0; colourPending=false; colourQueued=false;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
     foregroundOwned=false; exitRequested=false;
@@ -548,11 +555,14 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     foregroundOwned=true;
+    if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
+        colourQueued=false; applyColour(pendingColour);
+    }
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
-    colourPending=false; pendingColour=0;
+    colourQueued=false; colourPending=false; pendingColour=0;
     if(foregroundOwned && colourActive) restoreColour();
     exitRequested=true;
     filterPending=false;
@@ -560,7 +570,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
-    colourPending=false; pendingColour=0;
+    if(!colourQueued && !colourPending) pendingColour=0;
     if(foregroundOwned && colourActive) restoreColour();
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
@@ -570,7 +580,7 @@ ON_RELEASE_FOREGROUND()
 ON_APPLICATION_ENDS()
 {
     if(colourActive) colourFault=true;
-    pendingColour=0; colourPending=false;
+    pendingColour=0; colourPending=false; colourQueued=false;
     foregroundOwned=false; exitRequested=true;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
