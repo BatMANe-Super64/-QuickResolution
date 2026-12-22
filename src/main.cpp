@@ -1,7 +1,6 @@
 #include <avm/config.h>
 #include <avm/tv.h>
 #include <wups.h>
-#include <wups/storage.h>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -9,9 +8,9 @@
 #include <wups/config_api.h>
 #include <sysapp/launch.h>
 #include <coreinit/title.h>
-#include <coreinit/time.h>
+#include <wups/storage.h>
 #include <coreinit/debug.h>
-
+#include <coreinit/time.h>
 #include <cstdio>
 #include <ctime>
 #include <sys/stat.h>
@@ -55,9 +54,10 @@ struct QRTrace {
 struct QRFlushOnExit { ~QRFlushOnExit(){qrFlush();} };
 
 #include <proc_ui/procui.h>
-#include <gx2/swap.h>
 
 #include <cmath>
+#include <mutex>
+#include <coreinit/time.h>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -65,7 +65,7 @@ struct QRFlushOnExit { ~QRFlushOnExit(){qrFlush();} };
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.32-colour-trace");
+WUPS_PLUGIN_VERSION("v1.3.33-colour-trace");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -349,8 +349,12 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourQueued=false;
  static unsigned pendingColour=0;
  static unsigned desiredColour=0;
- static bool storageDirty=false;
- static const char* storageStatus="Colour storage: not initialized";
+ static std::mutex colourLifecycleMutex;
+ static bool colourMenuOpen=false;
+ static unsigned colourChecks=0;
+ static OSTime colourNextCheck=0;
+ static bool colourSavePending=false;
+ static void armColourChecks(){colourChecks=12;colourNextCheck=OSGetTime()+OSMillisecondsToTicks(1500);}
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
     QRTrace trace(bank ? (write ? "DRC LUT write" : "DRC LUT read") : (write ? "TV LUT write" : "TV LUT read"));
@@ -536,56 +540,12 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
  constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;storageDirty=true;} }
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=21){pendingColour=value;if(desiredColour!=value) colourSavePending=true;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
 AVMTvResolution gPendingResolution = kDefaultResolution;
 bool gApplyOnMenuClose = false;
-static std::atomic_flag recoveryLock=ATOMIC_FLAG_INIT;
-static std::atomic<bool> configOpen{false};
-static std::atomic<unsigned> recoveryChecks{0};
-static OSTime recoveryNext=0;
-static void armColourRecovery(){
-    if(recoveryLock.test_and_set()) return;
-    recoveryNext=OSGetTime();
-    recoveryChecks=desiredColour?12:0;
-    qrRecord("QR recovery armed profile=%u checks=%u delay=0\n",desiredColour,recoveryChecks.load());
-    recoveryLock.clear();
-}
-static void checkColourRecovery(){
-    if(!recoveryChecks || configOpen || !foregroundOwned || exitRequested || gApplyOnMenuClose || colourPending || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
-    if(recoveryLock.test_and_set()) return;
-    if(recoveryChecks && OSGetTime()>=recoveryNext){
-        unsigned attempt=13-recoveryChecks.load();
-        --recoveryChecks;
-        {
-            QRTrace trace("HOME recovery check");
-            bool matrixOK=matrixMatch(matrixActive?matrixCurrent:matrixStock);
-            bool lutOK=true;
-            uint32_t check[384]{};
-            for(unsigned b=0;b<2;b++){
-                if(!colourTransfer(b,check,false)){lutOK=false;break;}
-                for(unsigned i=0;i<384;i++){
-                    unsigned j=i/3;
-                    uint32_t expected=lutActive?colourCurrent[i]:(((j==127?448u:512u)<<16)|(j*512u));
-                    if(check[i]!=expected) lutOK=false;
-                }
-            }
-            bool intact=colourActive&&!colourFault&&matrixOK&&lutOK;
-            qrRecord("QR recovery attempt=%u matrix=%d lut=%d intact=%d\n",attempt,int(matrixOK),int(lutOK),int(intact));
-            if(!intact && desiredColour){
-                colourFault=true;
-                bool stock=recoverColourAtForeground();
-                bool applied=stock&&applyColour(desiredColour);
-                qrRecord("QR recovery attempt=%u stock=%d reapplied=%d\n",attempt,int(stock),int(applied));
-            }
-        }
-        recoveryNext=OSGetTime()+OSMillisecondsToTicks(1000);
-    }
-    recoveryLock.clear();
-}
-
 uint64_t gRelaunchTitleId = 0;
 
 constexpr WUPSConfigItemMultipleValues::ValuePair kResolutionOptions[] = {
@@ -642,6 +602,7 @@ void OnResolutionChanged(ConfigItemMultipleValues* item, uint32_t newValue)
 
 void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 {
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     (void)item;
     if (!value)
     {
@@ -661,15 +622,14 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle)
 {
-    configOpen=true;
-    recoveryChecks=0;
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    colourMenuOpen=true;
     WUPSConfigCategory root(rootHandle);
     try
     {
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
-        root.add(WUPSConfigItemStub::Create(storageStatus));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -690,6 +650,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     }
     catch (...)
     {
+        colourMenuOpen=false;
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
@@ -697,15 +658,14 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback()
 {
-    struct CloseGuard { ~CloseGuard(){configOpen=false;} } closeGuard;
     QRFlushOnExit flush;
     QRTrace trace("config close");
-    if(storageDirty){
-        const auto stored=[&](){QRTrace trace("storage store");return WUPSStorageAPI_StoreU32(nullptr,"colourProfile",desiredColour);}();
-        qrRecord("QR store result %d\n",int(stored));
-        if(stored==WUPS_STORAGE_ERROR_SUCCESS && [&](){QRTrace trace("storage save");const auto result=WUPSStorageAPI_SaveStorage(false);qrRecord("QR save result %d\n",int(result));return result;}()==WUPS_STORAGE_ERROR_SUCCESS){storageDirty=false;storageStatus="Colour storage: saved";}
-        else storageStatus="Colour storage: save failed";
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    colourMenuOpen=false;
+    if(colourSavePending){
+      if(WUPSStorageAPI_StoreU32(nullptr,"colourProfile",desiredColour)==WUPS_STORAGE_ERROR_SUCCESS && WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS) colourSavePending=false;
     }
+    armColourChecks();
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
@@ -717,7 +677,6 @@ void ConfigMenuClosedCallback()
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
-        armColourRecovery();
         return;
     }
     colourQueued=false; colourPending=false;
@@ -760,11 +719,8 @@ void ConfigMenuClosedCallback()
 
 INITIALIZE_PLUGIN()
 {
-    uint32_t saved=0;
-    const auto result=WUPSStorageAPI_GetU32(nullptr,"colourProfile",&saved);
-    if(result==WUPS_STORAGE_ERROR_SUCCESS && saved<=21){desiredColour=pendingColour=saved;storageStatus="Colour storage: loaded";}
-    else if(result==WUPS_STORAGE_ERROR_NOT_FOUND) storageStatus="Colour storage: new";
-    else storageStatus="Colour storage: load failed";
+    uint32_t savedColour=0;
+    if(WUPSStorageAPI_GetU32(nullptr,"colourProfile",&savedColour)==WUPS_STORAGE_ERROR_SUCCESS && savedColour<=21) desiredColour=pendingColour=savedColour;
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
         IsSupportedResolution(static_cast<uint32_t>(configuredResolution)))
@@ -781,32 +737,35 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
-    recoveryChecks=0;
     QRTrace trace("application start");
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
+    colourMenuOpen=false;colourChecks=0;
     foregroundOwned=false; exitRequested=false;
     filterStatus="Stock / not applied";
 }
 ON_ACQUIRED_FOREGROUND()
 {
     QRTrace trace("foreground acquired");
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     foregroundOwned=true;
     exitRequested=false;
+    armColourChecks();
     if(colourFault || colourActive) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
-    armColourRecovery();
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
-    recoveryChecks=0;
     QRTrace trace("exit requested");
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    colourChecks=0;
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
@@ -815,8 +774,9 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
-    recoveryChecks=0;
     QRTrace trace("foreground released");
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
@@ -826,12 +786,13 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
-    recoveryChecks=0;
     QRFlushOnExit flush;
     QRTrace trace("application ends");
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(colourActive) colourFault=true;
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     colourStatus="Colour: awaiting foreground verification";
+    colourChecks=0;
     foregroundOwned=false; exitRequested=true;
     if(scalerActive) recoveryFailed=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
@@ -841,8 +802,25 @@ DEINITIALIZE_PLUGIN()
     // No MMIO during loader teardown.
 }
 
-DECL_FUNCTION(void, GX2SwapScanBuffers) {
-    real_GX2SwapScanBuffers();
-    checkColourRecovery();
-}
-WUPS_MUST_REPLACE(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers);
+ // Bounded post-initialization checks on the game's normal frame path.
+ DECL_FUNCTION(void, GX2SwapScanBuffers) {
+   real_GX2SwapScanBuffers();
+   std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
+   --colourChecks;
+   QRTrace trace("HOME recovery check");
+   qrRecord("QR recovery attempt=%u\n",12-colourChecks);
+   colourNextCheck=OSGetTime()+OSMillisecondsToTicks(1000);
+   bool current=colourActive&&!colourFault;
+   if(current&&matrixActive) current=matrixMatch(matrixCurrent);
+   if(current&&lutActive){
+     uint32_t check[384]{};
+     for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) current=false;
+   }
+   if(current) {qrRecord("QR recovery intact\n"); return;}
+   if(colourActive||colourFault){if(!recoverColourAtForeground()) {qrRecord("QR recovery stock verification failed\n"); return;}}
+   bool applied=applyColour(desiredColour);
+   qrRecord("QR recovery reapplied=%d\n",int(applied));
+ }
+ WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
