@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.89-deferred-scaler");
+WUPS_PLUGIN_VERSION("v1.3.90-home-stock");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -852,8 +852,9 @@ ON_APPLICATION_REQUESTS_EXIT()
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
+    scalerHandoff=true; scalerStartupFrames=0;
     filterPending=false;
-    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    if(foregroundOwned && scalerActive && !applyScaler(0)) recoveryFailed=true;
     lock.unlock();
     saveProfiles();
 }
@@ -897,7 +898,7 @@ DEINITIALIZE_PLUGIN()
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
    if(lock.owns_lock() && overlayRequest){
      int direction=overlayRequest;overlayRequest=0;
-     if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+     if(overlayOpen && !scalerHandoff && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
        foregroundOwned=true;
        colourChecks=0;
        if(overlayRow==0){
@@ -940,6 +941,13 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
     const int32_t result=real_VPADRead(chan,buffers,count,error);
     std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
     if(!lock.owns_lock()||colourMenuOpen||result<=0||!buffers)return result;
+    for(int32_t i=0;i<result;i++) {
+        if((buffers[i].trigger & VPAD_BUTTON_HOME) && foregroundOwned && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown() && !exitRequested && !gApplyOnMenuClose) {
+            scalerHandoff=true; scalerStartupFrames=0;
+            if(scalerActive && !recoveryFailed) applyScaler(0);
+            break;
+        }
+    }
     const bool wasOpen=overlayOpen;
     constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
     for(int32_t i=0;i<result;i++){
