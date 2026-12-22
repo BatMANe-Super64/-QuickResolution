@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.85-home-stock");
+WUPS_PLUGIN_VERSION("v1.3.86-scaler-reacquire");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -190,6 +190,10 @@ static bool restoreAux() {
 static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
 static bool recoveryFailed=false;
+static bool scalerOwnershipLost=false;
+static unsigned scalerChecks=0;
+static OSTime scalerNextCheck=0;
+static void armScalerChecks(){scalerChecks=40;scalerNextCheck=0;}
 static unsigned desiredFilter=0;
 static unsigned pendingFilter=0, appliedFilter=0;
 static bool filterPending=false;
@@ -199,10 +203,29 @@ static const char* filterStatus="Stock / not applied";
 static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
+static bool scalerStockMode(){
+ return geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400;
+}
+static bool recoverScalerAtForeground(){
+ if(recoveryFailed) return false;
+ if(!scalerOwnershipLost) return true;
+ if(!ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown() || !scalerStockMode()) return false;
+ if(!nearestActive){
+   uint32_t now[4][9][4]{}, next[4][9][4]{};
+   const uint32_t index=rd(CI);
+   bool ok=snapshot(now,next); wr(CI,index);
+   if(!ok || rd(CI)!=index || !scalerStockMode()) return false;
+   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+      if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) return false;
+ } else if(auxDirty) return false;
+ scalerOwnershipLost=scalerActive=nearestActive=auxDirty=false;
+ appliedFilter=0; filterStatus="Stock verified"; return true;
+}
 static bool restoreScaler() {
+ if(scalerOwnershipLost && !recoverScalerAtForeground()) return false;
  if(recoveryFailed) return false;
  if(nearestActive) {
- if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
+ if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { scalerOwnershipLost=true; return false; }
  wr(H,0); wr(V,0x01000000u);
  if(rd(H)!=0 || rd(V)!=0x01000000u) { recoveryFailed=true; return false; }
  nearestActive=false; scalerActive=false; appliedFilter=0; filterStatus="Stock verified"; return true;
@@ -210,6 +233,7 @@ static bool restoreScaler() {
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
+  scalerOwnershipLost=true;
   filterStatus="Display changed - reboot before further tests"; return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
@@ -823,7 +847,7 @@ ON_APPLICATION_START()
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
-    if(scalerActive) recoveryFailed=true;
+    if(scalerActive) scalerOwnershipLost=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
     foregroundOwned=false; exitRequested=false;
     filterStatus="Stock / not applied";
@@ -838,7 +862,7 @@ ON_ACQUIRED_FOREGROUND()
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
-    if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+    armScalerChecks();
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
@@ -850,7 +874,8 @@ ON_APPLICATION_REQUESTS_EXIT()
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
     filterPending=false;
-    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    if(foregroundOwned && scalerActive && !restoreScaler() && !scalerOwnershipLost) recoveryFailed=true;
+    scalerChecks=0;
     lock.unlock();
     saveProfiles();
 }
@@ -862,7 +887,8 @@ ON_RELEASE_FOREGROUND()
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
-    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    if(foregroundOwned && scalerActive && !restoreScaler() && !scalerOwnershipLost) recoveryFailed=true;
+    scalerChecks=0;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
 }
@@ -876,7 +902,7 @@ ON_APPLICATION_ENDS()
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     colourStatus="Colour: awaiting foreground verification";
     foregroundOwned=false; exitRequested=true;
-    if(scalerActive) recoveryFailed=true;
+    if(scalerActive) scalerOwnershipLost=true;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
 }
 DEINITIALIZE_PLUGIN()
@@ -900,6 +926,7 @@ DEINITIALIZE_PLUGIN()
          unsigned next=(desiredColour+36+direction)%36;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
+         scalerChecks=0;
          unsigned next=(desiredFilter+11+direction)%11;
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
@@ -911,6 +938,21 @@ DEINITIALIZE_PLUGIN()
      incomingDisplayPending=false;
      foregroundOwned=true;
      armColourChecks();
+     armScalerChecks();
+   }
+   if(lock.owns_lock() && scalerChecks && !colourMenuOpen && !exitRequested && !gApplyOnMenuClose && foregroundOwned &&
+      ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown() && OSGetTime()>=scalerNextCheck){
+     --scalerChecks; scalerNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
+     if(recoveryFailed) scalerChecks=0;
+     else {
+       if(scalerActive && !scalerOwnershipLost && scalerStockMode()) scalerOwnershipLost=true;
+       if(recoverScalerAtForeground()){
+         if(!scalerActive && desiredFilter && scalerStockMode()) {
+           if(applyScaler(desiredFilter)) scalerChecks=0;
+           else if(recoveryFailed) scalerChecks=0;
+         } else if(scalerActive || !desiredFilter) scalerChecks=0;
+       }
+     }
    }
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
@@ -936,13 +978,6 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
     constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
     for(int32_t i=0;i<result;i++){
         auto& v=buffers[i];
-        // Restore while the application still owns the display, if HOME is
-        // delivered through VPAD. Never consume HOME or change the preference.
-        if((v.trigger&VPAD_BUTTON_HOME) && foregroundOwned && scalerActive &&
-           !recoveryFailed && !exitRequested && !gApplyOnMenuClose &&
-           ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {
-            restoreScaler();
-        }
         constexpr uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_ZL;
         const bool chordHeld=(v.hold&chord)==chord;
         if(chordHeld&&!overlayChordHeld) toggleOverlay();
