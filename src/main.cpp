@@ -1,6 +1,10 @@
 #include <avm/config.h>
 #include <avm/tv.h>
 #include <wups.h>
+#include <wups/button_combo/api.h>
+#include <notifications/notifications.h>
+#include <vpad/input.h>
+#include <cstdio>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -20,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.46-home-isolation");
+WUPS_PLUGIN_VERSION("v1.3.47-live-overlay");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -594,9 +598,58 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     }
 }
 
+
+static bool overlayReady=false, overlayOpen=false;
+static unsigned overlayRow=0;
+static uint32_t overlayHeld=0;
+static NotificationModuleHandle overlayHandles[2]{};
+static WUPSButtonCombo_ComboHandle overlayCombo{};
+static int overlayRequest=0;
+static bool compactOverlay(){
+    const auto id=OSGetTitleID();
+    return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
+}
+static void overlayText(unsigned row,char* out,size_t n){
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)"};
+    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
+    const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
+    std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
+}
+static void closeOverlay(){
+    overlayOpen=false; overlayRequest=0;
+    float delay=0;
+    for(int i=1;i>=0;--i) if(overlayHandles[i]){
+        NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
+        overlayHandles[i]=0; delay+=0.04f;
+    }
+}
+static void refreshOverlay(){
+    char line[128]{};
+    if(compactOverlay()){
+        overlayText(overlayRow,line,sizeof(line));
+        if(overlayHandles[0]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[0],line);
+    }else for(unsigned i=0;i<2;i++){
+        overlayText(i,line,sizeof(line));
+        if(overlayHandles[i]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[i],line);
+    }
+}
+static void toggleOverlay(WUPSButtonCombo_ControllerTypes,WUPSButtonCombo_ComboHandle,void*){
+    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+    if(!lock.owns_lock()||!overlayReady||colourMenuOpen||exitRequested||!foregroundOwned||gApplyOnMenuClose) return;
+    if(overlayOpen){closeOverlay();return;}
+    overlayRow=0;overlayHeld=0;
+    char line[128]{};
+    for(int i=compactOverlay()?0:1;i>=0;--i){
+        overlayText(i,line,sizeof(line));
+        if(NotificationModule_AddDynamicNotification(line,&overlayHandles[i])!=NOTIFICATION_MODULE_RESULT_SUCCESS){closeOverlay();return;}
+    }
+    overlayOpen=true;
+}
+
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle)
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
     colourMenuOpen=true;
     WUPSConfigCategory root(rootHandle);
     try
@@ -688,6 +741,9 @@ void ConfigMenuClosedCallback()
 
 INITIALIZE_PLUGIN()
 {
+    overlayReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
+    WUPSButtonCombo_ComboStatus status=WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS;
+    WUPSButtonComboAPI_AddButtonComboPressDown("QuickResolution (TV + ZL)",static_cast<WUPSButtonCombo_Buttons>(WUPS_BUTTON_COMBO_BUTTON_TV|WUPS_BUTTON_COMBO_BUTTON_ZL),toggleOverlay,nullptr,&overlayCombo,&status);
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
         IsSupportedResolution(static_cast<uint32_t>(configuredResolution)))
@@ -705,6 +761,7 @@ INITIALIZE_PLUGIN()
 ON_APPLICATION_START()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
@@ -729,6 +786,7 @@ ON_ACQUIRED_FOREGROUND()
 ON_APPLICATION_REQUESTS_EXIT()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
     colourChecks=0;
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
@@ -739,6 +797,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 ON_RELEASE_FOREGROUND()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
     colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
@@ -750,6 +809,7 @@ ON_RELEASE_FOREGROUND()
 ON_APPLICATION_ENDS()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
     colourChecks=0;
     if(colourActive) colourFault=true;
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -760,6 +820,9 @@ ON_APPLICATION_ENDS()
 }
 DEINITIALIZE_PLUGIN()
 {
+    closeOverlay();
+    if(overlayCombo.handle) WUPSButtonComboAPI_RemoveButtonCombo(overlayCombo);
+    if(overlayReady) NotificationModule_DeInitLibrary();
     // No MMIO during loader teardown.
 }
 
@@ -767,6 +830,20 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+   if(lock.owns_lock() && overlayRequest){
+     int direction=overlayRequest;overlayRequest=0;
+     if(overlayOpen && foregroundOwned && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+       colourChecks=0;
+       if(overlayRow==0){
+         unsigned next=(desiredColour+22+direction)%22;
+         if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
+       }else{
+         unsigned next=(desiredFilter+11+direction)%11;
+         if(applyScaler(next)) desiredFilter=pendingFilter=next;
+       }
+       refreshOverlay();
+     }
+   }
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
@@ -782,3 +859,28 @@ DEINITIALIZE_PLUGIN()
    applyColour(desiredColour);
  }
  WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
+
+DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t count, VPADReadError* error){
+    const int32_t result=real_VPADRead(chan,buffers,count,error);
+    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+    if(!lock.owns_lock()||colourMenuOpen||result<=0||!buffers)return result;
+    const bool wasOpen=overlayOpen;
+    constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
+    for(int32_t i=0;i<result;i++){
+        auto& v=buffers[i];
+        if(v.hold&VPAD_BUTTON_TV){v.hold&=~VPAD_BUTTON_ZL;v.trigger&=~VPAD_BUTTON_ZL;v.release&=~VPAD_BUTTON_ZL;}
+        const uint32_t held=v.hold&mask, pressed=held&~overlayHeld;
+        overlayHeld=held;
+        if(wasOpen){
+            if(overlayOpen){
+                if(pressed&VPAD_BUTTON_B)closeOverlay();
+                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
+                else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
+                else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
+            }
+            v.hold&=~mask;v.trigger&=~mask;v.release&=~mask;
+        }
+    }
+    return result;
+}
+WUPS_MUST_REPLACE(VPADRead,WUPS_LOADER_LIBRARY_VPAD,VPADRead);
