@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.73-scaler-stock-reconcile");
+WUPS_PLUGIN_VERSION("v1.3.74-original-overlay-scaler");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -200,7 +200,7 @@ static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
 static bool restoreScaler() {
- if(recoveryFailed) { filterStatus="Recovery blocked - reboot"; return false; }
+ if(recoveryFailed) return false;
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
  wr(H,0); wr(V,0x01000000u);
@@ -210,19 +210,6 @@ static bool restoreScaler() {
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
-  // Cafe OS may already have restored the scaler. Accept only the exact saved stock state.
-  if(geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
-   const uint32_t index=rd(CI);
-   uint32_t now[4][9][4]{}, next[4][9][4]{};
-   bool verified=snapshot(now,next);
-   wr(CI,index);
-   verified=verified&&rd(CI)==index;
-   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
-    if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) verified=false;
-   if(verified && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
-    scalerActive=false; auxDirty=false; appliedFilter=0; filterStatus="Stock verified"; return true;
-   }
-  }
   filterStatus="Display changed - reboot before further tests"; return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
@@ -664,7 +651,6 @@ static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
 static NotificationModuleHandle overlayHandles[2]{};
 static int overlayRequest=0;
-static bool overlayScalerRefused=false;
 static bool overlayChordHeld=false;
 static bool compactOverlay(){
     const auto id=OSGetTitleID();
@@ -673,11 +659,11 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country","Acid Trip"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
-    const char* name=row==0?cn[desiredColour]:(overlayScalerRefused?filterStatus:fn[desiredFilter]);
+    const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
-    overlayOpen=false; overlayRequest=0; overlayScalerRefused=false;
+    overlayOpen=false; overlayRequest=0;
     float delay=0;
     for(int i=1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
@@ -904,11 +890,9 @@ DEINITIALIZE_PLUGIN()
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
-         overlayScalerRefused=!applyScaler(next);
-         if(!overlayScalerRefused) desiredFilter=pendingFilter=next;
+         if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
-       return; // Manual operation gets its own frame, before automatic recovery.
      }
    }
    if(lock.owns_lock() && incomingDisplayPending && !colourMenuOpen && !exitRequested &&
@@ -916,7 +900,6 @@ DEINITIALIZE_PLUGIN()
      incomingDisplayPending=false;
      foregroundOwned=true;
      armColourChecks();
-     if(!recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
    }
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
