@@ -24,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.52-matrix-home-recovery");
+WUPS_PLUGIN_VERSION("v1.3.53-cinematic-colour");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -468,7 +468,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    }
    if(!p) return true;
    if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
-   if(p>21) return false;
+   if(p>24) return false;
    uint32_t check[384]{}, target[384]{};
    for(unsigned b=0;b<2;b++) {
      if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
@@ -497,6 +497,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      }
      if(p>=12 && p<=14 && c==p-12) y=x*x*x;
      if(p==16 || p==17) { const double tone[3]={1.0,0.83,0.62}; y=(p==16?x:x*x*(3-2*x))*tone[c]; }
+     if(p==22) { const double tone[3]={0.98,0.87,0.72}; y=(0.04+0.96*(0.65*x+0.35*x*x*(3-2*x)))*tone[c]; }
+     if(p==23) { const double tone[3]={1.0,0.80,0.55}; y=(0.02+0.98*(x+0.35*x*(1-x)*(2*x-1)))*tone[c]; }
+     if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -505,7 +508,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
    // Descending staircase with zero delta avoids assuming signed slope support.
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
-   if((p==16||p==17)&&!applyMatrix(15)) return false;
+   if((p==16||p==17||p==22||p==23)&&!applyMatrix(15)) return false;
    if(p==21&&!applyMatrix(19)) return false;
    lutActive=true;
    bool ok=true;
@@ -519,8 +522,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=24){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
@@ -612,7 +615,7 @@ static bool compactOverlay(){
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
 }
 static void overlayText(unsigned row,char* out,size_t n){
-    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)"};
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
     const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
@@ -834,7 +837,7 @@ DEINITIALIZE_PLUGIN()
        foregroundOwned=true;
        colourChecks=0;
        if(overlayRow==0){
-         unsigned next=(desiredColour+22+direction)%22;
+         unsigned next=(desiredColour+25+direction)%25;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
