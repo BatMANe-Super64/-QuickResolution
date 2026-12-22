@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.68-sepia-matrix");
+WUPS_PLUGIN_VERSION("v1.3.69-drc-sepia");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -303,7 +303,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
 
  // Independent TV PWL experiment. No scaler register writes.
  static constexpr uintptr_t lut(unsigned r) { return 0xFC200000u+4*r; }
- static uint32_t colourStock[2][384]{}, colourCurrent[384]{};
+ static uint32_t colourStock[2][384]{}, colourCurrent[2][384]{};
  static bool colourActive=false, colourFault=false, colourPending=false;
  static bool colourQueued=false;
  static unsigned pendingColour=0;
@@ -418,13 +418,13 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    if(colourFault) return false;
    if(matrixActive) {
      if(!matrixMatch(matrixCurrent)){colourFault=true;colourStatus="Matrix changed externally - reboot";return false;}
-     if(lutActive) { uint32_t check[384]{}; for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)){colourFault=true;colourStatus="LUT changed externally - reboot";return false;} }
+     if(lutActive) { uint32_t check[384]{}; for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])){colourFault=true;colourStatus="LUT changed externally - reboot";return false;} }
      if(!restoreMatrix()) return false;
      if(!lutActive) return true;
    }
    uint32_t check[384]{};
    for(unsigned b=0;b<2;b++) {
-     if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) {
+     if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])) {
        colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
      }
    }
@@ -456,7 +456,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      for(unsigned i=0;i<384;i++){
        unsigned j=i/3;
        stock=stock && check[i]==(((j==127?448u:512u)<<16)|(j*512u));
-       owned=owned && check[i]==colourCurrent[i];
+       owned=owned && check[i]==colourCurrent[b][i];
      }
      if(!stock && !owned) return false;
      lutNeedsRestore |= !stock;
@@ -482,7 +482,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    if(!p) return true;
    if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
    if(p>25) return false;
-   uint32_t check[384]{}, target[384]{};
+   uint32_t check[384]{}, target[2][384]{};
    for(unsigned b=0;b<2;b++) {
      if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
      if(!colourEqual(check,colourStock[b])) {colourStatus="Colour: capture mismatch";return false;}
@@ -492,6 +492,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
        if(colourStock[b][i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
      }
    }
+   for(unsigned b=0;b<2;b++) {
    unsigned q[3][129]{};
    // Experimental RGB slot order; verify with a primary-colour test on both outputs.
    for(unsigned c=0;c<3;c++) {
@@ -514,7 +515,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==23) { y=x+0.45*x*(1-x)*(2*x-1); }
      if(p==16||p==17||p==22||p==23){
        const double warmth[4][3]={{0.22,0.08,-0.18},{0.08,0.02,-0.06},{0.24,-0.02,-0.16},{0.35,-0.10,-0.22}};
-       y+=y*(1-y)*warmth[p<=17?p-16:p-20][c];
+       const double drcTint[3][3]={{0.55,0.12,-0.65},{0.55,-0.08,-0.58},{0.78,-0.24,-0.70}};
+       const double w=(b==1&&(p==16||p==22||p==23))?drcTint[p==16?0:p-21][c]:warmth[p<=17?p-16:p-20][c];
+       y+=y*(1-y)*w;
      }
      if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
      // Static psychedelic channel separation; no temporal modulation.
@@ -524,21 +527,22 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
    }
    }
-   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
+   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[b][3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
    // Descending staircase with zero delta avoids assuming signed slope support.
-   if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
+   if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[b][3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
+   }
    if((p==16||p==17||p==22||p==23)&&!applyMatrix(p)) return false;
    if((p==21||p==25)&&!applyMatrix(19)) return false;
    lutActive=true;
    bool ok=true;
-   for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target,true);
-   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target); ok=verified&&ok; }
+   for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target[b],true);
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target[b]); ok=verified&&ok; }
    if(!ok) {
      bool recovered=rollbackColour();
      if(matrixActive) {bool m=restoreMatrix(); recovered=m&&recovered; colourFault=!recovered;}
      colourStatus=recovered?"Colour rejected - both stock restored":"Colour recovery failed - reboot"; return false;
    }
-   for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<384;i++) colourCurrent[b][i]=target[b][i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
  constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"}};
@@ -904,7 +908,7 @@ DEINITIALIZE_PLUGIN()
    if(current&&matrixActive) current=matrixMatch(matrixCurrent);
    if(current&&lutActive){
      uint32_t check[384]{};
-     for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) current=false;
+     for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])) current=false;
    }
    if(current) return;
    if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
