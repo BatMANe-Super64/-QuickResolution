@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.78-sharpness-diagnostic");
+WUPS_PLUGIN_VERSION("v1.3.80-home-scaler-recovery");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -199,8 +199,31 @@ static const char* filterStatus="Stock / not applied";
 static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
+static bool scalerStockMode() {
+ return geometryOK() && rd(EN)==1 && rd(TAP)==0x303 &&
+        rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400;
+}
+// HOME may reset the entire scaler before the release callback runs.
+// Only discard ownership after verifying the original stock snapshot.
+static bool reconcileScalerStock() {
+ if(!scalerStockMode()) return false;
+ if(nearestActive && !auxDirty) {
+   if(!scalerStockMode()) return false;
+ } else {
+   uint32_t now[4][9][4]{}, indices[4][9][4]{};
+   const uint32_t selector=rd(CI);
+   bool ok=snapshot(now,indices);
+   wr(CI,selector);
+   if(!ok || rd(CI)!=selector || !scalerStockMode()) return false;
+   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+     if(now[b][p][k]!=stock[b][p][k] || indices[b][p][k]!=stockNext[b][p][k]) return false;
+ }
+ recoveryFailed=false; auxDirty=false; nearestActive=false; scalerActive=false; appliedFilter=0;
+ filterStatus="Stock verified"; return true;
+}
 static bool restoreScaler() {
- if(recoveryFailed) {filterStatus="Recovery flag set"; return false;}
+ if((recoveryFailed || scalerActive) && scalerStockMode() && reconcileScalerStock()) return true;
+ if(recoveryFailed) return false;
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
  wr(H,0); wr(V,0x01000000u);
@@ -210,7 +233,7 @@ static bool restoreScaler() {
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
-  filterStatus=!geometryOK()?"Restore geometry mismatch":rd(TAP)!=0x705?"Restore TAP mismatch":rd(EN)!=1?"Restore EN mismatch":rd(HP0)!=0x4D400?"Restore HP0 mismatch":rd(HP1)!=0x4D400?"Restore HP1 mismatch":"Restore VP0 mismatch"; return false;
+  filterStatus="Display changed - reboot before further tests"; return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
  if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux restore failed - reboot"; return false; }
@@ -229,7 +252,7 @@ static bool restoreScaler() {
 }
 static bool applyScaler(unsigned filter) {
  if(!restoreScaler()) return false;
- if(auxDirty) { recoveryFailed=true; filterStatus="Aux dirty"; return false; }
+ if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
  if(filter>10 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
  if(filter==10) {
@@ -662,7 +685,6 @@ static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
 static NotificationModuleHandle overlayHandles[2]{};
 static int overlayRequest=0;
-static const char* sharpDiag=nullptr;
 static bool overlayChordHeld=false;
 static bool compactOverlay(){
     const auto id=OSGetTitleID();
@@ -671,11 +693,11 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","OLED Cinema"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
-    const char* name=row==0?cn[desiredColour]:(sharpDiag?sharpDiag:fn[desiredFilter]);
+    const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
-    overlayOpen=false; overlayRequest=0; sharpDiag=nullptr;
+    overlayOpen=false; overlayRequest=0;
     float delay=0;
     for(int i=1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
@@ -756,7 +778,7 @@ void ConfigMenuClosedCallback()
             else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
-        if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
+        if(filterPending) { filterPending=false; if(foregroundOwned && !exitRequested && applyScaler(pendingFilter)) desiredFilter=pendingFilter; pendingFilter=desiredFilter; }
         return;
     }
     colourQueued=false; colourPending=false;
@@ -839,6 +861,7 @@ ON_ACQUIRED_FOREGROUND()
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
+    if(!gApplyOnMenuClose && !exitRequested && (recoveryFailed || scalerActive) && scalerStockMode()) reconcileScalerStock();
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
 ON_APPLICATION_REQUESTS_EXIT()
@@ -902,12 +925,10 @@ DEINITIALIZE_PLUGIN()
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
-         filterStatus="Unclassified scaler refusal";
-         if(applyScaler(next)){desiredFilter=pendingFilter=next;sharpDiag=nullptr;}
-         else sharpDiag=filterStatus;
+         if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
-     } else if(overlayOpen && overlayRow==1){sharpDiag="Foreground gate refused";refreshOverlay();}
+     }
    }
    if(lock.owns_lock() && incomingDisplayPending && !colourMenuOpen && !exitRequested &&
       !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
@@ -950,10 +971,8 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
             if(overlayOpen){
                 if(pressed&VPAD_BUTTON_B)closeOverlay();
                 else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
-                else if(pressed&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT)){
-                    overlayRequest=(pressed&VPAD_BUTTON_LEFT)?-1:1;
-                    if(overlayRow==1){sharpDiag="Request queued";refreshOverlay();}
-                }
+                else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
+                else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
             }
             v.hold&=~mask;v.trigger&=~mask;v.release&=~mask;
         }
