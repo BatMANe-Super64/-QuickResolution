@@ -24,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.53-cinematic-colour");
+WUPS_PLUGIN_VERSION("v1.3.54-acid-trip");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -468,7 +468,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    }
    if(!p) return true;
    if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
-   if(p>24) return false;
+   if(p>25) return false;
    uint32_t check[384]{}, target[384]{};
    for(unsigned b=0;b<2;b++) {
      if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
@@ -500,6 +500,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==22) { const double tone[3]={0.98,0.87,0.72}; y=(0.04+0.96*(0.65*x+0.35*x*x*(3-2*x)))*tone[c]; }
      if(p==23) { const double tone[3]={1.0,0.80,0.55}; y=(0.02+0.98*(x+0.35*x*(1-x)*(2*x-1)))*tone[c]; }
      if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
+     // Static psychedelic channel separation; no temporal modulation.
+     if(p==25) { const double low[3]={0.24,0.0,0.32}; const double high[3]={0.90,1.0,0.96}; const double gamma[3]={2.6,0.48,3.8}; y=low[c]+(high[c]-low[c])*std::pow(x,gamma[c]); }
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -522,8 +524,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=24){pendingColour=value;desiredColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=25){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
@@ -615,7 +617,7 @@ static bool compactOverlay(){
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
 }
 static void overlayText(unsigned row,char* out,size_t n){
-    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country"};
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country","Acid Trip"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
     const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
@@ -837,7 +839,7 @@ DEINITIALIZE_PLUGIN()
        foregroundOwned=true;
        colourChecks=0;
        if(overlayRow==0){
-         unsigned next=(desiredColour+25+direction)%25;
+         unsigned next=(desiredColour+26+direction)%26;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
