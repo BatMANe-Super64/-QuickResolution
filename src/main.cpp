@@ -6,8 +6,6 @@
 #include <notifications/notifications.h>
 #include <vpad/input.h>
 #include <cstdio>
-#include <whb/sdcard.h>
-#include <unistd.h>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -27,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.82-home-trace");
+WUPS_PLUGIN_VERSION("v1.3.83-home-diagnostic");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -46,26 +44,8 @@ static void wr(uintptr_t a,uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(a)=v;
     asm volatile("eieio; sync" ::: "memory");
 }
-static FILE* openTrace() {
- if(!WHBMountSdCard()) return nullptr;
- FILE* f=nullptr;
- if(WHBGetSdCardMountPath()){
-  char path[512];
-  int n=snprintf(path,sizeof(path),"%s/qr-scaler-trace.txt",WHBGetSdCardMountPath());
-  if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
- }
- if(!f) WHBUnmountSdCard();
- return f;
-}
-static void closeTrace(FILE* f){
- fflush(f); fsync(fileno(f)); fclose(f); WHBUnmountSdCard();
-}
-static void traceSelector(uint32_t idx,uint32_t got) {
- FILE* f=openTrace();
- if(f){std::fprintf(f,"SELECTOR FAIL requested=%08X actual=%08X\n",unsigned(idx),unsigned(got));closeTrace(f);}
-}
 static bool readWord(uint32_t idx,uint32_t& value) {
-    wr(CI,idx); const uint32_t got=rd(CI); if(got!=idx){traceSelector(idx,got);return false;}
+    wr(CI,idx); if(rd(CI)!=idx) return false;
     value=rd(CD); return true;
 }
 // Read all selector candidates, including aliases; never write coefficient data.
@@ -77,7 +57,7 @@ static bool snapshot(uint32_t (&out)[4][9][4],uint32_t (&next)[4][9][4]) {
     return true;
 }
 static bool putField(uint32_t idx,uint32_t value,uint32_t strobe) {
-    wr(CI,idx); const uint32_t got=rd(CI); if(got!=idx){traceSelector(idx,got);return false;}
+    wr(CI,idx); if(rd(CI)!=idx) return false;
     wr(CD,(value&0x3fff3fffu)|strobe);
     return true;
 }
@@ -216,22 +196,11 @@ static bool filterPending=false;
 static bool foregroundOwned=false;
 static bool exitRequested=false;
 static const char* filterStatus="Stock / not applied";
+static char sharpDiag[96]{};
 static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
-static void scalerTrace(const char* stage,bool hardware) {
- FILE* f=openTrace();
- if(!f)return;
- std::fprintf(f,"%s ticks=%llu active=%u nearest=%u aux=%u fault=%u desired=%u applied=%u status=%s\n",stage,(unsigned long long)OSGetTime(),unsigned(scalerActive),unsigned(nearestActive),unsigned(auxDirty),unsigned(recoveryFailed),desiredFilter,appliedFilter,filterStatus);
- if(hardware && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
- const uintptr_t regs[]={CI,EN,TAP,H,V,HP0,HP1,VP0,0xFC206584u,0xFC2065A4u,0xFC2065B4u,0xFC2065C4u};
- for(auto a:regs)std::fprintf(f," %08X=%08X",unsigned(a),unsigned(rd(a)));
- std::fprintf(f,"\n");
- }
- closeTrace(f);
-}
 static bool restoreScaler() {
- scalerTrace("RESTORE_ENTER",true);
  if(recoveryFailed) return false;
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
@@ -242,7 +211,7 @@ static bool restoreScaler() {
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
-  filterStatus="Display changed - reboot before further tests"; scalerTrace("RESTORE_GUARD_REFUSED",true); return false;
+  filterStatus="Display changed - reboot before further tests"; return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
  if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux restore failed - reboot"; return false; }
@@ -260,7 +229,6 @@ static bool restoreScaler() {
  return ok;
 }
 static bool applyScaler(unsigned filter) {
- scalerTrace("APPLY_ENTER",true);
  if(!restoreScaler()) return false;
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
@@ -328,7 +296,6 @@ static bool applyScaler(unsigned filter) {
  }
  wr(EN,1); scalerActive=true; appliedFilter=filter;
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
- scalerTrace("APPLY_END",true);
  return rd(EN)==1;
 }
 constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"}};
@@ -704,6 +671,7 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","OLED Cinema"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
+    if(row==1 && sharpDiag[0]) {std::snprintf(out,n,"%c Sharpness: %s",overlayRow==row?'>':' ',sharpDiag);return;}
     const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
@@ -865,7 +833,6 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    scalerTrace("ACQUIRED_ENTER",true);
     armColourChecks();
     foregroundOwned=true;
     exitRequested=false;
@@ -892,14 +859,12 @@ ON_APPLICATION_REQUESTS_EXIT()
 ON_RELEASE_FOREGROUND()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    scalerTrace("RELEASE_ENTER",true);
     closeOverlay();
     colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
-    scalerTrace("RELEASE_END",false);
     foregroundOwned=false;
     pendingFilter=desiredFilter;
 }
@@ -938,7 +903,10 @@ DEINITIALIZE_PLUGIN()
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
-         if(applyScaler(next)) desiredFilter=pendingFilter=next;
+         const unsigned tapBefore=rd(TAP), enBefore=rd(EN);
+         const unsigned activeBefore=scalerActive, faultBefore=recoveryFailed;
+         if(applyScaler(next)) {desiredFilter=pendingFilter=next;sharpDiag[0]=0;}
+         else std::snprintf(sharpDiag,sizeof(sharpDiag),"TAP %03X exp %03X EN %X A%u F%u>%u",tapBefore,activeBefore&&!nearestActive?0x705u:0x303u,enBefore,activeBefore,faultBefore,unsigned(recoveryFailed));
        }
        refreshOverlay();
      }
