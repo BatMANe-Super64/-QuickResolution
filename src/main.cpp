@@ -24,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.49-instant-home-recovery");
+WUPS_PLUGIN_VERSION("v1.3.50-fast-home-verification");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -310,7 +310,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourMenuOpen=false;
  static unsigned colourChecks=0;
  static OSTime colourNextCheck=0;
- static void armColourChecks(){colourChecks=12;colourNextCheck=OSGetTime();}
+ static void armColourChecks(){colourChecks=40;colourNextCheck=OSGetTime();}
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
@@ -844,7 +844,7 @@ DEINITIALIZE_PLUGIN()
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
-   colourNextCheck=OSGetTime()+OSMillisecondsToTicks(1000);
+   colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
    bool current=colourActive&&!colourFault;
    if(current&&matrixActive) current=matrixMatch(matrixCurrent);
    if(current&&lutActive){
