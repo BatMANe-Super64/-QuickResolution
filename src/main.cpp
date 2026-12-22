@@ -1,6 +1,7 @@
 #include <avm/config.h>
 #include <avm/tv.h>
 #include <wups.h>
+#include <wups/storage.h>
 #include <wups/button_combo/api.h>
 #include <notifications/notifications.h>
 #include <vpad/input.h>
@@ -24,7 +25,8 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.56-sepia-collection");
+WUPS_PLUGIN_VERSION("v1.3.57-profile-persistence");
+WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -622,6 +624,23 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 }
 
 
+// Persist selections only, never hardware snapshots.
+static uint32_t savedProfiles=0xffffffffu;
+static void loadProfiles(){
+    uint32_t value=0;
+    if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
+       (value>>8)<=10 && (value&255u)<=25){
+        desiredColour=pendingColour=value&255u;
+        desiredFilter=pendingFilter=value>>8;
+        savedProfiles=value;
+    }
+}
+static void saveProfiles(){
+    const uint32_t value=(desiredFilter<<8)|desiredColour;
+    if(value==savedProfiles) return;
+    if(WUPSStorageAPI_StoreU32(nullptr,"displayProfiles",value)==WUPS_STORAGE_ERROR_SUCCESS &&
+       WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS) savedProfiles=value;
+}
 static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
@@ -763,6 +782,7 @@ void ConfigMenuClosedCallback()
 
 INITIALIZE_PLUGIN()
 {
+    loadProfiles();
     overlayReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
@@ -805,7 +825,7 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    std::unique_lock<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
     colourChecks=0;
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
@@ -813,6 +833,8 @@ ON_APPLICATION_REQUESTS_EXIT()
     exitRequested=true;
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    lock.unlock();
+    saveProfiles();
 }
 ON_RELEASE_FOREGROUND()
 {
@@ -840,6 +862,7 @@ ON_APPLICATION_ENDS()
 }
 DEINITIALIZE_PLUGIN()
 {
+    saveProfiles();
     closeOverlay();
     if(overlayReady) NotificationModule_DeInitLibrary();
     // No MMIO during loader teardown.
