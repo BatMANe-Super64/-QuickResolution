@@ -12,7 +12,48 @@
 #include <coreinit/time.h>
 #include <coreinit/debug.h>
 
-struct QRTrace { const char* name; OSTime start; explicit QRTrace(const char* n):name(n),start(OSGetTime()){OSReport("QR BEGIN %s\n",name);} ~QRTrace(){OSReport("QR END %s %llu ms\n",name,(unsigned long long)OSTicksToMilliseconds(OSGetTime()-start));} };
+#include <cstdio>
+#include <ctime>
+#include <sys/stat.h>
+#include <atomic>
+#include <cstdarg>
+
+// Buffer trace records in RAM; never perform SD I/O inside LUT transfers.
+static char qrLog[32768];
+static unsigned qrUsed=0;
+static std::atomic_flag qrLock=ATOMIC_FLAG_INIT;
+static void qrRecord(const char* fmt,...) {
+    if(qrLock.test_and_set()) return;
+    if(qrUsed<sizeof(qrLog)-1){
+        va_list args; va_start(args,fmt);
+        int n=vsnprintf(qrLog+qrUsed,sizeof(qrLog)-qrUsed,fmt,args);
+        va_end(args);
+        if(n>0) qrUsed+=unsigned(n)<sizeof(qrLog)-qrUsed?unsigned(n):sizeof(qrLog)-qrUsed-1;
+    }
+    qrLock.clear();
+}
+static void qrFlush(){
+    if(qrLock.test_and_set()) return;
+    if(qrUsed){
+        mkdir("sd:/wiiu/logs",0777);
+        mkdir("sd:/wiiu/logs/quickresolution",0777);
+        static char path[160]{};
+        if(!path[0]) snprintf(path,sizeof(path),"sd:/wiiu/logs/quickresolution/trace-%llu.txt",(unsigned long long)OSGetTime());
+        if(FILE* f=fopen(path,"a")){
+            size_t written=fwrite(qrLog,1,qrUsed,f);
+            int result=fclose(f);
+            if(written==qrUsed && result==0) qrUsed=0;
+        }
+    }
+    qrLock.clear();
+}
+struct QRTrace {
+    const char* name; OSTime start;
+    explicit QRTrace(const char* n):name(n),start(OSGetTime()){qrRecord("QR BEGIN %s tick=%llu\n",name,(unsigned long long)start);}
+    ~QRTrace(){qrRecord("QR END %s %llu ms\n",name,(unsigned long long)OSTicksToMilliseconds(OSGetTime()-start));}
+};
+struct QRFlushOnExit { ~QRFlushOnExit(){qrFlush();} };
+
 #include <proc_ui/procui.h>
 
 #include <cmath>
@@ -23,7 +64,7 @@ struct QRTrace { const char* name; OSTime start; explicit QRTrace(const char* n)
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.30-colour-trace");
+WUPS_PLUGIN_VERSION("v1.3.31-colour-trace");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -609,11 +650,12 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback()
 {
+    QRFlushOnExit flush;
     QRTrace trace("config close");
     if(storageDirty){
         const auto stored=[&](){QRTrace trace("storage store");return WUPSStorageAPI_StoreU32(nullptr,"colourProfile",desiredColour);}();
-        OSReport("QR store result %d\n",int(stored));
-        if(stored==WUPS_STORAGE_ERROR_SUCCESS && [&](){QRTrace trace("storage save");const auto result=WUPSStorageAPI_SaveStorage(false);OSReport("QR save result %d\n",int(result));return result;}()==WUPS_STORAGE_ERROR_SUCCESS){storageDirty=false;storageStatus="Colour storage: saved";}
+        qrRecord("QR store result %d\n",int(stored));
+        if(stored==WUPS_STORAGE_ERROR_SUCCESS && [&](){QRTrace trace("storage save");const auto result=WUPSStorageAPI_SaveStorage(false);qrRecord("QR save result %d\n",int(result));return result;}()==WUPS_STORAGE_ERROR_SUCCESS){storageDirty=false;storageStatus="Colour storage: saved";}
         else storageStatus="Colour storage: save failed";
     }
     if (!gApplyOnMenuClose)
@@ -731,6 +773,7 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
+    QRFlushOnExit flush;
     QRTrace trace("application ends");
     if(colourActive) colourFault=true;
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
