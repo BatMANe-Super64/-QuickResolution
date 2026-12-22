@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.57-profile-persistence");
+WUPS_PLUGIN_VERSION("v1.3.58-app-reacquisition");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -311,6 +311,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static std::mutex colourLifecycleMutex;
  static bool colourMenuOpen=false;
  static unsigned colourChecks=0;
+ static bool incomingDisplayPending=false;
  static OSTime colourNextCheck=0;
  static void armColourChecks(){colourChecks=240;colourNextCheck=OSGetTime();}
  static const char* colourStatus="Colour: stock";
@@ -728,7 +729,7 @@ void ConfigMenuClosedCallback()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;
-    colourChecks=0;
+    if(!incomingDisplayPending) colourChecks=0;
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
@@ -803,6 +804,7 @@ ON_APPLICATION_START()
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
+    incomingDisplayPending=true;
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -827,6 +829,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 {
     std::unique_lock<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
+    incomingDisplayPending=false;
     colourChecks=0;
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
@@ -852,6 +855,7 @@ ON_APPLICATION_ENDS()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
+    incomingDisplayPending=false;
     colourChecks=0;
     if(colourActive) colourFault=true;
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -872,6 +876,13 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+   if(lock.owns_lock() && incomingDisplayPending && !colourMenuOpen && !exitRequested &&
+      !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+     incomingDisplayPending=false;
+     foregroundOwned=true;
+     armColourChecks();
+     if(!recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+   }
    if(lock.owns_lock() && overlayRequest){
      int direction=overlayRequest;overlayRequest=0;
      if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
