@@ -55,6 +55,7 @@ struct QRTrace {
 struct QRFlushOnExit { ~QRFlushOnExit(){qrFlush();} };
 
 #include <proc_ui/procui.h>
+#include <gx2/swap.h>
 
 #include <cmath>
 #include <cstdint>
@@ -64,7 +65,7 @@ struct QRFlushOnExit { ~QRFlushOnExit(){qrFlush();} };
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.31-colour-trace");
+WUPS_PLUGIN_VERSION("v1.3.32-colour-trace");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -541,6 +542,48 @@ constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
 AVMTvResolution gPendingResolution = kDefaultResolution;
 bool gApplyOnMenuClose = false;
+static std::atomic_flag recoveryLock=ATOMIC_FLAG_INIT;
+static std::atomic<bool> configOpen{false};
+static std::atomic<unsigned> recoveryChecks{0};
+static std::atomic<OSTime> recoveryNext{0};
+static void armColourRecovery(){
+    recoveryNext=OSGetTime();
+    recoveryChecks=desiredColour?12:0;
+    qrRecord("QR recovery armed profile=%u checks=%u delay=0\n",desiredColour,recoveryChecks.load());
+}
+static void checkColourRecovery(){
+    if(!recoveryChecks || configOpen || !foregroundOwned || exitRequested || gApplyOnMenuClose || colourPending || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
+    if(recoveryLock.test_and_set()) return;
+    if(recoveryChecks && OSGetTime()>=recoveryNext){
+        unsigned attempt=13-recoveryChecks.load();
+        --recoveryChecks;
+        {
+            QRTrace trace("HOME recovery check");
+            bool matrixOK=matrixMatch(matrixActive?matrixCurrent:matrixStock);
+            bool lutOK=true;
+            uint32_t check[384]{};
+            for(unsigned b=0;b<2;b++){
+                if(!colourTransfer(b,check,false)){lutOK=false;break;}
+                for(unsigned i=0;i<384;i++){
+                    unsigned j=i/3;
+                    uint32_t expected=lutActive?colourCurrent[i]:(((j==127?448u:512u)<<16)|(j*512u));
+                    if(check[i]!=expected) lutOK=false;
+                }
+            }
+            bool intact=colourActive&&!colourFault&&matrixOK&&lutOK;
+            qrRecord("QR recovery attempt=%u matrix=%d lut=%d intact=%d\n",attempt,int(matrixOK),int(lutOK),int(intact));
+            if(!intact && desiredColour){
+                colourFault=true;
+                bool stock=recoverColourAtForeground();
+                bool applied=stock&&applyColour(desiredColour);
+                qrRecord("QR recovery attempt=%u stock=%d reapplied=%d\n",attempt,int(stock),int(applied));
+            }
+        }
+        recoveryNext=OSGetTime()+OSMillisecondsToTicks(1000);
+    }
+    recoveryLock.clear();
+}
+
 uint64_t gRelaunchTitleId = 0;
 
 constexpr WUPSConfigItemMultipleValues::ValuePair kResolutionOptions[] = {
@@ -616,6 +659,8 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle)
 {
+    configOpen=true;
+    recoveryChecks=0;
     WUPSConfigCategory root(rootHandle);
     try
     {
@@ -650,6 +695,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback()
 {
+    struct CloseGuard { ~CloseGuard(){configOpen=false;} } closeGuard;
     QRFlushOnExit flush;
     QRTrace trace("config close");
     if(storageDirty){
@@ -669,6 +715,7 @@ void ConfigMenuClosedCallback()
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
+        armColourRecovery();
         return;
     }
     colourQueued=false; colourPending=false;
@@ -732,6 +779,7 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
+    recoveryChecks=0;
     QRTrace trace("application start");
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
@@ -751,9 +799,11 @@ ON_ACQUIRED_FOREGROUND()
         colourQueued=false; applyColour(pendingColour);
     }
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+    armColourRecovery();
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
+    recoveryChecks=0;
     QRTrace trace("exit requested");
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
@@ -763,6 +813,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
+    recoveryChecks=0;
     QRTrace trace("foreground released");
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
@@ -773,6 +824,7 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
+    recoveryChecks=0;
     QRFlushOnExit flush;
     QRTrace trace("application ends");
     if(colourActive) colourFault=true;
@@ -786,3 +838,9 @@ DEINITIALIZE_PLUGIN()
 {
     // No MMIO during loader teardown.
 }
+
+DECL_FUNCTION(void, GX2SwapScanBuffers) {
+    real_GX2SwapScanBuffers();
+    checkColourRecovery();
+}
+WUPS_MUST_REPLACE(GX2SwapScanBuffers, WUPS_LOADER_LIBRARY_GX2, GX2SwapScanBuffers);
