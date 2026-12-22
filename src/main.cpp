@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.67-stable-translation");
+WUPS_PLUGIN_VERSION("v1.3.68-sepia-matrix");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -382,6 +382,16 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
        matrixCurrent[0][1+5*row]=uint32_t(65536-sum);
      }
      for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
+   }
+   // Restore original TV sepia row gains after the validated translation.
+   // Leave DRC coefficients and all LUTs unchanged.
+   if(p==16||p==22||p==23){
+     const double tint[3][3]={{1.0,0.90,0.60},{1.0,0.86,0.68},{1.0,0.76,0.49}};
+     const unsigned k=p==16?0:p-21;
+     for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++){
+       const unsigned i=1+4*row+c;
+       matrixCurrent[0][i]=uint32_t(std::round(double(matrixCurrent[0][i])*tint[k][row]/32.0))*32u;
+     }
    }
    matrixActive=true;colourActive=true;
    for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),matrixCurrent[0][i]);
