@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.64-photographic-matrix");
+WUPS_PLUGIN_VERSION("v1.3.65-validated-translation");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -362,8 +362,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    }
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
    // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
-   if(p>=18 && p<=20){
-     const double sat=p==18?0.65:p==19?1.15:1.30;
+   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23){
+     const double sat=p==18?0.65:p==19?1.15:p==20?1.30:0.18;
      // Preserve original GamePad luminance for saturation profiles.
      for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
