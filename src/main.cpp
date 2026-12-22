@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.58-app-reacquisition");
+WUPS_PLUGIN_VERSION("v1.3.59-matched-sepia");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -383,20 +383,29 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      }
      for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
    }
-   // Tinted luminance on TV; retain a small amount of native chroma on DRC.
-   // DRC tint offsets are not yet mapped, so do not guess offset encodings.
+   // Compose the measured stock DRC RGB-to-output transform with the
+   // same tinted luminance transform used on TV. Preserve stock offsets.
    if(p==16 || p==17 || p==22 || p==23){
      const double tint[4][3]={{1.0,0.90,0.60},{1.0,0.95,0.85},{1.0,0.86,0.68},{1.0,0.76,0.49}};
      const unsigned tintIndex=p<=17?p-16:p-20;
+     const auto& gain=tint[tintIndex];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++){
        unsigned i=1+4*row+c;
-       matrixCurrent[0][i]=uint32_t(std::round(double(matrixMono[0][i])*tint[tintIndex][row]/32.0))*32u;
+       matrixCurrent[0][i]=uint32_t(std::round(double(matrixMono[0][i])*gain[row]/32.0))*32u;
      }
-     for(unsigned i:matrixChroma){
-       uint32_t raw=matrixStock[1][i];
-       int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);
-       q=int(std::round(q*0.18/32.0))*32;
-       matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
+     for(unsigned row=0;row<3;row++){
+       double scale=0.0;
+       for(unsigned k=0;k<3;k++){
+         uint32_t raw=matrixStock[1][1+4*row+k];
+         int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);
+         scale+=double(q)/65536.0*gain[k];
+       }
+       for(unsigned c=0;c<3;c++){
+         int q=int(std::round(scale*double(matrixMono[0][1+c])/32.0))*32;
+         if(q<=-65536 || q>=65536){colourStatus="Tint matrix range refused";return false;}
+         matrixCurrent[1][1+4*row+c]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
+       }
+       matrixCurrent[1][4+4*row]=matrixStock[1][4+4*row];
      }
    }
    matrixActive=true;colourActive=true;
