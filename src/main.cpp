@@ -1,6 +1,7 @@
 #include <avm/config.h>
 #include <avm/tv.h>
 #include <wups.h>
+#include <wups/storage.h>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -8,6 +9,10 @@
 #include <wups/config_api.h>
 #include <sysapp/launch.h>
 #include <coreinit/title.h>
+#include <coreinit/time.h>
+#include <coreinit/debug.h>
+
+struct QRTrace { const char* name; OSTime start; explicit QRTrace(const char* n):name(n),start(OSGetTime()){OSReport("QR BEGIN %s\n",name);} ~QRTrace(){OSReport("QR END %s %llu ms\n",name,(unsigned long long)OSTicksToMilliseconds(OSGetTime()-start));} };
 #include <proc_ui/procui.h>
 
 #include <cmath>
@@ -18,9 +23,11 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.29-colour-experimental");
+WUPS_PLUGIN_VERSION("v1.3.30-colour-trace");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
+WUPS_USE_WUT_DEVOPTAB();
+WUPS_USE_STORAGE("super64_quickresolution");
 
 namespace
 {
@@ -300,8 +307,11 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourQueued=false;
  static unsigned pendingColour=0;
  static unsigned desiredColour=0;
+ static bool storageDirty=false;
+ static const char* storageStatus="Colour storage: not initialized";
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
+    QRTrace trace(bank ? (write ? "DRC LUT write" : "DRC LUT read") : (write ? "TV LUT write" : "TV LUT read"));
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
    uint32_t saved[5]; for(unsigned i=0;i<5;i++) saved[i]=rd(lut(regs[i]));
    if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) {colourStatus="Colour: selector snapshot refused";return false;}
@@ -343,6 +353,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    return ok;
  }
  static bool applyMatrix(unsigned p){
+    QRTrace trace("matrix apply");
    if(rd(lut(0x1850))!=0||rd(lut(0x1A50))!=1||!matrixMatch(matrixStock)||!matrixMatch(matrixStock)){
      colourStatus="Matrix: stock guard refused";return false;
    }
@@ -409,6 +420,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  // A title transition may reset hardware before our release callback.
  // Clear stale ownership only after positively identifying stock hardware.
  static bool recoverColourAtForeground(){
+    QRTrace trace("foreground recovery");
    if(!colourFault && !colourActive) return true;
    if(rd(lut(0x1850))!=0 || rd(lut(0x1A50))!=1 || !matrixMatch(matrixStock)) return false;
    uint32_t check[384]{};
@@ -424,6 +436,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    return true;
  }
  static bool applyColour(unsigned p) {
+    QRTrace trace("colour apply");
    if(colourFault || (colourActive && !restoreColour())) {
      if(!recoverColourAtForeground()){colourStatus="Colour: reset not stock - retry in foreground";return false;}
    }
@@ -481,7 +494,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
  constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;} }
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;storageDirty=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
@@ -568,6 +581,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
+        root.add(WUPSConfigItemStub::Create(storageStatus));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -595,6 +609,13 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback()
 {
+    QRTrace trace("config close");
+    if(storageDirty){
+        const auto stored=[&](){QRTrace trace("storage store");return WUPSStorageAPI_StoreU32(nullptr,"colourProfile",desiredColour);}();
+        OSReport("QR store result %d\n",int(stored));
+        if(stored==WUPS_STORAGE_ERROR_SUCCESS && [&](){QRTrace trace("storage save");const auto result=WUPSStorageAPI_SaveStorage(false);OSReport("QR save result %d\n",int(result));return result;}()==WUPS_STORAGE_ERROR_SUCCESS){storageDirty=false;storageStatus="Colour storage: saved";}
+        else storageStatus="Colour storage: save failed";
+    }
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
@@ -648,6 +669,11 @@ void ConfigMenuClosedCallback()
 
 INITIALIZE_PLUGIN()
 {
+    uint32_t saved=0;
+    const auto result=WUPSStorageAPI_GetU32(nullptr,"colourProfile",&saved);
+    if(result==WUPS_STORAGE_ERROR_SUCCESS && saved<=21){desiredColour=pendingColour=saved;storageStatus="Colour storage: loaded";}
+    else if(result==WUPS_STORAGE_ERROR_NOT_FOUND) storageStatus="Colour storage: new";
+    else storageStatus="Colour storage: load failed";
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
         IsSupportedResolution(static_cast<uint32_t>(configuredResolution)))
@@ -664,6 +690,7 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
+    QRTrace trace("application start");
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -674,6 +701,7 @@ ON_APPLICATION_START()
 }
 ON_ACQUIRED_FOREGROUND()
 {
+    QRTrace trace("foreground acquired");
     foregroundOwned=true;
     exitRequested=false;
     if(colourFault || colourActive) recoverColourAtForeground();
@@ -684,6 +712,7 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
+    QRTrace trace("exit requested");
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
@@ -692,6 +721,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
+    QRTrace trace("foreground released");
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
@@ -701,6 +731,7 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
+    QRTrace trace("application ends");
     if(colourActive) colourFault=true;
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     colourStatus="Colour: awaiting foreground verification";
