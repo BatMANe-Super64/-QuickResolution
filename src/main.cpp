@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.80-home-scaler-recovery");
+WUPS_PLUGIN_VERSION("v1.3.81-home-trace");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -44,8 +44,12 @@ static void wr(uintptr_t a,uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(a)=v;
     asm volatile("eieio; sync" ::: "memory");
 }
+static void traceSelector(uint32_t idx,uint32_t got) {
+ FILE* f=std::fopen("/vol/external01/qr-scaler-trace.txt","a");
+ if(f){std::fprintf(f,"SELECTOR FAIL requested=%08X actual=%08X\n",unsigned(idx),unsigned(got));std::fclose(f);}
+}
 static bool readWord(uint32_t idx,uint32_t& value) {
-    wr(CI,idx); if(rd(CI)!=idx) return false;
+    wr(CI,idx); const uint32_t got=rd(CI); if(got!=idx){traceSelector(idx,got);return false;}
     value=rd(CD); return true;
 }
 // Read all selector candidates, including aliases; never write coefficient data.
@@ -57,7 +61,7 @@ static bool snapshot(uint32_t (&out)[4][9][4],uint32_t (&next)[4][9][4]) {
     return true;
 }
 static bool putField(uint32_t idx,uint32_t value,uint32_t strobe) {
-    wr(CI,idx); if(rd(CI)!=idx) return false;
+    wr(CI,idx); const uint32_t got=rd(CI); if(got!=idx){traceSelector(idx,got);return false;}
     wr(CD,(value&0x3fff3fffu)|strobe);
     return true;
 }
@@ -199,30 +203,19 @@ static const char* filterStatus="Stock / not applied";
 static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
-static bool scalerStockMode() {
- return geometryOK() && rd(EN)==1 && rd(TAP)==0x303 &&
-        rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400;
-}
-// HOME may reset the entire scaler before the release callback runs.
-// Only discard ownership after verifying the original stock snapshot.
-static bool reconcileScalerStock() {
- if(!scalerStockMode()) return false;
- if(nearestActive && !auxDirty) {
-   if(!scalerStockMode()) return false;
- } else {
-   uint32_t now[4][9][4]{}, indices[4][9][4]{};
-   const uint32_t selector=rd(CI);
-   bool ok=snapshot(now,indices);
-   wr(CI,selector);
-   if(!ok || rd(CI)!=selector || !scalerStockMode()) return false;
-   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
-     if(now[b][p][k]!=stock[b][p][k] || indices[b][p][k]!=stockNext[b][p][k]) return false;
+static void scalerTrace(const char* stage,bool hardware) {
+ FILE* f=std::fopen("/vol/external01/qr-scaler-trace.txt","a");
+ if(!f)return;
+ std::fprintf(f,"%s ticks=%llu active=%u nearest=%u aux=%u fault=%u desired=%u applied=%u status=%s\n",stage,(unsigned long long)OSGetTime(),unsigned(scalerActive),unsigned(nearestActive),unsigned(auxDirty),unsigned(recoveryFailed),desiredFilter,appliedFilter,filterStatus);
+ if(hardware && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+ const uintptr_t regs[]={CI,EN,TAP,H,V,HP0,HP1,VP0,0xFC206584u,0xFC2065A4u,0xFC2065B4u,0xFC2065C4u};
+ for(auto a:regs)std::fprintf(f," %08X=%08X",unsigned(a),unsigned(rd(a)));
+ std::fprintf(f,"\n");
  }
- recoveryFailed=false; auxDirty=false; nearestActive=false; scalerActive=false; appliedFilter=0;
- filterStatus="Stock verified"; return true;
+ std::fclose(f);
 }
 static bool restoreScaler() {
- if((recoveryFailed || scalerActive) && scalerStockMode() && reconcileScalerStock()) return true;
+ scalerTrace("RESTORE_ENTER",true);
  if(recoveryFailed) return false;
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
@@ -233,7 +226,7 @@ static bool restoreScaler() {
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
-  filterStatus="Display changed - reboot before further tests"; return false;
+  filterStatus="Display changed - reboot before further tests"; scalerTrace("RESTORE_GUARD_REFUSED",true); return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
  if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux restore failed - reboot"; return false; }
@@ -251,6 +244,7 @@ static bool restoreScaler() {
  return ok;
 }
 static bool applyScaler(unsigned filter) {
+ scalerTrace("APPLY_ENTER",true);
  if(!restoreScaler()) return false;
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
@@ -318,6 +312,7 @@ static bool applyScaler(unsigned filter) {
  }
  wr(EN,1); scalerActive=true; appliedFilter=filter;
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
+ scalerTrace("APPLY_END",true);
  return rd(EN)==1;
 }
 constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"}};
@@ -778,7 +773,7 @@ void ConfigMenuClosedCallback()
             else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
-        if(filterPending) { filterPending=false; if(foregroundOwned && !exitRequested && applyScaler(pendingFilter)) desiredFilter=pendingFilter; pendingFilter=desiredFilter; }
+        if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
     colourQueued=false; colourPending=false;
@@ -854,6 +849,7 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    scalerTrace("ACQUIRED_ENTER",true);
     armColourChecks();
     foregroundOwned=true;
     exitRequested=false;
@@ -861,7 +857,6 @@ ON_ACQUIRED_FOREGROUND()
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
-    if(!gApplyOnMenuClose && !exitRequested && (recoveryFailed || scalerActive) && scalerStockMode()) reconcileScalerStock();
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
 ON_APPLICATION_REQUESTS_EXIT()
@@ -881,12 +876,14 @@ ON_APPLICATION_REQUESTS_EXIT()
 ON_RELEASE_FOREGROUND()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    scalerTrace("RELEASE_ENTER",true);
     closeOverlay();
     colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    scalerTrace("RELEASE_END",false);
     foregroundOwned=false;
     pendingFilter=desiredFilter;
 }
