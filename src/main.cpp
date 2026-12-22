@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.69-drc-sepia");
+WUPS_PLUGIN_VERSION("v1.3.70-overlay-workspace");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -482,7 +482,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    if(!p) return true;
    if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
    if(p>25) return false;
-   uint32_t check[384]{}, target[2][384]{};
+   uint32_t check[384]{};
+   // Serialized by colourLifecycleMutex; avoid enlarged LUT workspace on game render stacks.
+   static uint32_t target[2][384]{};
    for(unsigned b=0;b<2;b++) {
      if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
      if(!colourEqual(check,colourStock[b])) {colourStatus="Colour: capture mismatch";return false;}
