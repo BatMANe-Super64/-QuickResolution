@@ -24,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.51-home-recovery-reference");
+WUPS_PLUGIN_VERSION("v1.3.52-matrix-home-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -425,14 +425,16 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    // remain locked out; only stock or our last verified target is accepted.
    bool matrixNeedsRestore=false, lutNeedsRestore=false;
    for(unsigned b=0;b<2;b++){
-     bool stock=true, owned=matrixActive;
+     // HOME may reset individual matrix registers before the rest of the bank.
+     // Accept only stable values individually identified as stock or our target.
+     uint32_t snapshot[13]{};
      for(unsigned i=0;i<13;i++){
        const uint32_t v=rd(matrixAddr(b,i));
-       stock=stock && v==matrixStock[b][i];
-       owned=owned && v==matrixCurrent[b][i];
+       snapshot[i]=v;
+       if(v!=matrixStock[b][i] && (!matrixActive || v!=matrixCurrent[b][i])) return false;
+       matrixNeedsRestore |= v!=matrixStock[b][i];
      }
-     if(!stock && !owned) return false;
-     matrixNeedsRestore |= !stock;
+     for(unsigned i=0;i<13;i++) if(rd(matrixAddr(b,i))!=snapshot[i]) return false;
    }
    uint32_t check[384]{};
    for(unsigned b=0;b<2;b++){
