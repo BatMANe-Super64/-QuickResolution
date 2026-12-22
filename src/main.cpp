@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.70-overlay-workspace");
+WUPS_PLUGIN_VERSION("v1.3.71-overlay-first");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -880,13 +880,6 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(lock.owns_lock() && incomingDisplayPending && !colourMenuOpen && !exitRequested &&
-      !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
-     incomingDisplayPending=false;
-     foregroundOwned=true;
-     armColourChecks();
-     if(!recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
-   }
    if(lock.owns_lock() && overlayRequest){
      int direction=overlayRequest;overlayRequest=0;
      if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
@@ -900,7 +893,15 @@ DEINITIALIZE_PLUGIN()
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
+       return; // Manual operation gets its own frame, before automatic recovery.
      }
+   }
+   if(lock.owns_lock() && incomingDisplayPending && !colourMenuOpen && !exitRequested &&
+      !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+     incomingDisplayPending=false;
+     foregroundOwned=true;
+     armColourChecks();
+     if(!recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
    }
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
