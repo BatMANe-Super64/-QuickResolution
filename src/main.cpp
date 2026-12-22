@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.88-early-release");
+WUPS_PLUGIN_VERSION("v1.3.89-deferred-scaler");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -312,6 +312,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourMenuOpen=false;
  static unsigned colourChecks=0;
  static bool incomingDisplayPending=false;
+ static unsigned scalerStartupFrames=0;
+ static bool scalerHandoff=false;
  static OSTime colourNextCheck=0;
  static void armColourChecks(){colourChecks=240;colourNextCheck=OSGetTime();}
  static const char* colourStatus="Colour: stock";
@@ -820,6 +822,7 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
+    scalerStartupFrames=3; scalerHandoff=false;
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -838,7 +841,7 @@ ON_ACQUIRED_FOREGROUND()
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
-    if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+    scalerHandoff=false; scalerStartupFrames=3;
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
@@ -865,6 +868,7 @@ ON_RELEASE_FOREGROUND()
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
+    scalerStartupFrames=0; scalerHandoff=true;
 }
 ON_APPLICATION_ENDS()
 {
@@ -900,6 +904,7 @@ DEINITIALIZE_PLUGIN()
          unsigned next=(desiredColour+36+direction)%36;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
+         scalerStartupFrames=0;
          unsigned next=(desiredFilter+11+direction)%11;
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
@@ -911,6 +916,9 @@ DEINITIALIZE_PLUGIN()
      incomingDisplayPending=false;
      foregroundOwned=true;
      armColourChecks();
+   }
+   if(lock.owns_lock() && scalerStartupFrames && !scalerHandoff && !colourMenuOpen && !exitRequested && !gApplyOnMenuClose && foregroundOwned && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {
+     if(--scalerStartupFrames==0 && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
    }
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
@@ -961,6 +969,7 @@ WUPS_MUST_REPLACE(VPADRead,WUPS_LOADER_LIBRARY_VPAD,VPADRead);
  DECL_FUNCTION(void, ProcUIDrawDoneRelease) {
     {
         std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+        if(lock.owns_lock()){scalerHandoff=true; scalerStartupFrames=0;}
         if(lock.owns_lock() && foregroundOwned && scalerActive && !recoveryFailed &&
            ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {
             restoreScaler();
