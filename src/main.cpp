@@ -24,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.54-acid-trip");
+WUPS_PLUGIN_VERSION("v1.3.55-cinematic-balance");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -380,6 +380,21 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      }
      for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
    }
+   // Tinted luminance on TV; retain a small amount of native chroma on DRC.
+   // DRC tint offsets are not yet mapped, so do not guess offset encodings.
+   if(p==22 || p==23){
+     const double tint[2][3]={{1.0,0.86,0.68},{1.0,0.76,0.49}};
+     for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++){
+       unsigned i=1+4*row+c;
+       matrixCurrent[0][i]=uint32_t(std::round(double(matrixMono[0][i])*tint[p-22][row]/32.0))*32u;
+     }
+     for(unsigned i:matrixChroma){
+       uint32_t raw=matrixStock[1][i];
+       int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);
+       q=int(std::round(q*0.18/32.0))*32;
+       matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
+     }
+   }
    matrixActive=true;colourActive=true;
    for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),matrixCurrent[0][i]);
    wr(matrixAddr(0,0),1);
@@ -497,11 +512,11 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      }
      if(p>=12 && p<=14 && c==p-12) y=x*x*x;
      if(p==16 || p==17) { const double tone[3]={1.0,0.83,0.62}; y=(p==16?x:x*x*(3-2*x))*tone[c]; }
-     if(p==22) { const double tone[3]={0.98,0.87,0.72}; y=(0.04+0.96*(0.65*x+0.35*x*x*(3-2*x)))*tone[c]; }
-     if(p==23) { const double tone[3]={1.0,0.80,0.55}; y=(0.02+0.98*(x+0.35*x*(1-x)*(2*x-1)))*tone[c]; }
+     if(p==22) { y=0.025+0.975*(0.65*x+0.35*x*x*(3-2*x)); }
+     if(p==23) { y=x+0.45*x*(1-x)*(2*x-1); }
      if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
      // Static psychedelic channel separation; no temporal modulation.
-     if(p==25) { const double low[3]={0.24,0.0,0.32}; const double high[3]={0.90,1.0,0.96}; const double gamma[3]={2.6,0.48,3.8}; y=low[c]+(high[c]-low[c])*std::pow(x,gamma[c]); }
+     if(p==25) { const double gamma[3]={1.85,0.65,2.45}; double t=std::pow(x,gamma[c]); y=t+0.65*t*(1-t)*(2*t-1); }
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -510,8 +525,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
    // Descending staircase with zero delta avoids assuming signed slope support.
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
-   if((p==16||p==17||p==22||p==23)&&!applyMatrix(15)) return false;
-   if(p==21&&!applyMatrix(19)) return false;
+   if((p==16||p==17)&&!applyMatrix(15)) return false;
+   if((p==22||p==23)&&!applyMatrix(p)) return false;
+   if((p==21||p==25)&&!applyMatrix(19)) return false;
    lutActive=true;
    bool ok=true;
    for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target,true);
