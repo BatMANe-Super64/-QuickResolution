@@ -12,8 +12,6 @@
 #include <proc_ui/procui.h>
 
 #include <cmath>
-#include <mutex>
-#include <coreinit/time.h>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -21,7 +19,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.43-colour-recovery");
+WUPS_PLUGIN_VERSION("v1.3.42-colour-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -307,8 +305,6 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static unsigned desiredColour=0;
  static bool storageDirty=false;
  static const char* storageStatus="Colour storage: not initialized";
- static std::mutex colourLifecycleMutex;
- static bool colourMenuOpen=false;
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
@@ -490,7 +486,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
  constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours (Diagnostic)"},{8,"Golden Hour (Experimental)"},{9,"Arctic (Experimental)"},{10,"Velvet (Experimental)"},{11,"Cinema 35 (Experimental)"},{12,"Channel 0 Suppression (Diagnostic)"},{13,"Channel 1 Suppression (Diagnostic)"},{14,"Channel 2 Suppression (Diagnostic)"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold (Experimental)"},{17,"Classic Photographic (Experimental)"},{18,"Muted Colour (Experimental)"},{19,"Vivid Natural (Experimental)"},{20,"Technicolor (Experimental)"},{21,"Vivid Sharp (Experimental)"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;storageDirty=true;} }
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=21){pendingColour=value;desiredColour=value;colourPending=true;storageDirty=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
@@ -552,7 +548,6 @@ void OnResolutionChanged(ConfigItemMultipleValues* item, uint32_t newValue)
 
 void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     (void)item;
     if (!value)
     {
@@ -572,8 +567,6 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle)
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    colourMenuOpen=true;
     WUPSConfigCategory root(rootHandle);
     try
     {
@@ -601,7 +594,6 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     }
     catch (...)
     {
-        colourMenuOpen=false;
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
@@ -609,12 +601,13 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    colourMenuOpen=false;
-    if(storageDirty){
+    // Persist only after a user selection; never hold the display lifecycle lock
+    // during SD storage I/O. Hardware apply remains the v1.3.29 implementation.
+    if(storageDirty) {
         const auto stored=WUPSStorageAPI_StoreU32(nullptr,"colourProfile",desiredColour);
-        if(stored==WUPS_STORAGE_ERROR_SUCCESS && WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS){storageDirty=false;storageStatus="Colour storage: saved";}
-        else storageStatus="Colour storage: save failed";
+        if(stored==WUPS_STORAGE_ERROR_SUCCESS && WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS) {
+            storageDirty=false; storageStatus="Colour storage: saved";
+        } else storageStatus="Colour storage: save failed";
     }
     if (!gApplyOnMenuClose)
     {
@@ -671,8 +664,10 @@ INITIALIZE_PLUGIN()
 {
     uint32_t saved=0;
     const auto result=WUPSStorageAPI_GetU32(nullptr,"colourProfile",&saved);
-    if(result==WUPS_STORAGE_ERROR_SUCCESS && saved<=21){desiredColour=pendingColour=saved;storageStatus="Colour storage: loaded";}
-    else if(result==WUPS_STORAGE_ERROR_NOT_FOUND) storageStatus="Colour storage: new";
+    if(result==WUPS_STORAGE_ERROR_SUCCESS && saved<=21) {
+        desiredColour=pendingColour=saved;
+        storageStatus="Colour storage: loaded";
+    } else if(result==WUPS_STORAGE_ERROR_NOT_FOUND) storageStatus="Colour storage: new";
     else storageStatus="Colour storage: load failed";
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
@@ -690,8 +685,6 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    colourMenuOpen=false;
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -702,7 +695,6 @@ ON_APPLICATION_START()
 }
 ON_ACQUIRED_FOREGROUND()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     foregroundOwned=true;
     exitRequested=false;
     if(colourFault || colourActive) recoverColourAtForeground();
@@ -713,7 +705,6 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
@@ -722,7 +713,6 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
@@ -732,7 +722,6 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
-    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(colourActive) colourFault=true;
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
     colourStatus="Colour: awaiting foreground verification";
