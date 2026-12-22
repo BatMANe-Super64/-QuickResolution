@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <mutex>
+#include <atomic>
 #include <coreinit/time.h>
 #include <cstdint>
 #include <optional>
@@ -21,7 +22,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.38-colour-recovery");
+WUPS_PLUGIN_VERSION("v1.3.39-colour-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -308,6 +309,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool storageDirty=false;
  static const char* storageStatus="Colour storage: not initialized";
  static std::mutex colourLifecycleMutex;
+ static std::atomic<bool> colourForegroundSuspended{true};
  static bool colourMenuOpen=false;
  static unsigned colourChecks=0;
  static OSTime colourNextCheck=0;
@@ -694,6 +696,7 @@ INITIALIZE_PLUGIN()
 // Never access display registers from late application teardown.
 ON_APPLICATION_START()
 {
+    colourForegroundSuspended.store(true);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;colourChecks=0;
     if(colourActive) colourFault=true;
@@ -707,6 +710,7 @@ ON_APPLICATION_START()
 ON_ACQUIRED_FOREGROUND()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    colourForegroundSuspended.store(false);
     armColourChecks();
     foregroundOwned=true;
     exitRequested=false;
@@ -718,6 +722,7 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
+    colourForegroundSuspended.store(true);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourChecks=0;
     colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
@@ -728,6 +733,7 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
+    colourForegroundSuspended.store(true);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
@@ -739,6 +745,7 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
+    colourForegroundSuspended.store(true);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourChecks=0;
     if(colourActive) colourFault=true;
@@ -756,8 +763,9 @@ DEINITIALIZE_PLUGIN()
  // Bounded post-initialization checks on the game's normal frame path.
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
+   if(colourForegroundSuspended.load()) return;
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(!lock.owns_lock() || colourForegroundSuspended.load() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
    colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
@@ -765,9 +773,12 @@ DEINITIALIZE_PLUGIN()
    if(current&&matrixActive) current=matrixMatch(matrixCurrent);
    if(current&&lutActive){
      uint32_t check[384]{};
-     for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) current=false;
+     for(unsigned b=0;b<2;b++) {
+       if(colourForegroundSuspended.load() || !ProcUIInForeground()) return;
+       if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) current=false;
+     }
    }
-   if(current) return;
+   if(current || colourForegroundSuspended.load() || !ProcUIInForeground()) return;
    if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
    applyColour(desiredColour);
  }
