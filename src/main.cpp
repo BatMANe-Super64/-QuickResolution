@@ -545,11 +545,13 @@ bool gApplyOnMenuClose = false;
 static std::atomic_flag recoveryLock=ATOMIC_FLAG_INIT;
 static std::atomic<bool> configOpen{false};
 static std::atomic<unsigned> recoveryChecks{0};
-static std::atomic<OSTime> recoveryNext{0};
+static OSTime recoveryNext=0;
 static void armColourRecovery(){
+    if(recoveryLock.test_and_set()) return;
     recoveryNext=OSGetTime();
     recoveryChecks=desiredColour?12:0;
     qrRecord("QR recovery armed profile=%u checks=%u delay=0\n",desiredColour,recoveryChecks.load());
+    recoveryLock.clear();
 }
 static void checkColourRecovery(){
     if(!recoveryChecks || configOpen || !foregroundOwned || exitRequested || gApplyOnMenuClose || colourPending || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
