@@ -21,7 +21,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.41-colour-recovery");
+WUPS_PLUGIN_VERSION("v1.3.42-colour-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -311,7 +311,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourMenuOpen=false;
  static unsigned colourChecks=0;
  static OSTime colourNextCheck=0;
- static void armColourChecks(){colourChecks=240;colourNextCheck=OSGetTime();}
+ static OSTime colourStableSince=0;
+ static void armColourChecks(){colourChecks=240;colourNextCheck=OSGetTime();colourStableSince=0;}
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
@@ -577,6 +578,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=true;
+    colourStableSince=0;
     WUPSConfigCategory root(rootHandle);
     try
     {
@@ -619,14 +621,15 @@ void ConfigMenuClosedCallback()
         if(stored==WUPS_STORAGE_ERROR_SUCCESS && WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS){storageDirty=false;storageStatus="Colour storage: saved";}
         else storageStatus="Colour storage: save failed";
     }
-    armColourChecks();
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
         if(ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {foregroundOwned=true;exitRequested=false;}
         if(colourPending) {
             colourPending=false;
-            if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
+            colourChecks=0; colourStableSince=0;
+            if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { if(colourFault) recoverColourAtForeground(); colourQueued=false; applyColour(pendingColour); }
+            else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
@@ -711,7 +714,7 @@ ON_ACQUIRED_FOREGROUND()
     exitRequested=false;
     if(colourFault || colourActive) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
-        if(applyColour(pendingColour)) colourQueued=false;
+        colourQueued=false; applyColour(pendingColour);
     }
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
@@ -756,21 +759,23 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || (!desiredColour && !colourQueued) || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
    colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
-   if(colourQueued) {
-     if(applyColour(desiredColour)) colourQueued=false;
-     return;
-   }
    bool current=colourActive&&!colourFault;
    if(current&&matrixActive) current=matrixMatch(matrixCurrent);
    if(current&&lutActive){
      uint32_t check[384]{};
      for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) current=false;
    }
-   if(current) return;
+   if(current) {
+     const OSTime now=OSGetTime();
+     if(!colourStableSince) colourStableSince=now;
+     if(now-colourStableSince>=OSMillisecondsToTicks(1000)) colourChecks=0;
+     return;
+   }
+   colourStableSince=0;
    if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
    applyColour(desiredColour);
  }
