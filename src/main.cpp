@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.84-home-recovery");
+WUPS_PLUGIN_VERSION("v1.3.85-home-stock");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -190,7 +190,6 @@ static bool restoreAux() {
 static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
 static bool recoveryFailed=false;
-static bool scalerReleaseDeferred=false;
 static unsigned desiredFilter=0;
 static unsigned pendingFilter=0, appliedFilter=0;
 static bool filterPending=false;
@@ -201,32 +200,14 @@ static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
 static bool restoreScaler() {
- if(scalerReleaseDeferred && !ProcUIInForeground()) return false;
  if(recoveryFailed) return false;
- if(scalerReleaseDeferred && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
-    bool ok=nearestActive && !auxDirty;
-    if(!nearestActive) {
-        uint32_t now[4][9][4]{}, next[4][9][4]{};
-        const uint32_t index=rd(CI);
-        ok=snapshot(now,next);
-        wr(CI,index);
-        ok=ok && rd(CI)==index;
-        for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
-            if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) ok=false;
-    }
-    if(ok && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
-        scalerActive=nearestActive=auxDirty=scalerReleaseDeferred=false;
-        appliedFilter=0; filterStatus="Stock verified"; return true;
-    }
-    return false;
- }
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
  wr(H,0); wr(V,0x01000000u);
  if(rd(H)!=0 || rd(V)!=0x01000000u) { recoveryFailed=true; return false; }
- nearestActive=false; scalerActive=false; scalerReleaseDeferred=false; appliedFilter=0; filterStatus="Stock verified"; return true;
+ nearestActive=false; scalerActive=false; appliedFilter=0; filterStatus="Stock verified"; return true;
  }
- if(!scalerActive) {scalerReleaseDeferred=false;return true;}
+ if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
   filterStatus="Display changed - reboot before further tests"; return false;
@@ -242,7 +223,7 @@ static bool restoreScaler() {
  for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) ok=false;
  wr(CI,savedIndex); ok=ok&&rd(CI)==savedIndex&&rd(HP0)==0x2D400&&rd(HP1)==0x2D400&&rd(VP0)==0x2D400;
  if(ok) { wr(EN,1); ok=rd(EN)==1; }
- if(ok) { scalerActive=false; appliedFilter=0; scalerReleaseDeferred=false; }
+ if(ok) { scalerActive=false; appliedFilter=0; }
  filterStatus=ok?"Stock verified":"Restore failed - reboot console";
  return ok;
 }
@@ -881,15 +862,7 @@ ON_RELEASE_FOREGROUND()
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
-    // HOME may already have changed scanout before this callback.
-    // Do not convert a read-only ownership refusal into a permanent fault.
-    if(foregroundOwned && scalerActive && !recoveryFailed) {
-        if(!ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown() ||
-           (nearestActive ? (rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303)
-                          : (!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400))) {
-            scalerReleaseDeferred=true;
-        } else if(!restoreScaler()) recoveryFailed=true;
-    }
+    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
 }
@@ -963,6 +936,13 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
     constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
     for(int32_t i=0;i<result;i++){
         auto& v=buffers[i];
+        // Restore while the application still owns the display, if HOME is
+        // delivered through VPAD. Never consume HOME or change the preference.
+        if((v.trigger&VPAD_BUTTON_HOME) && foregroundOwned && scalerActive &&
+           !recoveryFailed && !exitRequested && !gApplyOnMenuClose &&
+           ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {
+            restoreScaler();
+        }
         constexpr uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_ZL;
         const bool chordHeld=(v.hold&chord)==chord;
         if(chordHeld&&!overlayChordHeld) toggleOverlay();
