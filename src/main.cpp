@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.59-matched-sepia");
+WUPS_PLUGIN_VERSION("v1.3.60-photographic-tones");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -386,7 +386,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    // Compose the measured stock DRC RGB-to-output transform with the
    // same tinted luminance transform used on TV. Preserve stock offsets.
    if(p==16 || p==17 || p==22 || p==23){
-     const double tint[4][3]={{1.0,0.90,0.60},{1.0,0.95,0.85},{1.0,0.86,0.68},{1.0,0.76,0.49}};
+     const double tint[4][3]={{1.0,0.94,0.85},{1.0,0.98,0.95},{1.0,0.91,0.84},{1.0,0.85,0.76}};
      const unsigned tintIndex=p<=17?p-16:p-20;
      const auto& gain=tint[tintIndex];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++){
