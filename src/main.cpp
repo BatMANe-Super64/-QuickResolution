@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.90-home-stock");
+WUPS_PLUGIN_VERSION("v1.3.91-sync-startup");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -313,6 +313,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static unsigned colourChecks=0;
  static bool incomingDisplayPending=false;
  static unsigned scalerStartupFrames=0;
+ static bool scalerIncoming=false;
+ static unsigned scalerReadyChecks=0;
  static bool scalerHandoff=false;
  static OSTime colourNextCheck=0;
  static void armColourChecks(){colourChecks=240;colourNextCheck=OSGetTime();}
@@ -822,7 +824,8 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
-    scalerStartupFrames=3; scalerHandoff=false;
+    scalerStartupFrames=0; scalerHandoff=false;
+    scalerIncoming=true; scalerReadyChecks=0;
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -841,7 +844,7 @@ ON_ACQUIRED_FOREGROUND()
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
-    scalerHandoff=false; scalerStartupFrames=3;
+    scalerHandoff=false; scalerStartupFrames=scalerIncoming?0:3;
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
@@ -869,7 +872,7 @@ ON_RELEASE_FOREGROUND()
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
-    scalerStartupFrames=0; scalerHandoff=true;
+    scalerStartupFrames=0; scalerHandoff=true; scalerIncoming=false;
 }
 ON_APPLICATION_ENDS()
 {
@@ -905,7 +908,7 @@ DEINITIALIZE_PLUGIN()
          unsigned next=(desiredColour+36+direction)%36;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
-         scalerStartupFrames=0;
+         scalerStartupFrames=0; scalerIncoming=false;
          unsigned next=(desiredFilter+11+direction)%11;
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
@@ -921,7 +924,7 @@ DEINITIALIZE_PLUGIN()
    if(lock.owns_lock() && scalerStartupFrames && !scalerHandoff && !colourMenuOpen && !exitRequested && !gApplyOnMenuClose && foregroundOwned && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {
      if(--scalerStartupFrames==0 && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
    }
-   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || (!desiredColour && !scalerIncoming) || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
    colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
@@ -931,9 +934,17 @@ DEINITIALIZE_PLUGIN()
      uint32_t check[384]{};
      for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])) current=false;
    }
-   if(current) return;
-   if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
-   applyColour(desiredColour);
+   bool colourReady=current;
+   if(!current && desiredColour){
+     if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
+     colourReady=applyColour(desiredColour);
+   }
+   if(!desiredColour) colourReady=!colourActive&&!colourFault;
+   if(scalerIncoming && !scalerHandoff && !incomingDisplayPending){
+     if(recoveryFailed || scalerActive || !desiredFilter){scalerIncoming=false; return;}
+     if(!colourReady || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400){scalerReadyChecks=0; return;}
+     if(++scalerReadyChecks>=2){scalerIncoming=false; applyScaler(desiredFilter);}
+   }
  }
  WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
 
