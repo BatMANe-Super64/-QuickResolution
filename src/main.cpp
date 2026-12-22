@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.75-cinematic-collection");
+WUPS_PLUGIN_VERSION("v1.3.76-home-sharpness-recovery");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -901,6 +901,27 @@ DEINITIALIZE_PLUGIN()
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
+         // HOME can replace the display state without an application restart.
+         // Reconcile only a completely verified stock snapshot; never write stale coefficients.
+         if(scalerActive && !recoveryFailed && geometryOK() &&
+            rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 &&
+            rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
+           if(nearestActive && !auxDirty) {
+             nearestActive=false; scalerActive=false; appliedFilter=0;
+           } else if(!nearestActive) {
+             uint32_t now[4][9][4]{}, indices[4][9][4]{};
+             const uint32_t selector=rd(CI);
+             bool stockOK=snapshot(now,indices);
+             wr(CI,selector);
+             stockOK=stockOK && rd(CI)==selector;
+             for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+               if(now[b][p][k]!=stock[b][p][k] || indices[b][p][k]!=stockNext[b][p][k]) stockOK=false;
+             if(stockOK && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 &&
+                rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
+               auxDirty=false; scalerActive=false; appliedFilter=0;
+             }
+           }
+         }
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
