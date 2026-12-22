@@ -623,11 +623,10 @@ void ConfigMenuClosedCallback()
         } else storageStatus="Colour storage: save failed";
     }
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    const bool manualColourChange=colourPending;
     colourMenuOpen=false;
-    // Keep normal manual changes immediate; never retry a refused selection.
-    if(!manualColourChange && desiredColour && !gApplyOnMenuClose) armColourChecks();
-    else colourChecks=0;
+    // Normal Aroma menu closure is not a foreground reacquisition.
+    // Manual profile changes remain one-shot operations.
+    colourChecks=0;
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
