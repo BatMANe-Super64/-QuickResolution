@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.83-home-diagnostic");
+WUPS_PLUGIN_VERSION("v1.3.84-home-recovery");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -190,25 +190,43 @@ static bool restoreAux() {
 static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
 static bool recoveryFailed=false;
+static bool scalerReleaseDeferred=false;
 static unsigned desiredFilter=0;
 static unsigned pendingFilter=0, appliedFilter=0;
 static bool filterPending=false;
 static bool foregroundOwned=false;
 static bool exitRequested=false;
 static const char* filterStatus="Stock / not applied";
-static char sharpDiag[96]{};
 static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
 static bool restoreScaler() {
+ if(scalerReleaseDeferred && !ProcUIInForeground()) return false;
  if(recoveryFailed) return false;
+ if(scalerReleaseDeferred && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
+    bool ok=nearestActive && !auxDirty;
+    if(!nearestActive) {
+        uint32_t now[4][9][4]{}, next[4][9][4]{};
+        const uint32_t index=rd(CI);
+        ok=snapshot(now,next);
+        wr(CI,index);
+        ok=ok && rd(CI)==index;
+        for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+            if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) ok=false;
+    }
+    if(ok && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
+        scalerActive=nearestActive=auxDirty=scalerReleaseDeferred=false;
+        appliedFilter=0; filterStatus="Stock verified"; return true;
+    }
+    return false;
+ }
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
  wr(H,0); wr(V,0x01000000u);
  if(rd(H)!=0 || rd(V)!=0x01000000u) { recoveryFailed=true; return false; }
- nearestActive=false; scalerActive=false; appliedFilter=0; filterStatus="Stock verified"; return true;
+ nearestActive=false; scalerActive=false; scalerReleaseDeferred=false; appliedFilter=0; filterStatus="Stock verified"; return true;
  }
- if(!scalerActive) return true;
+ if(!scalerActive) {scalerReleaseDeferred=false;return true;}
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
   filterStatus="Display changed - reboot before further tests"; return false;
@@ -224,7 +242,7 @@ static bool restoreScaler() {
  for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) ok=false;
  wr(CI,savedIndex); ok=ok&&rd(CI)==savedIndex&&rd(HP0)==0x2D400&&rd(HP1)==0x2D400&&rd(VP0)==0x2D400;
  if(ok) { wr(EN,1); ok=rd(EN)==1; }
- if(ok) { scalerActive=false; appliedFilter=0; }
+ if(ok) { scalerActive=false; appliedFilter=0; scalerReleaseDeferred=false; }
  filterStatus=ok?"Stock verified":"Restore failed - reboot console";
  return ok;
 }
@@ -671,7 +689,6 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours (Diagnostic)","Golden Hour (Experimental)","Arctic (Experimental)","Velvet (Experimental)","Cinema 35 (Experimental)","Channel 0 Suppression (Diagnostic)","Channel 1 Suppression (Diagnostic)","Channel 2 Suppression (Diagnostic)","Silver Screen (Monochrome)","Sepia Gold (Experimental)","Classic Photographic (Experimental)","Muted Colour (Experimental)","Vivid Natural (Experimental)","Technicolor (Experimental)","Vivid Sharp (Experimental)","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","OLED Cinema"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
-    if(row==1 && sharpDiag[0]) {std::snprintf(out,n,"%c Sharpness: %s",overlayRow==row?'>':' ',sharpDiag);return;}
     const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
@@ -864,7 +881,15 @@ ON_RELEASE_FOREGROUND()
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
-    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    // HOME may already have changed scanout before this callback.
+    // Do not convert a read-only ownership refusal into a permanent fault.
+    if(foregroundOwned && scalerActive && !recoveryFailed) {
+        if(!ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown() ||
+           (nearestActive ? (rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303)
+                          : (!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400))) {
+            scalerReleaseDeferred=true;
+        } else if(!restoreScaler()) recoveryFailed=true;
+    }
     foregroundOwned=false;
     pendingFilter=desiredFilter;
 }
@@ -903,10 +928,7 @@ DEINITIALIZE_PLUGIN()
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+11+direction)%11;
-         const unsigned tapBefore=rd(TAP), enBefore=rd(EN);
-         const unsigned activeBefore=scalerActive, faultBefore=recoveryFailed;
-         if(applyScaler(next)) {desiredFilter=pendingFilter=next;sharpDiag[0]=0;}
-         else std::snprintf(sharpDiag,sizeof(sharpDiag),"TAP %03X exp %03X EN %X A%u F%u>%u",tapBefore,activeBefore&&!nearestActive?0x705u:0x303u,enBefore,activeBefore,faultBefore,unsigned(recoveryFailed));
+         if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
      }
