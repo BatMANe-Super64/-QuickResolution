@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.72-overlay-status");
+WUPS_PLUGIN_VERSION("v1.3.73-scaler-stock-reconcile");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -210,6 +210,19 @@ static bool restoreScaler() {
  if(!scalerActive) return true;
  // Do not write a stale snapshot into a different display mode.
  if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
+  // Cafe OS may already have restored the scaler. Accept only the exact saved stock state.
+  if(geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
+   const uint32_t index=rd(CI);
+   uint32_t now[4][9][4]{}, next[4][9][4]{};
+   bool verified=snapshot(now,next);
+   wr(CI,index);
+   verified=verified&&rd(CI)==index;
+   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+    if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) verified=false;
+   if(verified && geometryOK() && rd(EN)==1 && rd(TAP)==0x303 && rd(HP0)==0x2D400 && rd(HP1)==0x2D400 && rd(VP0)==0x2D400) {
+    scalerActive=false; auxDirty=false; appliedFilter=0; filterStatus="Stock verified"; return true;
+   }
+  }
   filterStatus="Display changed - reboot before further tests"; return false;
  }
  wr(EN,0); if(rd(EN)!=0) return false;
