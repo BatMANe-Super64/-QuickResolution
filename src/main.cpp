@@ -20,7 +20,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.34-colour-recovery");
+WUPS_PLUGIN_VERSION("v1.3.35-colour-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -306,7 +306,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  static bool colourMenuOpen=false;
  static unsigned colourChecks=0;
  static OSTime colourNextCheck=0;
- static void armColourChecks(){colourChecks=12;colourNextCheck=OSGetTime()+OSMillisecondsToTicks(1500);}
+ static void armColourChecks(){colourChecks=12;colourNextCheck=OSGetTime()+OSMillisecondsToTicks(500);}
  static const char* colourStatus="Colour: stock";
  static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
