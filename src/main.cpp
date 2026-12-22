@@ -19,7 +19,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.44-persistence-test");
+WUPS_PLUGIN_VERSION("v1.3.45-state-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -413,13 +413,39 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
  // Clear stale ownership only after positively identifying stock hardware.
  static bool recoverColourAtForeground(){
    if(!colourFault && !colourActive) return true;
-   if(rd(lut(0x1850))!=0 || rd(lut(0x1A50))!=1 || !matrixMatch(matrixStock)) return false;
+   // Classify each output independently before any writes. Unknown states
+   // remain locked out; only stock or our last verified target is accepted.
+   bool matrixNeedsRestore=false, lutNeedsRestore=false;
+   for(unsigned b=0;b<2;b++){
+     bool stock=true, owned=matrixActive;
+     for(unsigned i=0;i<13;i++){
+       const uint32_t v=rd(matrixAddr(b,i));
+       stock=stock && v==matrixStock[b][i];
+       owned=owned && v==matrixCurrent[b][i];
+     }
+     if(!stock && !owned) return false;
+     matrixNeedsRestore |= !stock;
+   }
    uint32_t check[384]{};
    for(unsigned b=0;b<2;b++){
      if(!colourTransfer(b,check,false)) return false;
+     bool stock=true, owned=lutActive;
      for(unsigned i=0;i<384;i++){
        unsigned j=i/3;
-       if(check[i]!=(((j==127?448u:512u)<<16)|(j*512u))) return false;
+       stock=stock && check[i]==(((j==127?448u:512u)<<16)|(j*512u));
+       owned=owned && check[i]==colourCurrent[i];
+     }
+     if(!stock && !owned) return false;
+     lutNeedsRestore |= !stock;
+   }
+   if(matrixNeedsRestore && !restoreMatrix()) {colourFault=true;return false;}
+   if(lutNeedsRestore && !rollbackColour()) {colourFault=true;return false;}
+   if(!matrixMatch(matrixStock)){colourFault=true;return false;}
+   for(unsigned b=0;b<2;b++){
+     if(!colourTransfer(b,check,false)){colourFault=true;return false;}
+     for(unsigned i=0;i<384;i++){
+       unsigned j=i/3;
+       if(check[i]!=(((j==127?448u:512u)<<16)|(j*512u))){colourFault=true;return false;}
      }
    }
    matrixActive=false;lutActive=false;colourActive=false;colourFault=false;
