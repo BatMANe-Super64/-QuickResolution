@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.60-photographic-tones");
+WUPS_PLUGIN_VERSION("v1.3.61-photographic-reference");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -362,8 +362,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
    }
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
    // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
-   if(p>=18 && p<=20){
-     const double sat=p==18?0.65:p==19?1.15:1.30;
+   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23){
+     const double sat=p==18?0.65:p==19?1.15:p==20?1.30:0.18;
      // Preserve original GamePad luminance for saturation profiles.
      for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
@@ -382,31 +382,6 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
        matrixCurrent[0][1+5*row]=uint32_t(65536-sum);
      }
      for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
-   }
-   // Compose the measured stock DRC RGB-to-output transform with the
-   // same tinted luminance transform used on TV. Preserve stock offsets.
-   if(p==16 || p==17 || p==22 || p==23){
-     const double tint[4][3]={{1.0,0.94,0.85},{1.0,0.98,0.95},{1.0,0.91,0.84},{1.0,0.85,0.76}};
-     const unsigned tintIndex=p<=17?p-16:p-20;
-     const auto& gain=tint[tintIndex];
-     for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++){
-       unsigned i=1+4*row+c;
-       matrixCurrent[0][i]=uint32_t(std::round(double(matrixMono[0][i])*gain[row]/32.0))*32u;
-     }
-     for(unsigned row=0;row<3;row++){
-       double scale=0.0;
-       for(unsigned k=0;k<3;k++){
-         uint32_t raw=matrixStock[1][1+4*row+k];
-         int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);
-         scale+=double(q)/65536.0*gain[k];
-       }
-       for(unsigned c=0;c<3;c++){
-         int q=int(std::round(scale*double(matrixMono[0][1+c])/32.0))*32;
-         if(q<=-65536 || q>=65536){colourStatus="Tint matrix range refused";return false;}
-         matrixCurrent[1][1+4*row+c]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
-       }
-       matrixCurrent[1][4+4*row]=matrixStock[1][4+4*row];
-     }
    }
    matrixActive=true;colourActive=true;
    for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),matrixCurrent[0][i]);
@@ -527,6 +502,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==16 || p==17) { y=p==16?x:x*x*(3-2*x); }
      if(p==22) { y=0.025+0.975*(0.65*x+0.35*x*x*(3-2*x)); }
      if(p==23) { y=x+0.45*x*(1-x)*(2*x-1); }
+     if(p==16||p==17||p==22||p==23){
+       const double warmth[4][3]={{0.22,0.08,-0.18},{0.08,0.02,-0.06},{0.24,-0.02,-0.16},{0.35,-0.10,-0.22}};
+       y+=y*(1-y)*warmth[p<=17?p-16:p-20][c];
+     }
      if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
      // Static psychedelic channel separation; no temporal modulation.
      if(p==25) { const double gamma[3]={1.85,0.65,2.45}; double t=std::pow(x,gamma[c]); y=t+0.65*t*(1-t)*(2*t-1); }
