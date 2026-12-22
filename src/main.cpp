@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.86-scaler-reacquire");
+WUPS_PLUGIN_VERSION("v1.3.87-coefficient-recovery");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -191,6 +191,8 @@ static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
 static bool scalerActive=false;
 static bool recoveryFailed=false;
 static bool scalerOwnershipLost=false;
+static bool ownedCoefficientsValid=false;
+static uint32_t ownedCoefficients[4][9][4]{}, ownedSelectors[4][9][4]{};
 static unsigned scalerChecks=0;
 static OSTime scalerNextCheck=0;
 static void armScalerChecks(){scalerChecks=40;scalerNextCheck=0;}
@@ -215,8 +217,36 @@ static bool recoverScalerAtForeground(){
    const uint32_t index=rd(CI);
    bool ok=snapshot(now,next); wr(CI,index);
    if(!ok || rd(CI)!=index || !scalerStockMode()) return false;
-   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
-      if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) return false;
+   bool mixed=false;
+   for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++){
+      if(next[b][p][k]!=stockNext[b][p][k]) return false;
+      if(now[b][p][k]==stock[b][p][k]) continue;
+      if(!ownedCoefficientsValid || ownedSelectors[b][p][k]!=next[b][p][k]) return false;
+      for(uint32_t mask : {0x0000ffffu,0xffff0000u}){
+         const uint32_t v=now[b][p][k]&mask;
+         if(v!=(stock[b][p][k]&mask) && v!=(ownedCoefficients[b][p][k]&mask)) return false;
+      }
+      // Only the previously validated stock write addresses are eligible.
+      if(b==3 || (b<2 && k==3)) return false;
+      mixed=true;
+   }
+   if(mixed){
+      uint32_t again[4][9][4]{}, againNext[4][9][4]{};
+      ok=snapshot(again,againNext); wr(CI,index);
+      if(!ok || rd(CI)!=index || !scalerStockMode()) return false;
+      for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+         if(again[b][p][k]!=now[b][p][k] || againNext[b][p][k]!=next[b][p][k]) return false;
+      wr(EN,0);
+      if(rd(EN)!=0){recoveryFailed=true;return false;}
+      for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<(b==2?4u:3u);k++)
+         if(now[b][p][k]!=stock[b][p][k]) ok=putField((b<<16)|(p<<8)|k,stock[b][p][k],0x80008000u)&&ok;
+      ok=snapshot(again,againNext)&&ok; wr(CI,index);
+      for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+         if(again[b][p][k]!=stock[b][p][k] || againNext[b][p][k]!=stockNext[b][p][k]) ok=false;
+      ok=ok && rd(CI)==index;
+      if(ok) wr(EN,1);
+      if(!ok || !scalerStockMode()){recoveryFailed=true;return false;}
+   }
  } else if(auxDirty) return false;
  scalerOwnershipLost=scalerActive=nearestActive=auxDirty=false;
  appliedFilter=0; filterStatus="Stock verified"; return true;
@@ -256,6 +286,7 @@ static bool applyScaler(unsigned filter) {
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
  if(filter>10 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ ownedCoefficientsValid=false;
  if(filter==10) {
  wr(H,1); wr(V,0x01000001u);
  if(rd(H)!=1 || rd(V)!=0x01000001u) { wr(H,0); wr(V,0x01000000u); recoveryFailed=rd(H)!=0||rd(V)!=0x01000000u; return false; }
@@ -317,6 +348,9 @@ static bool applyScaler(unsigned filter) {
   recoveryFailed=!recovered||rd(EN)!=1;
   filterStatus=recovered&&rd(EN)==1?"Candidate rejected - stock restored":"Recovery failed - reboot"; return false;
  }
+ ownedCoefficientsValid=snapshot(ownedCoefficients,ownedSelectors);
+ wr(CI,savedIndex);
+ ownedCoefficientsValid=ownedCoefficientsValid && rd(CI)==savedIndex;
  wr(EN,1); scalerActive=true; appliedFilter=filter;
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
  return rd(EN)==1;
