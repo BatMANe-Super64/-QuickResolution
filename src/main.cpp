@@ -21,7 +21,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.40-colour-recovery");
+WUPS_PLUGIN_VERSION("v1.3.41-colour-recovery");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -626,8 +626,7 @@ void ConfigMenuClosedCallback()
         if(ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {foregroundOwned=true;exitRequested=false;}
         if(colourPending) {
             colourPending=false;
-            if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { if(colourFault) recoverColourAtForeground(); colourQueued=false; applyColour(pendingColour); }
-            else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
+            if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
@@ -712,7 +711,7 @@ ON_ACQUIRED_FOREGROUND()
     exitRequested=false;
     if(colourFault || colourActive) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
-        colourQueued=false; applyColour(pendingColour);
+        if(applyColour(pendingColour)) colourQueued=false;
     }
     if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
@@ -757,10 +756,14 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || (!desiredColour && !colourQueued) || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
    colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
+   if(colourQueued) {
+     if(applyColour(desiredColour)) colourQueued=false;
+     return;
+   }
    bool current=colourActive&&!colourFault;
    if(current&&matrixActive) current=matrixMatch(matrixCurrent);
    if(current&&lutActive){
