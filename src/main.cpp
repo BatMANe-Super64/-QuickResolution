@@ -24,7 +24,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.47-live-overlay");
+WUPS_PLUGIN_VERSION("v1.3.48-overlay-activation");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
@@ -603,8 +603,8 @@ static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
 static NotificationModuleHandle overlayHandles[2]{};
-static WUPSButtonCombo_ComboHandle overlayCombo{};
 static int overlayRequest=0;
+static bool overlayChordHeld=false;
 static bool compactOverlay(){
     const auto id=OSGetTitleID();
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
@@ -633,9 +633,8 @@ static void refreshOverlay(){
         if(overlayHandles[i]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[i],line);
     }
 }
-static void toggleOverlay(WUPSButtonCombo_ControllerTypes,WUPSButtonCombo_ComboHandle,void*){
-    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-    if(!lock.owns_lock()||!overlayReady||colourMenuOpen||exitRequested||!foregroundOwned||gApplyOnMenuClose) return;
+static void toggleOverlay(){
+    if(!overlayReady||colourMenuOpen||exitRequested||gApplyOnMenuClose) return;
     if(overlayOpen){closeOverlay();return;}
     overlayRow=0;overlayHeld=0;
     char line[128]{};
@@ -742,8 +741,6 @@ void ConfigMenuClosedCallback()
 INITIALIZE_PLUGIN()
 {
     overlayReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
-    WUPSButtonCombo_ComboStatus status=WUPS_BUTTON_COMBO_COMBO_STATUS_INVALID_STATUS;
-    WUPSButtonComboAPI_AddButtonComboPressDown("QuickResolution (TV + ZL)",static_cast<WUPSButtonCombo_Buttons>(WUPS_BUTTON_COMBO_BUTTON_TV|WUPS_BUTTON_COMBO_BUTTON_ZL),toggleOverlay,nullptr,&overlayCombo,&status);
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
         IsSupportedResolution(static_cast<uint32_t>(configuredResolution)))
@@ -821,7 +818,6 @@ ON_APPLICATION_ENDS()
 DEINITIALIZE_PLUGIN()
 {
     closeOverlay();
-    if(overlayCombo.handle) WUPSButtonComboAPI_RemoveButtonCombo(overlayCombo);
     if(overlayReady) NotificationModule_DeInitLibrary();
     // No MMIO during loader teardown.
 }
@@ -832,7 +828,8 @@ DEINITIALIZE_PLUGIN()
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
    if(lock.owns_lock() && overlayRequest){
      int direction=overlayRequest;overlayRequest=0;
-     if(overlayOpen && foregroundOwned && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+     if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+       foregroundOwned=true;
        colourChecks=0;
        if(overlayRow==0){
          unsigned next=(desiredColour+22+direction)%22;
@@ -868,10 +865,14 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
     constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
     for(int32_t i=0;i<result;i++){
         auto& v=buffers[i];
+        constexpr uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_ZL;
+        const bool chordHeld=(v.hold&chord)==chord;
+        if(chordHeld&&!overlayChordHeld) toggleOverlay();
+        overlayChordHeld=chordHeld;
         if(v.hold&VPAD_BUTTON_TV){v.hold&=~VPAD_BUTTON_ZL;v.trigger&=~VPAD_BUTTON_ZL;v.release&=~VPAD_BUTTON_ZL;}
         const uint32_t held=v.hold&mask, pressed=held&~overlayHeld;
         overlayHeld=held;
-        if(wasOpen){
+        if(wasOpen||overlayOpen){
             if(overlayOpen){
                 if(pressed&VPAD_BUTTON_B)closeOverlay();
                 else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
