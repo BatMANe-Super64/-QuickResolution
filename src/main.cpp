@@ -6,6 +6,8 @@
 #include <notifications/notifications.h>
 #include <vpad/input.h>
 #include <cstdio>
+#include <whb/sdcard.h>
+#include <unistd.h>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -25,7 +27,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.81-home-trace");
+WUPS_PLUGIN_VERSION("v1.3.82-home-trace");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -44,9 +46,23 @@ static void wr(uintptr_t a,uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(a)=v;
     asm volatile("eieio; sync" ::: "memory");
 }
+static FILE* openTrace() {
+ if(!WHBMountSdCard()) return nullptr;
+ FILE* f=nullptr;
+ if(WHBGetSdCardMountPath()){
+  char path[512];
+  int n=snprintf(path,sizeof(path),"%s/qr-scaler-trace.txt",WHBGetSdCardMountPath());
+  if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
+ }
+ if(!f) WHBUnmountSdCard();
+ return f;
+}
+static void closeTrace(FILE* f){
+ fflush(f); fsync(fileno(f)); fclose(f); WHBUnmountSdCard();
+}
 static void traceSelector(uint32_t idx,uint32_t got) {
- FILE* f=std::fopen("/vol/external01/qr-scaler-trace.txt","a");
- if(f){std::fprintf(f,"SELECTOR FAIL requested=%08X actual=%08X\n",unsigned(idx),unsigned(got));std::fclose(f);}
+ FILE* f=openTrace();
+ if(f){std::fprintf(f,"SELECTOR FAIL requested=%08X actual=%08X\n",unsigned(idx),unsigned(got));closeTrace(f);}
 }
 static bool readWord(uint32_t idx,uint32_t& value) {
     wr(CI,idx); const uint32_t got=rd(CI); if(got!=idx){traceSelector(idx,got);return false;}
@@ -204,7 +220,7 @@ static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
 static void scalerTrace(const char* stage,bool hardware) {
- FILE* f=std::fopen("/vol/external01/qr-scaler-trace.txt","a");
+ FILE* f=openTrace();
  if(!f)return;
  std::fprintf(f,"%s ticks=%llu active=%u nearest=%u aux=%u fault=%u desired=%u applied=%u status=%s\n",stage,(unsigned long long)OSGetTime(),unsigned(scalerActive),unsigned(nearestActive),unsigned(auxDirty),unsigned(recoveryFailed),desiredFilter,appliedFilter,filterStatus);
  if(hardware && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
@@ -212,7 +228,7 @@ static void scalerTrace(const char* stage,bool hardware) {
  for(auto a:regs)std::fprintf(f," %08X=%08X",unsigned(a),unsigned(rd(a)));
  std::fprintf(f,"\n");
  }
- std::fclose(f);
+ closeTrace(f);
 }
 static bool restoreScaler() {
  scalerTrace("RESTORE_ENTER",true);
