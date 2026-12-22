@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.61-photographic-reference");
+WUPS_PLUGIN_VERSION("v1.3.62-rugged-sepia");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -503,7 +503,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
      if(p==22) { y=0.025+0.975*(0.65*x+0.35*x*x*(3-2*x)); }
      if(p==23) { y=x+0.45*x*(1-x)*(2*x-1); }
      if(p==16||p==17||p==22||p==23){
-       const double warmth[4][3]={{0.22,0.08,-0.18},{0.08,0.02,-0.06},{0.24,-0.02,-0.16},{0.35,-0.10,-0.22}};
+       const double warmth[4][3]={{0.55,0.12,-0.65},{0.08,0.02,-0.06},{0.55,-0.08,-0.58},{0.78,-0.24,-0.70}};
        y+=y*(1-y)*warmth[p<=17?p-16:p-20][c];
      }
      if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
