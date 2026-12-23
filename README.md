@@ -158,6 +158,13 @@ Quick Resolution saved **41 seconds** in this Wii U Menu test. The System Settin
 - The WUT/WUPS plugin toolchain for local builds
 - Docker for the provided container build workflow
 
+
+## Still to do
+
+**Some of the sepia filters need balancing  
+** COLOUR AND Shapness Doesn't work in some HOMEBREW installed titles Like Cuphead...yet.
+
+
 ## Build
 
 With the Wii U development toolchain and WUPS dependencies installed, run the following from the repository root.
