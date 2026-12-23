@@ -1,6 +1,13 @@
 # Quick Resolution v2.0
 
-Adjust colour and sharpness while you play, or switch your Wii U’s TV resolution and jump straight back into the same game.
+## Reshade Live / Sharpen Live
+
+Press **TV + ZL** on the GamePad and use **← / →** to see the picture change as you play. Press **↑ / ↓** to switch between the two controls.
+
+- **Reshade Live** · Change colour on the TV and GamePad. Compare 26 settings, from Stock to Vivid Natural, Golden Hour and Silver Screen.
+- **Sharpen Live** · Switch between 11 TV scaling options. Flip from Stock to High Detail Lanczos and watch fine textures come into focus.
+
+Both use the Wii U’s built-in display hardware. No extra shader pass, no game restart.
 
 [**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
@@ -11,8 +18,6 @@ Adjust colour and sharpness while you play, or switch your Wii U’s TV resoluti
 3. Restart your Wii U.
 
 ## In-game Quick Menu
-
-Press **TV + ZL** on the GamePad to open the Quick Menu. Changes take effect immediately. You can compare profiles in the same scene without restarting the game.
 
 | GamePad control | Action |
 | --- | --- |
@@ -25,7 +30,7 @@ Press **TV + ZL** on the GamePad to open the Quick Menu. Changes take effect imm
 
 ## Picture settings
 
-Quick Resolution uses the Wii U’s display hardware without adding a shader pass. Your selections persist across game launches and reboots and are restored after you close the HOME Menu.
+Your selections persist across game launches and reboots and are restored after you close the HOME Menu.
 
 | Setting | Output | Choices, including Stock |
 | --- | --- | --- |
