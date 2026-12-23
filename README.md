@@ -2,7 +2,7 @@
 
 ## Reshade Live / Sharpen Live
 
-**0 extra shader passes. 0 extra draw calls for picture processing.**
+**0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.
 
 The game renders each frame as usual. The Wii U’s built-in colour processor and scaler handle the picture adjustments on the way to the display. That leaves the game’s shader budget untouched.
 
