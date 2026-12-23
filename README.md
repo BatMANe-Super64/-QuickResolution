@@ -4,8 +4,7 @@
 
 **0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.**
 
-**Reshade** **/** **Sharpen Live**
-The game renders each frame according to native. The Wii U’s built-in colour processor and scaler handle the picture adjustments on the way to the display. That leaves the game’s shader budget untouched.
+The game keeps its own rendering resolution and shaders. Quick Resolution changes how the Wii U displays the finished frame.
 
 Press **TV + ZL** on the GamePad and use **← / →** to see the picture change as you play. Press **↑ / ↓** to switch between the two controls.
 
@@ -13,6 +12,16 @@ Press **TV + ZL** on the GamePad and use **← / →** to see the picture change
 - **Sharpen Live** · Switch between 11 TV scaling options. Flip from Stock to High Detail Lanczos and watch fine textures come into focus.
 
 [**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
+
+## How the Wii U does the work
+
+**Reshade Live** uses the Wii U’s built-in colour processor. When you select a profile, Quick Resolution prepares the settings separately for the TV and GamePad. For a colour matrix, the CPU calculates how much red, green and blue to mix into each output channel. Some profiles also use lookup tables to adjust tones such as shadows and highlights.
+
+**Sharpen Live** uses the Wii U’s TV scaler. Quick Resolution calculates the weights that tell the scaler how to blend neighbouring pixels when it resizes the image. Switching from Balanced Mitchell to High Detail Lanczos changes those weights while the game keeps rendering normally.
+
+Quick Resolution writes these settings directly to the display controller. Once configured, the hardware applies them to each frame on its way to the display. The CPU doesn’t have to process every pixel, and the game doesn’t need an extra shader pass or draw call for the filters.
+
+**We calculate the coefficients. The silicon does the work.**
 
 ## Install
 
