@@ -1,6 +1,6 @@
 # Quick Resolution v2.0.1
 
-> **Build note** · The ten Cinematic Collection settings require v2.0.1 or later. The [v2.0.0 download](https://github.com/BatMANe-Super64/-QuickResolution/releases/tag/v2.0.0) includes the first 26 settings, through Acid Trip.
+> **Build note** · v2.0.1 renames Vivid Sharp to **OLED Cinema** and adds nine more cinematic profiles. The [v2.0.0 download](https://github.com/BatMANe-Super64/-QuickResolution/releases/tag/v2.0.0) includes the first 26 settings, through Acid Trip.
 
 ## Reshade Live / Sharpen Live
 
@@ -16,9 +16,9 @@ If the picture looks washed out, start with **Vivid Natural**. Look at the green
 
 ### GamePad · Richer colour and clearer detail
 
-If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **Vivid Sharp** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
+If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **OLED Cinema** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
 
-Choose from **[36 colour settings](#colour)** on both screens and **[11 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
+Choose from **[35 colour settings](#colour)** on both screens and **[11 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
 
 [**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
@@ -55,12 +55,12 @@ Your selections persist across game launches and reboots and are restored after 
 
 | Setting | Output | Choices, including Stock |
 | --- | --- | --- |
-| Colour | TV and GamePad | 36 |
+| Colour | TV and GamePad | 35 |
 | Sharpness | TV hardware scaler | 11 |
 
 ### Colour
 
-**One scene, 36 settings.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
+**One scene, 35 settings.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
 
 Here’s every setting in Quick Menu order, available on both TV and GamePad.
 
@@ -87,7 +87,7 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 | **Muted Colour** | Softens intense colours while keeping the scene in colour. |
 | **Vivid Natural** | Gives foliage, skies and clothing a gentle boost in saturation. |
 | **Technicolor** | Doubles the saturation boost of Vivid Natural for bold arcade colours. |
-| **Vivid Sharp** | Combines the colour of Vivid Natural with stronger contrast. Pair it with a Sharpness profile to tune edges separately. |
+| **OLED Cinema** | Combines the colour of Vivid Natural with stronger contrast. Pair it with a Sharpness profile to tune edges separately. |
 | **1920s Cinema** | Lifts the black level slightly and adds a warm tint for a faded film look. |
 | **Old West** | Deepens contrast and adds a dusty copper tint. Try it on timber, leather and desert landscapes. |
 | **Flavour Country** | Turns up the heat with a strong orange cast while keeping the scene in full colour. |
@@ -101,11 +101,10 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 | **Silver Gelatin** | High-contrast monochrome. Compare it with Silver Screen on clouds and stonework. |
 | **Cinematic Teal & Orange** | Cool shadows and warm highlights pull in opposite directions. Try a sunset over water. |
 | **Velvia** | Strong saturation and punchy contrast bring out foliage and blue skies. |
-| **OLED Cinema** | Richer colour and deeper contrast. The original OLED Cinema preset uses the same curve and matrix as Vivid Sharp. |
 
 **HDR (SDR)** and **HDR Ultra (SDR)** adjust the brightness curve within SDR. They do not enable HDR output.
 
-**Try this pairing** — select **Vivid Sharp** for colour and **High Detail Lanczos** for TV sharpness. Look at distant roof tiles, wood grain or lettering, then switch one setting at a time back to **Stock** to see what each one adds.
+**Try this pairing** — select **OLED Cinema** for colour and **High Detail Lanczos** for TV sharpness. Look at distant roof tiles, wood grain or lettering, then switch one setting at a time back to **Stock** to see what each one adds.
 
 ### Sharpness
 
