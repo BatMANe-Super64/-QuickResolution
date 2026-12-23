@@ -1,3 +1,5 @@
+
+
 # Quick Resolution v2.0
 
 ## Reshade Live / Sharpen Live
@@ -148,6 +150,13 @@ Only choose a mode your display supports. **1080i is experimental** and hardware
 | Quick Resolution | 18 seconds |
 
 Quick Resolution saved **41 seconds** in this Wii U Menu test. The System Settings measurement excludes the additional 10 seconds it took to open System Settings. Timings may vary.
+
+## Requirements
+
+- A Wii U running Aroma
+- NotificationModule (`notifications.wms`) for the on-screen notification interface
+- The WUT/WUPS plugin toolchain for local builds
+- Docker for the provided container build workflow
 
 ## Build
 
