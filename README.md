@@ -1,6 +1,4 @@
-# Quick Resolution v2.0.1
-
-> **Build note** · v2.0.1 renames Vivid Sharp to **OLED Cinema** and adds nine more cinematic profiles. The [v2.0.0 download](https://github.com/BatMANe-Super64/-QuickResolution/releases/tag/v2.0.0) includes the first 26 settings, through Acid Trip.
+# Quick Resolution v2.0
 
 ## Reshade Live / Sharpen Live
 
