@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.74-original-overlay-scaler");
+WUPS_PLUGIN_VERSION("v.2.0");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -797,7 +797,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "QuickResolution"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.0"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
