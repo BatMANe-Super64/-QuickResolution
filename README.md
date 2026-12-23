@@ -8,13 +8,13 @@ The game keeps its own rendering resolution and shaders. Quick Resolution change
 
 Press **TV + ZL** on the GamePad and use **← / →** to see the picture change as you play. Press **↑ / ↓** to switch between the two controls.
 
-### GamePad · Richer colour and clearer detail
-
-If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **Vivid Sharp** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
-
 ### TV · Bring back the colour and bring out the texture
 
 If the picture looks washed out, start with **Vivid Natural**. Look at the greens in a sunlit field or the warm tones in a wooden deck. Then leave Colour where it is and switch **Sharpen Live** from **Stock** to **High Detail Lanczos**. Look again at the blades of grass, the wood grain and the rigging against the sky.
+
+### GamePad · Richer colour and clearer detail
+
+If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **Vivid Sharp** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
 
 Choose from **[26 colour settings](#colour)** on both screens and **[11 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
 
