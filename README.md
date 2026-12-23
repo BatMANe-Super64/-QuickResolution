@@ -2,12 +2,14 @@
 
 ## Reshade Live / Sharpen Live
 
+**0 extra shader passes. 0 extra draw calls for picture processing.**
+
+The game renders each frame as usual. The Wii U’s built-in colour processor and scaler handle the picture adjustments on the way to the display. That leaves the game’s shader budget untouched.
+
 Press **TV + ZL** on the GamePad and use **← / →** to see the picture change as you play. Press **↑ / ↓** to switch between the two controls.
 
 - **Reshade Live** · Change colour on the TV and GamePad. Compare 26 settings, from Stock to Vivid Natural, Golden Hour and Silver Screen.
 - **Sharpen Live** · Switch between 11 TV scaling options. Flip from Stock to High Detail Lanczos and watch fine textures come into focus.
-
-Both use the Wii U’s built-in display hardware. No extra shader pass, no game restart.
 
 [**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
