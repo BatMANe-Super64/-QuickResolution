@@ -1,4 +1,6 @@
-# Quick Resolution v2.0
+# Quick Resolution v2.0.1
+
+> **Build note** · The ten Cinematic Collection settings require v2.0.1 or later. The [v2.0.0 download](https://github.com/BatMANe-Super64/-QuickResolution/releases/tag/v2.0.0) includes the first 26 settings, through Acid Trip.
 
 ## Reshade Live / Sharpen Live
 
@@ -16,7 +18,7 @@ If the picture looks washed out, start with **Vivid Natural**. Look at the green
 
 If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **Vivid Sharp** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
 
-Choose from **[26 colour settings](#colour)** on both screens and **[11 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
+Choose from **[36 colour settings](#colour)** on both screens and **[11 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
 
 [**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
@@ -53,12 +55,12 @@ Your selections persist across game launches and reboots and are restored after 
 
 | Setting | Output | Choices, including Stock |
 | --- | --- | --- |
-| Colour | TV and GamePad | 26 |
+| Colour | TV and GamePad | 36 |
 | Sharpness | TV hardware scaler | 11 |
 
 ### Colour
 
-**One scene, 26 looks.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
+**One scene, 36 settings.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
 
 Here’s every setting in Quick Menu order, available on both TV and GamePad.
 
@@ -90,6 +92,16 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 | **Old West** | Deepens contrast and adds a dusty copper tint. Try it on timber, leather and desert landscapes. |
 | **Flavour Country** | Turns up the heat with a strong orange cast while keeping the scene in full colour. |
 | **Acid Trip** | Remaps each colour channel differently for surreal hues and punchy contrast. |
+| **Technicolor Noir** | Deep shadows and warm highlights with restrained colour. Try a street scene after dark. |
+| **Bleach Bypass** | Cooler tones, muted colour and hard contrast bring out concrete and steel. |
+| **Kodachrome** | Warm highlights and richer colour give sunlit landscapes a slide-film look. |
+| **Pastel Cinema** | Lifted blacks, softer highlights and muted colour for a faded pastel palette. |
+| **Midnight Blue** | Blue shadows deepen the mood of night scenes while highlights stay neutral. |
+| **Emerald Cinema** | Green shadows and warm highlights give forests a cinematic tint. |
+| **Silver Gelatin** | High-contrast monochrome. Compare it with Silver Screen on clouds and stonework. |
+| **Cinematic Teal & Orange** | Cool shadows and warm highlights pull in opposite directions. Try a sunset over water. |
+| **Velvia** | Strong saturation and punchy contrast bring out foliage and blue skies. |
+| **OLED Cinema** | Richer colour and deeper contrast. The original OLED Cinema preset uses the same curve and matrix as Vivid Sharp. |
 
 **HDR (SDR)** and **HDR Ultra (SDR)** adjust the brightness curve within SDR. They do not enable HDR output.
 
@@ -125,7 +137,7 @@ Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)*
 
 **Save your game first.** Applying a resolution restarts the current game. Unsaved progress may be lost. If you’re on the Wii U Menu, Quick Resolution restarts the Menu instead.
 
-1. Open the Aroma plugin configuration menu and select **Quick Resolution v.2.0**.
+1. Open the Aroma plugin configuration menu and select **Quick Resolution v.2.0.1**.
 2. Under **Display Resolution (staged until Apply)**, choose **480p**, **720p**, **1080i (experimental)** or **1080p**. Selecting a mode alone leaves the current output unchanged.
 3. Select **Apply Resolution & Restart Game**.
 
