@@ -1,80 +1,77 @@
-# QuickResolution
+# Quick Resolution v2.0
 
-**Change your Wii U display resolution in seconds — and jump straight back into the game you were playing.**
+Adjust colour and sharpness while you play, or switch your Wii U’s TV resolution and jump straight back into the same game.
 
-QuickResolution is an [Aroma](https://github.com/wiiu-env/Aroma) / WUPS plugin for switching between **480p, 720p, 1080i (experimental), and 1080p resolutions on the fly** without navigating through Wii U System Settings. Choose a resolution, apply it, and QuickResolution **relaunches the currently running game** in the selected mode. When used from the Wii U Menu, it relaunches the Menu instead.
-
-
-[![Latest release](https://img.shields.io/github/v/release/BatMANe-Super64/-QuickResolution?label=Latest%20release&style=flat)](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
-
-[**Download the latest release**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest) · [Installation instructions](#install) · [Release history](https://github.com/BatMANe-Super64/-QuickResolution/releases)
-
-## ⚡ Real Wii U hardware benchmark
-
-| Method | Measured time |
-| :-- | --: |
-| Wii U System Settings | **59 seconds** |
-| **QuickResolution** | **18 seconds** |
-
-```text
-Time to change display resolution (lower is better)
-
-System Settings   ██████████████████████████████  59 s
-QuickResolution   █████████                       18 s
-```
-
-**41 seconds saved · 69.5% less time · 3.28× faster**
-
-These are user-measured times on real Wii U hardware. The 59-second System Settings measurement **does not include the extra 10 seconds needed to open System Settings**.
-
-## Features
-- **480p / 720p / 1080i (experimental) / 1080p** resolution choices.
-- **Restart the game you were already playing** after applying the new resolution — no need to manually find and launch it again.
-- **Wii U Menu-aware:** applying from the Menu restarts the Menu in the selected resolution.
-- **Staged selection:** changing the dropdown alone does nothing until you explicitly apply it.
-- **Save-first warning** shown at the top of the plugin's configuration screen.
-
-## Requirements
-
-- A Wii U running the Aroma homebrew environment and WUPS.
+[**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
 ## Install
 
-Download **[QuickResolution.wps](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)** from the latest GitHub release and copy it to:
+1. Start with a Wii U running [Aroma](https://github.com/wiiu-env/Aroma) and the Wii U Plugin System (WUPS).
+2. Copy `QuickResolution.wps` to `sd:/wiiu/environments/aroma/plugins/`. If you’re upgrading, replace the previous copy.
+3. Restart your Wii U.
 
-```text
-sd:/wiiu/environments/[ENVIRONMENT]/plugins/
-```
+## In-game Quick Menu
 
-Replace `[ENVIRONMENT]` with your Aroma environment name. Restart the environment or reload the plugin as appropriate.
+Press **TV + ZL** on the GamePad to open the Quick Menu. Changes take effect immediately. You can compare profiles in the same scene without restarting the game.
 
-## Usage
+| GamePad control | Action |
+| --- | --- |
+| TV + ZL | Open the Quick Menu |
+| D-pad ↑ / ↓ | Switch between Colour and Sharpness |
+| D-pad ← / → | Apply the previous or next profile |
+| B | Close the menu |
 
-1. **Save your game first.** Applying a resolution restarts the active title and unsaved progress may be lost.
-2. Open the Aroma plugin configuration menu and select **Quick Resolution**.
-3. Choose **Display Resolution (staged until Apply)**: 480p, 720p, 1080i (Experimental), or 1080p.
-4. Activate **Apply Resolution & Restart Game**.
-5. QuickResolution writes the resolution setting and requests a relaunch of the current game, or the Wii U Menu if that's what is running.
+**Try it first.** Leave Colour on **Stock** and switch Sharpness from **Stock** to **High Detail Lanczos**. Look at distant textures or fine lettering. Then try **Vivid Natural** for colour. Set either row back to **Stock** to restore its original look.
 
-**WARNING: Save game first** appears at the top of the configuration menu as informational text, not a separate switch.
+## Picture settings
 
-**Experimental 1080i:** Native output mode; hardware validation is pending. Only select it if your display supports 1080i in Wii U System Settings. QuickResolution does not automatically revert unsupported modes.
+Quick Resolution uses the Wii U’s display hardware without adding a shader pass. Your selections persist across game launches and reboots and are restored after you close the HOME Menu.
 
-**Display compatibility:** If your display cannot handle the selected mode, the picture may become unusable until you restore a supported resolution.
+| Setting | Output | Choices, including Stock |
+| --- | --- | --- |
+| Colour | TV and GamePad | 26 |
+| Sharpness | TV hardware scaler | 11 |
+
+### Colour
+
+For subtle adjustments, try **Shadow Detail** or **Balanced Contrast**. For a more stylised look, try **Golden Hour**, **Silver Screen (Monochrome)** or **Old West**. **HDR (SDR)** and **HDR Ultra (SDR)** are SDR colour presets. They do not enable HDR output.
+
+### Sharpness
+
+Choose **Balanced Mitchell** for a softer alternative to **High Detail Lanczos**, or **Reduced-ringing Lanczos** if you notice halos around high-contrast edges. Other options include **Crisp Catmull-Rom**, **Soft B-spline**, **V Precision + Y**, **V Ultra + Y**, **X Catmull-Rom**, **Y Smoothstep** and **Nearest**.
+
+Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)** and **TV Hardware Filter (experimental)**.
+
+## Change TV resolution
+
+**Save your game first.** Applying a resolution restarts the current game. Unsaved progress may be lost. If you’re on the Wii U Menu, Quick Resolution restarts the Menu instead.
+
+1. Open the Aroma plugin configuration menu and select **Quick Resolution v.2.0**.
+2. Under **Display Resolution (staged until Apply)**, choose **480p**, **720p**, **1080i (experimental)** or **1080p**. Selecting a mode alone leaves the current output unchanged.
+3. Select **Apply Resolution & Restart Game**.
+
+Only choose a mode your display supports. **1080i is experimental** and hardware validation is pending. There is no automatic rollback if your display loses the picture.
+
+### Resolution switching benchmark
+
+| Method | Measured time on Wii U |
+| --- | ---: |
+| Wii U System Settings | 59 seconds |
+| Quick Resolution | 18 seconds |
+
+Quick Resolution saved **41 seconds** in this Wii U Menu test. The System Settings measurement excludes the additional 10 seconds it took to open System Settings. Timings may vary.
 
 ## Build
+
+With the Wii U development toolchain and WUPS dependencies installed, run the following from the repository root.
 
 ```sh
 make clean
 make
 ```
 
-The WUPS build produces a `.wps` plugin. GitHub Actions also publishes a downloadable workflow artifact.
+The build produces `QuickResolution.wps`. See the [Dockerfile](Dockerfile) for dependencies and [GitHub Actions](https://github.com/BatMANe-Super64/-QuickResolution/actions) for build artifacts.
 
 ## License
 
-Licensed under GNU GPL v3.0. See [LICENSE](LICENSE).
-
----
-
-Made by **Super64**
+[GNU GPL v3.0](LICENSE) · Made by **Super64**
