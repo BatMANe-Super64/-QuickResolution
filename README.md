@@ -5,7 +5,7 @@
 **0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.**
 
 **Reshade** **/** **Sharpen Live**
-The game renders each frame as usual. The Wii U’s built-in colour processor and scaler handle the picture adjustments on the way to the display. That leaves the game’s shader budget untouched.
+The game renders each frame according to native. The Wii U’s built-in colour processor and scaler handle the picture adjustments on the way to the display. That leaves the game’s shader budget untouched.
 
 Press **TV + ZL** on the GamePad and use **← / →** to see the picture change as you play. Press **↑ / ↓** to switch between the two controls.
 
