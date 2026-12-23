@@ -162,7 +162,7 @@ Quick Resolution saved **41 seconds** in this Wii U Menu test. The System Settin
 ## Still to do
 
 **Some of the sepia filters need balancing  
-** COLOUR AND Shapness Doesn't work in some HOMEBREW installed titles Like Cuphead...yet.
+** COLOUR AND Sharpness Doesn't work in some HOMEBREW installed titles Like Cuphead...yet.
 
 
 ## Build
