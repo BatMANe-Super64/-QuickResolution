@@ -1,6 +1,11 @@
 #include <avm/config.h>
 #include <avm/tv.h>
 #include <wups.h>
+#include <wups/storage.h>
+#include <wups/button_combo/api.h>
+#include <notifications/notifications.h>
+#include <vpad/input.h>
+#include <cstdio>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -8,19 +13,543 @@
 #include <wups/config_api.h>
 #include <sysapp/launch.h>
 #include <coreinit/title.h>
+#include <proc_ui/procui.h>
 
+#include <cmath>
+#include <mutex>
+#include <coreinit/time.h>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v1.3.0");
+WUPS_PLUGIN_VERSION("v.2.0");
+WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 
 namespace
 {
+
+constexpr uintptr_t CI=0xFC206578u,CD=0xFC20657Cu,EN=0xFC206590u,TAP=0xFC206594u,H=0xFC2065B0u,V=0xFC2065C0u,HP0=0xFC2065B8u,HP1=0xFC2065BCu,VP0=0xFC2065C8u;
+static uint32_t rd(uintptr_t a) {
+    asm volatile("sync" ::: "memory");
+    uint32_t v=*reinterpret_cast<volatile const uint32_t*>(a);
+    asm volatile("eieio" ::: "memory");
+    return v;
+}
+static void wr(uintptr_t a,uint32_t v) {
+    *reinterpret_cast<volatile uint32_t*>(a)=v;
+    asm volatile("eieio; sync" ::: "memory");
+}
+static bool readWord(uint32_t idx,uint32_t& value) {
+    wr(CI,idx); if(rd(CI)!=idx) return false;
+    value=rd(CD); return true;
+}
+// Read all selector candidates, including aliases; never write coefficient data.
+static bool snapshot(uint32_t (&out)[4][9][4],uint32_t (&next)[4][9][4]) {
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) {
+        if(!readWord((b<<16)|(p<<8)|k,out[b][p][k])) return false;
+        next[b][p][k]=rd(CI);
+    }
+    return true;
+}
+static bool putField(uint32_t idx,uint32_t value,uint32_t strobe) {
+    wr(CI,idx); if(rd(CI)!=idx) return false;
+    wr(CD,(value&0x3fff3fffu)|strobe);
+    return true;
+}
+
+static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
+    double w[8]{}, sum=0;
+    int q[8]{};
+    const double pi=3.14159265358979323846;
+    for(unsigned j=0;j<taps;j++) {
+        double x=double(j)-double(taps/2-1)-double(p)/16.0;
+        double a=double(taps)/2;
+        w[j]=std::abs(x)<1e-10?1.0:std::abs(x)>=a?0.0:std::sin(pi*x)*std::sin(pi*x/a)/(pi*pi*x*x/a);
+        sum+=w[j];
+    }
+    int total=0;
+    for(unsigned j=0;j<taps;j++) {
+        bool center=j==taps/2-1 || j==taps/2;
+        int step=center?32:8;
+        q[j]=int(std::round(w[j]*4096.0/sum/step))*step;
+        total+=q[j];
+    }
+    // Outer fields absorb the residual in units of eight, preserving midpoint symmetry.
+    if(p==8) { q[0]+=(4096-total)/2; q[taps-1]+=(4096-total)/2; }
+    else q[0]+=4096-total;
+    return (uint32_t(q[pair*2])&0x3fffu)|((uint32_t(q[pair*2+1])&0x3fffu)<<16);
+}
+
+// All profiles use the validated 8H/6V layout and identical phase offsets.
+static const char* profileName(unsigned profile) {
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep"};
+    return names[profile];
+}
+static double cubicWeight(double x,double B,double C) {
+    x=std::abs(x);
+    if(x<1) return ((12-9*B-6*C)*x*x*x+(-18+12*B+6*C)*x*x+6-2*B)/6;
+    if(x<2) return ((-B-6*C)*x*x*x+(6*B+30*C)*x*x+(-12*B-48*C)*x+8*B+24*C)/6;
+    return 0;
+}
+static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
+    if(profile>4 || (taps!=6 && taps!=8)) return false;
+    for(unsigned p=0;p<9;p++) {
+        if(!profile) {
+            for(unsigned k=0;k<taps/2;k++) out[p][k]=lanczosWord(taps,p,k);
+        } else {
+            double w[8]{},sum=0; int q[8]{},total=0;
+            for(unsigned j=0;j<taps;j++) {
+                double x=double(j)-double(taps/2-1)-double(p)/16;
+                if(profile==3) {
+                    const double pi=3.14159265358979323846,a=double(taps)/2;
+                    double l=std::abs(x)<1e-10?1:std::abs(x)>=a?0:std::sin(pi*x)*std::sin(pi*x/a)/(pi*pi*x*x/a);
+                    w[j]=0.65*l+0.35*(std::abs(x)<1?1-std::abs(x):0);
+                } else w[j]=cubicWeight(x,profile==1?1.0/3:profile==4?1:0,profile==1?1.0/3:profile==2?0.5:0);
+                sum+=w[j];
+            }
+            if(!std::isfinite(sum)||sum<=0) return false;
+            for(unsigned j=0;j<taps;j++) {
+                int step=(j==taps/2-1||j==taps/2)?32:8;
+                q[j]=int(std::round(w[j]*4096/sum/step))*step; total+=q[j];
+            }
+            int residual=4096-total;
+            if(p==8) { if(residual%16) return false; q[0]+=residual/2; q[taps-1]+=residual/2; }
+            else q[0]+=residual;
+            for(unsigned k=0;k<taps/2;k++) out[p][k]=(uint32_t(q[2*k])&0x3fff)|((uint32_t(q[2*k+1])&0x3fff)<<16);
+        }
+        int total=0;
+        for(unsigned j=0;j<taps;j++) {
+            int v=(out[p][j/2]>>(16*(j%2)))&0x3fff;
+            if(v&0x2000) v-=0x4000;
+            bool center=j==taps/2-1||j==taps/2;
+            if(center?(v<0||v>8160||v%32):(v< -2048||v>2040||v%8)) return false;
+            total+=v;
+            if(p==8) {
+                unsigned m=taps-1-j;
+                if(((out[p][j/2]>>(16*(j%2)))&0x3fff)!=((out[p][m/2]>>(16*(m%2)))&0x3fff)) return false;
+            }
+        }
+        if(total!=4096) return false;
+    }
+    return true;
+}
+
+
+static bool hybridTable(unsigned hybrid,uint32_t (&target)[3][9][4]) {
+    if(hybrid) {
+        const double mix[3][3]={{0.70,0.15,0.15},{0.50,0.20,0.30},{0.40,0.20,0.40}};
+        const double* m=mix[hybrid-1];
+        for(unsigned p=0;p<9;p++) {
+            double t=double(p)/16, w[6]{}, l[6]{}, sum=0;
+            const double pi=3.14159265358979323846;
+            for(unsigned j=0;j<6;j++) {
+                double x=double(j)-2-t;
+                l[j]=std::abs(x)<1e-10?1:std::abs(x)>=3?0:std::sin(pi*x)*std::sin(pi*x/3)/(pi*pi*x*x/3);
+                sum+=l[j];
+            }
+            int q[6]{}, total=0;
+            double n=t*t*(3-2*t);
+            for(unsigned j=0;j<6;j++) {
+                w[j]=m[0]*l[j]/sum+m[1]*cubicWeight(double(j)-2-t,0,0.5)+m[2]*(j==2?1-n:j==3?n:0);
+                int step=j==2||j==3?32:8;
+                q[j]=int(std::round(w[j]*4096/step))*step;
+                total+=q[j];
+            }
+            int residual=4096-total;
+            if(p==8) { if(residual%16) return false; q[0]+=residual/2; q[5]+=residual/2; }
+            else q[0]+=residual;
+            total=0;
+            for(unsigned j=0;j<6;j++) {
+                bool center=j==2||j==3;
+                if(center?(q[j]<0||q[j]>8160||q[j]%32):(q[j]<-2048||q[j]>2040||q[j]%8)) return false;
+                if(p==8 && q[j]!=q[5-j]) return false;
+                total+=q[j];
+            }
+            if(total!=4096) return false;
+            for(unsigned b=0;b<2;b++) for(unsigned k=0;k<3;k++) target[b][p][k]=(uint32_t(q[2*k])&0x3fff)|((uint32_t(q[2*k+1])&0x3fff)<<16);
+        }
+    }
+ return true;
+}
+static uint32_t wideAux[9][2]{};
+static bool auxDirty=false, nearestActive=false;
+static bool restoreAux() {
+ if(!auxDirty) return true;
+ if(rd(TAP)!=0x705 || rd(EN)!=0) return false;
+ bool ok=true;
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) ok=putField(0x30000u|(p<<8)|k,wideAux[p][k],0x80008000u)&&ok;
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) { uint32_t v=0; ok=readWord(0x30000u|(p<<8)|k,v)&&v==wideAux[p][k]&&ok; }
+ if(ok) auxDirty=false;
+ return ok;
+}
+static uint32_t stock[4][9][4]{}, stockNext[4][9][4]{}, savedIndex=0;
+static bool scalerActive=false;
+static bool recoveryFailed=false;
+static unsigned desiredFilter=0;
+static unsigned pendingFilter=0, appliedFilter=0;
+static bool filterPending=false;
+static bool foregroundOwned=false;
+static bool exitRequested=false;
+static const char* filterStatus="Stock / not applied";
+static bool geometryOK() {
+ return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
+}
+static bool restoreScaler() {
+ if(recoveryFailed) return false;
+ if(nearestActive) {
+ if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
+ wr(H,0); wr(V,0x01000000u);
+ if(rd(H)!=0 || rd(V)!=0x01000000u) { recoveryFailed=true; return false; }
+ nearestActive=false; scalerActive=false; appliedFilter=0; filterStatus="Stock verified"; return true;
+ }
+ if(!scalerActive) return true;
+ // Do not write a stale snapshot into a different display mode.
+ if(!geometryOK() || rd(TAP)!=0x705 || rd(EN)!=1 || rd(HP0)!=0x4D400 || rd(HP1)!=0x4D400 || rd(VP0)!=0x3D400) {
+  filterStatus="Display changed - reboot before further tests"; return false;
+ }
+ wr(EN,0); if(rd(EN)!=0) return false;
+ if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux restore failed - reboot"; return false; }
+ wr(TAP,0x303); wr(HP0,0x2D400); wr(HP1,0x2D400); wr(VP0,0x2D400);
+ bool ok=rd(TAP)==0x303;
+ for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<(b==2?4u:3u);k++)
+  ok=putField((b<<16)|(p<<8)|k,stock[b][p][k],0x80008000u)&&ok;
+ uint32_t now[4][9][4]{}, next[4][9][4]{};
+ ok=snapshot(now,next)&&ok;
+ for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=stock[b][p][k] || next[b][p][k]!=stockNext[b][p][k]) ok=false;
+ wr(CI,savedIndex); ok=ok&&rd(CI)==savedIndex&&rd(HP0)==0x2D400&&rd(HP1)==0x2D400&&rd(VP0)==0x2D400;
+ if(ok) { wr(EN,1); ok=rd(EN)==1; }
+ if(ok) { scalerActive=false; appliedFilter=0; }
+ filterStatus=ok?"Stock verified":"Restore failed - reboot console";
+ return ok;
+}
+static bool applyScaler(unsigned filter) {
+ if(!restoreScaler()) return false;
+ if(auxDirty) { recoveryFailed=true; return false; }
+ if(!filter) return true;
+ if(filter>10 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ if(filter==10) {
+ wr(H,1); wr(V,0x01000001u);
+ if(rd(H)!=1 || rd(V)!=0x01000001u) { wr(H,0); wr(V,0x01000000u); recoveryFailed=rd(H)!=0||rd(V)!=0x01000000u; return false; }
+ nearestActive=true; scalerActive=true; appliedFilter=filter; filterStatus="Nearest"; return true;
+ }
+ uint32_t target[3][9][4]{};
+ for(unsigned b=0;b<3;b++) if(!profileTable(b<2?6:8,filter>=6?0:filter-1,target[b])) return false;
+ if((filter==6||filter==7) && !hybridTable(filter==6?2:3,target)) return false;
+ savedIndex=rd(CI); bool ok=snapshot(stock,stockNext); wr(CI,savedIndex);
+ if(!ok || rd(CI)!=savedIndex || stock[0][0][0]!=0x10000000u || stock[2][0][0]!=0x10000000u || stock[0][8][1]!=0x3f000900u || stock[2][8][1]!=0x3f000900u) { filterStatus="Stock capture refused"; return false; }
+ wr(EN,0); if(rd(EN)!=0) { filterStatus="Disable failed - reboot"; return false; }
+ wr(TAP,0x705); wr(HP0,0x4D400); wr(HP1,0x4D400); wr(VP0,0x3D400);
+ ok=rd(TAP)==0x705&&rd(HP0)==0x4D400&&rd(HP1)==0x4D400&&rd(VP0)==0x3D400;
+ for(unsigned b=0;b<3&&ok;b++) for(unsigned p=0;p<9&&ok;p++) for(unsigned k=0;k<(b<2?3u:4u)&&ok;k++) ok=putField((b<<16)|(p<<8)|k,target[b][p][k],0x80008000u);
+ uint32_t now[4][9][4]{}, next[4][9][4]{};
+ ok=snapshot(now,next)&&ok;
+ for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=target[b][p][b<2&&k==3?2:k]) ok=false;
+ if(filter>=6 && ok) {
+ unsigned bank3=filter==8?2:3;
+    uint32_t aux[9][2]{};
+    for(unsigned p=0;p<9;p++) {
+        double t=double(p)/16.0;
+        int a=0,d=0,c=int(p*256);
+        if(bank3==2) {
+            a=int(std::round(cubicWeight(1+t,0,0.5)*512))*8;
+            d=int(std::round(cubicWeight(2-t,0,0.5)*512))*8;
+            c=int(std::round(cubicWeight(1-t,0,0.5)*128))*32;
+            // Ensure outer sum is divisible by central quantization.
+            if(p==8) { a=-256; d=-256; c=2304; }
+            else d-=((a+d)%32+32)%32;
+        } else if(bank3==3) c=int(std::round(t*t*(3-2*t)*128))*32;
+        int b=4096-a-c-d;
+        if(a< -2048 || a>2040 || d< -2048 || d>2040 || b<0 || b>8160 || c<0 || c>8160 || b%32 || c%32) ok=false;
+        aux[p][0]=(uint32_t(a)&0x3fff)|(uint32_t(b)<<16);
+        aux[p][1]=uint32_t(c)|((uint32_t(d)&0x3fff)<<16);
+    }
+
+ if(ok) {
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) wideAux[p][k]=now[3][p][k];
+ auxDirty=true;
+ for(unsigned p=0;p<9&&ok;p++) for(unsigned k=0;k<2&&ok;k++) ok=putField(0x30000u|(p<<8)|k,aux[p][k],0x80008000u);
+ uint32_t check[4][9][4]{},cn[4][9][4]{};
+ ok=snapshot(check,cn)&&ok;
+ for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(check[b][p][k]!=now[b][p][k]) ok=false;
+ for(unsigned p=0;p<9;p++) for(unsigned k=0;k<2;k++) if(check[3][p][k]!=aux[p][k]) ok=false;
+ }
+ }
+ wr(CI,savedIndex); ok=ok&&rd(CI)==savedIndex;
+ // On failure restore in stock mode before enabling scanout.
+ if(!ok) {
+  if(!restoreAux()) { recoveryFailed=true; filterStatus="Aux recovery failed - reboot"; return false; }
+  wr(TAP,0x303); wr(HP0,0x2D400); wr(HP1,0x2D400); wr(VP0,0x2D400);
+  bool recovered=rd(TAP)==0x303;
+  for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<(b==2?4u:3u);k++) recovered=putField((b<<16)|(p<<8)|k,stock[b][p][k],0x80008000u)&&recovered;
+  recovered=snapshot(now,next)&&recovered;
+  for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=stock[b][p][k]||next[b][p][k]!=stockNext[b][p][k]) recovered=false;
+  wr(CI,savedIndex); recovered=recovered&&rd(CI)==savedIndex&&rd(HP0)==0x2D400&&rd(HP1)==0x2D400&&rd(VP0)==0x2D400;
+  if(recovered) wr(EN,1);
+  recoveryFailed=!recovered||rd(EN)!=1;
+  filterStatus=recovered&&rd(EN)==1?"Candidate rejected - stock restored":"Recovery failed - reboot"; return false;
+ }
+ wr(EN,1); scalerActive=true; appliedFilter=filter;
+ filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
+ return rd(EN)==1;
+}
+constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"}};
+void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) { pendingFilter=value; filterPending=true; } }
+
+
+ // Independent TV PWL experiment. No scaler register writes.
+ static constexpr uintptr_t lut(unsigned r) { return 0xFC200000u+4*r; }
+ static uint32_t colourStock[2][384]{}, colourCurrent[2][384]{};
+ static bool colourActive=false, colourFault=false, colourPending=false;
+ static bool colourQueued=false;
+ static unsigned pendingColour=0;
+ static unsigned desiredColour=0;
+ static std::mutex colourLifecycleMutex;
+ static bool colourMenuOpen=false;
+ static unsigned colourChecks=0;
+ static bool incomingDisplayPending=false;
+ static OSTime colourNextCheck=0;
+ static void armColourChecks(){colourChecks=240;colourNextCheck=OSGetTime();}
+ static const char* colourStatus="Colour: stock";
+ static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
+   const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
+   uint32_t saved[5]; for(unsigned i=0;i<5;i++) saved[i]=rd(lut(regs[i]));
+   if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) {colourStatus="Colour: selector snapshot refused";return false;}
+   if(bank>1||rd(lut(0x1930+bank*0x200))!=0x10101u) {colourStatus="Colour: LUT control mismatch";return false;}
+   auto set=[](unsigned r,uint32_t v){wr(lut(r),v);return rd(lut(r))==v;};
+   bool ok=set(0x1920,bank)&&set(0x1926,bank)&&set(0x1921,1)&&set(0x1922,0);
+   if(!ok) colourStatus="Colour: selector setup failed";
+   if(write&&ok) ok=set(0x1927,63);
+   if(ok) for(unsigned i=0;i<384;i++) {
+     if(write) wr(lut(0x1924),data[i]); else data[i]=rd(lut(0x1924));
+   }
+   if(rd(lut(0x1922))!=0) {colourStatus="Colour: LUT index did not wrap";ok=false;}
+   for(unsigned i=0;i<5;i++) ok=set(regs[i],saved[i])&&ok;
+   return ok;
+ }
+ static bool colourEqual(const uint32_t* a,const uint32_t* b) {
+   for(unsigned i=0;i<384;i++) if(a[i]!=b[i]) return false;
+   return true;
+ }
+ // Silver Screen: independently validated TV and DRC matrix configurations.
+ static bool matrixActive=false, lutActive=false;
+ static uint32_t matrixCurrent[2][13]{};
+ static constexpr uint32_t matrixStock[2][13]={{0},{1,0x7020,0x80009A20,0x8000F5C0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0x8000E640,0x8000A9A0,0x7020,0x02000000}};
+ static constexpr uint32_t matrixMono[2][13]={{1,0x5560,0x5540,0x5560,0x86000000,0x5560,0x5540,0x5560,0x86000000,0x5560,0x5540,0x5560,0x86000000},{1,0,0,0,0x02000000,0x4920,0x4900,0x4920,0x86898000,0,0,0,0x02000000}};
+ static constexpr unsigned matrixChroma[]={1,2,3,9,10,11};
+ static uintptr_t matrixAddr(unsigned b,unsigned i){return lut(0x18E0+b*0x200+i);}
+ static bool matrixMatch(const uint32_t (&want)[2][13]){
+   bool ok=true;
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) ok=(rd(matrixAddr(b,i))==want[b][i])&&ok;
+   return ok;
+ }
+ static bool restoreMatrix(){
+   wr(matrixAddr(0,0),0);
+   for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),0);
+   for(unsigned i=1;i<13;i++) if(rd(matrixAddr(1,i))!=matrixStock[1][i]) wr(matrixAddr(1,i),matrixStock[1][i]);
+   bool ok=matrixMatch(matrixStock);
+   matrixActive=!ok;colourActive=matrixActive||lutActive;colourFault=!ok;
+   colourStatus=ok?"Colour: both matrices stock verified":"Matrix recovery failed - reboot";
+   return ok;
+ }
+ static bool applyMatrix(unsigned p){
+   if(rd(lut(0x1850))!=0||rd(lut(0x1A50))!=1||!matrixMatch(matrixStock)||!matrixMatch(matrixStock)){
+     colourStatus="Matrix: stock guard refused";return false;
+   }
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
+   // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
+   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23){
+     const double sat=p==18?0.65:p==19?1.15:p==20?1.30:0.18;
+     // Preserve original GamePad luminance for saturation profiles.
+     for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
+     for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
+       unsigned i=1+4*row+c;
+       double v=sat*(row==c?1.0:0.0)+(1.0-sat)*double(matrixMono[0][1+c])/65536.0;
+       int q=int(std::round(v*2048.0))*32;
+       matrixCurrent[0][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
+     }
+     // Quantize off-diagonal terms first, then enforce unity row sum.
+     for(unsigned row=0;row<3;row++){
+       int sum=0;
+       for(unsigned c=0;c<3;c++) if(c!=row){
+         uint32_t raw=matrixCurrent[0][1+4*row+c];
+         sum+=int(raw&0xffffu)-(raw&0x80000000u?65536:0);
+       }
+       matrixCurrent[0][1+5*row]=uint32_t(65536-sum);
+     }
+     for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
+   }
+   // Restore original TV sepia row gains after the validated translation.
+   // Leave DRC coefficients and all LUTs unchanged.
+   if(p==16||p==22||p==23){
+     const double tint[3][3]={{1.0,0.90,0.60},{1.0,0.86,0.68},{1.0,0.76,0.49}};
+     const unsigned k=p==16?0:p-21;
+     for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++){
+       const unsigned i=1+4*row+c;
+       matrixCurrent[0][i]=uint32_t(std::round(double(matrixCurrent[0][i])*tint[k][row]/32.0))*32u;
+     }
+   }
+   matrixActive=true;colourActive=true;
+   for(unsigned i=1;i<13;i++) wr(matrixAddr(0,i),matrixCurrent[0][i]);
+   wr(matrixAddr(0,0),1);
+   for(unsigned i=1;i<13;i++) if(matrixCurrent[1][i]!=matrixStock[1][i]) wr(matrixAddr(1,i),matrixCurrent[1][i]);
+   if(!matrixMatch(matrixCurrent)){
+     bool ok=restoreMatrix();
+     if(ok) colourStatus="Matrix rejected - stock verified";
+     return false;
+   }
+   colourStatus="Colour: both matrices verified";return true;
+ }
+ static bool rollbackColour() {
+   uint32_t check[384]{};
+   bool ok=true;
+   for(unsigned b=0;b<2;b++) { bool wrote=colourTransfer(b,colourStock[b],true); ok=wrote&&ok; }
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,colourStock[b]); ok=verified&&ok; }
+   lutActive=!ok; colourActive=matrixActive||lutActive; colourFault=!ok;
+   colourStatus=ok?"Colour: both stock verified":"Colour recovery failed - reboot";
+   return ok;
+ }
+ static bool restoreColour() {
+   if(!colourActive) return !colourFault;
+   if(colourFault) return false;
+   if(matrixActive) {
+     if(!matrixMatch(matrixCurrent)){colourFault=true;colourStatus="Matrix changed externally - reboot";return false;}
+     if(lutActive) { uint32_t check[384]{}; for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])){colourFault=true;colourStatus="LUT changed externally - reboot";return false;} }
+     if(!restoreMatrix()) return false;
+     if(!lutActive) return true;
+   }
+   uint32_t check[384]{};
+   for(unsigned b=0;b<2;b++) {
+     if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])) {
+       colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
+     }
+   }
+   return rollbackColour();
+ }
+ // A title transition may reset hardware before our release callback.
+ // Clear stale ownership only after positively identifying stock hardware.
+ static bool recoverColourAtForeground(){
+   if(!colourFault && !colourActive) return true;
+   // Classify each output independently before any writes. Unknown states
+   // remain locked out; only stock or our last verified target is accepted.
+   bool matrixNeedsRestore=false, lutNeedsRestore=false;
+   for(unsigned b=0;b<2;b++){
+     // HOME may reset individual matrix registers before the rest of the bank.
+     // Accept only stable values individually identified as stock or our target.
+     uint32_t snapshot[13]{};
+     for(unsigned i=0;i<13;i++){
+       const uint32_t v=rd(matrixAddr(b,i));
+       snapshot[i]=v;
+       if(v!=matrixStock[b][i] && (!matrixActive || v!=matrixCurrent[b][i])) return false;
+       matrixNeedsRestore |= v!=matrixStock[b][i];
+     }
+     for(unsigned i=0;i<13;i++) if(rd(matrixAddr(b,i))!=snapshot[i]) return false;
+   }
+   uint32_t check[384]{};
+   for(unsigned b=0;b<2;b++){
+     if(!colourTransfer(b,check,false)) return false;
+     bool stock=true, owned=lutActive;
+     for(unsigned i=0;i<384;i++){
+       unsigned j=i/3;
+       stock=stock && check[i]==(((j==127?448u:512u)<<16)|(j*512u));
+       owned=owned && check[i]==colourCurrent[b][i];
+     }
+     if(!stock && !owned) return false;
+     lutNeedsRestore |= !stock;
+   }
+   if(matrixNeedsRestore && !restoreMatrix()) {colourFault=true;return false;}
+   if(lutNeedsRestore && !rollbackColour()) {colourFault=true;return false;}
+   if(!matrixMatch(matrixStock)){colourFault=true;return false;}
+   for(unsigned b=0;b<2;b++){
+     if(!colourTransfer(b,check,false)){colourFault=true;return false;}
+     for(unsigned i=0;i<384;i++){
+       unsigned j=i/3;
+       if(check[i]!=(((j==127?448u:512u)<<16)|(j*512u))){colourFault=true;return false;}
+     }
+   }
+   matrixActive=false;lutActive=false;colourActive=false;colourFault=false;
+   colourStatus="Colour: stock reset verified";
+   return true;
+ }
+ static bool applyColour(unsigned p) {
+   if(colourFault || (colourActive && !restoreColour())) {
+     if(!recoverColourAtForeground()){colourStatus="Colour: reset not stock - retry in foreground";return false;}
+   }
+   if(!p) return true;
+   if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
+   if(p>25) return false;
+   uint32_t check[384]{};
+   // Serialized by colourLifecycleMutex; avoid enlarged LUT workspace on game render stacks.
+   static uint32_t target[2][384]{};
+   for(unsigned b=0;b<2;b++) {
+     if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
+     if(!colourEqual(check,colourStock[b])) {colourStatus="Colour: capture mismatch";return false;}
+     for(unsigned i=0;i<384;i++) {
+       unsigned j=i/3;
+       uint32_t expected=((j==127?448u:512u)<<16)|(j*512u);
+       if(colourStock[b][i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
+     }
+   }
+   for(unsigned b=0;b<2;b++) {
+   unsigned q[3][129]{};
+   // Experimental RGB slot order; verify with a primary-colour test on both outputs.
+   for(unsigned c=0;c<3;c++) {
+   for(unsigned i=0;i<=128;i++) {
+     double x=double(i)/128.0,y=x;
+     if(p==1) y=std::pow(x,0.85);
+     if(p==2) y=std::pow(x,1.15);
+     if(p==3) y=x+0.20*x*(1-x)*(2*x-1);
+     if(p==6) y=x*x*(3-2*x);
+     if(p==21) y=x+0.65*x*(1-x)*(2*x-1);
+     if(p==4||p==5) y=x+(p==4?0.30:0.55)*x*(1-x)*(1.5-x);
+     if(p>=8 && p<=11) {
+       static constexpr double shadow[4][3]={{0.65,0.25,-0.85},{-0.85,0.15,0.75},{0.45,-0.55,0.65},{-0.85,0.55,0.75}};
+       static constexpr double light[4][3]={{0.85,0.35,-0.75},{-0.65,0.25,0.85},{0.75,0.15,0.35},{0.85,0.15,-0.75}};
+       y=x+x*(1-x)*(shadow[p-8][c]*(1-x)+light[p-8][c]*x);
+     }
+     if(p>=12 && p<=14 && c==p-12) y=x*x*x;
+     if(p==16 || p==17) { y=p==16?x:x*x*(3-2*x); }
+     if(p==22) { y=0.025+0.975*(0.65*x+0.35*x*x*(3-2*x)); }
+     if(p==23) { y=x+0.45*x*(1-x)*(2*x-1); }
+     if(p==16||p==17||p==22||p==23){
+       const double warmth[4][3]={{0.22,0.08,-0.18},{0.08,0.02,-0.06},{0.24,-0.02,-0.16},{0.35,-0.10,-0.22}};
+       const double drcTint[3][3]={{0.55,0.12,-0.65},{0.55,-0.08,-0.58},{0.78,-0.24,-0.70}};
+       const double w=(b==1&&(p==16||p==22||p==23))?drcTint[p==16?0:p-21][c]:warmth[p<=17?p-16:p-20][c];
+       y+=y*(1-y)*w;
+     }
+     if(p==24) { const double heat[3]={0.95,0.35,-0.95}; y=x+x*(1-x)*heat[c]; }
+     // Static psychedelic channel separation; no temporal modulation.
+     if(p==25) { const double gamma[3]={1.85,0.65,2.45}; double t=std::pow(x,gamma[c]); y=t+0.65*t*(1-t)*(2*t-1); }
+     if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
+     q[c][i]=unsigned(std::round(y*1023.0))*64u;
+     if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
+   }
+   }
+   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[b][3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
+   // Descending staircase with zero delta avoids assuming signed slope support.
+   if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[b][3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
+   }
+   if((p==16||p==17||p==22||p==23)&&!applyMatrix(p)) return false;
+   if((p==21||p==25)&&!applyMatrix(19)) return false;
+   lutActive=true;
+   bool ok=true;
+   for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target[b],true);
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target[b]); ok=verified&&ok; }
+   if(!ok) {
+     bool recovered=rollbackColour();
+     if(matrixActive) {bool m=restoreMatrix(); recovered=m&&recovered; colourFault=!recovered;}
+     colourStatus=recovered?"Colour rejected - both stock restored":"Colour recovery failed - reboot"; return false;
+   }
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<384;i++) colourCurrent[b][i]=target[b][i];
+   colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
+ }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"Vivid Sharp"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=25){pendingColour=value;desiredColour=value;colourPending=true;} }
+
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
 AVMTvResolution gPendingResolution = kDefaultResolution;
@@ -81,25 +610,101 @@ void OnResolutionChanged(ConfigItemMultipleValues* item, uint32_t newValue)
 
 void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 {
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     (void)item;
     if (!value)
     {
         return;
     }
 
-    // Stage the request only. Let Aroma close and save its configuration
-    // before changing the live output or requesting a title relaunch.
+    // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
+    if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+       (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
+        gApplyOnMenuClose=false;
+        gRelaunchTitleId=0;
+        filterStatus="Resolution blocked: unsafe scaler state - reboot";
+    }
+}
+
+
+// Persist selections only, never hardware snapshots.
+static uint32_t savedProfiles=0xffffffffu;
+static void loadProfiles(){
+    uint32_t value=0;
+    if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
+       (value>>8)<=10 && (value&255u)<=25){
+        desiredColour=pendingColour=value&255u;
+        desiredFilter=pendingFilter=value>>8;
+        savedProfiles=value;
+    }
+}
+static void saveProfiles(){
+    const uint32_t value=(desiredFilter<<8)|desiredColour;
+    if(value==savedProfiles) return;
+    if(WUPSStorageAPI_StoreU32(nullptr,"displayProfiles",value)==WUPS_STORAGE_ERROR_SUCCESS &&
+       WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS) savedProfiles=value;
+}
+static bool overlayReady=false, overlayOpen=false;
+static unsigned overlayRow=0;
+static uint32_t overlayHeld=0;
+static NotificationModuleHandle overlayHandles[2]{};
+static int overlayRequest=0;
+static bool overlayChordHeld=false;
+static bool compactOverlay(){
+    const auto id=OSGetTitleID();
+    return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
+}
+static void overlayText(unsigned row,char* out,size_t n){
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","Vivid Sharp","1920s Cinema","Old West","Flavour Country","Acid Trip"};
+    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
+    const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
+    std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
+}
+static void closeOverlay(){
+    overlayOpen=false; overlayRequest=0;
+    float delay=0;
+    for(int i=1;i>=0;--i) if(overlayHandles[i]){
+        NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
+        overlayHandles[i]=0; delay+=0.04f;
+    }
+}
+static void refreshOverlay(){
+    char line[128]{};
+    if(compactOverlay()){
+        overlayText(overlayRow,line,sizeof(line));
+        if(overlayHandles[0]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[0],line);
+    }else for(unsigned i=0;i<2;i++){
+        overlayText(i,line,sizeof(line));
+        if(overlayHandles[i]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[i],line);
+    }
+}
+static void toggleOverlay(){
+    if(!overlayReady||colourMenuOpen||exitRequested||gApplyOnMenuClose) return;
+    if(overlayOpen){closeOverlay();return;}
+    overlayRow=0;overlayHeld=0;
+    char line[128]{};
+    for(int i=compactOverlay()?0:1;i>=0;--i){
+        overlayText(i,line,sizeof(line));
+        if(NotificationModule_AddDynamicNotification(line,&overlayHandles[i])!=NOTIFICATION_MODULE_RESULT_SUCCESS){closeOverlay();return;}
+    }
+    overlayOpen=true;
 }
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle)
 {
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
+    colourMenuOpen=true;
     WUPSConfigCategory root(rootHandle);
     try
     {
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
-        root.add(WUPSConfigItemStub::Create("After Apply, close Aroma menu to restart"));
+        root.add(WUPSConfigItemStub::Create(filterStatus));
+        root.add(WUPSConfigItemStub::Create(colourStatus));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
             std::optional<const std::string>("resolution"),
@@ -118,6 +723,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     }
     catch (...)
     {
+        colourMenuOpen=false;
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
@@ -125,18 +731,46 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback()
 {
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    colourMenuOpen=false;
+    if(!incomingDisplayPending) colourChecks=0;
     if (!gApplyOnMenuClose)
     {
+        // HOME may resume without a fresh application-start callback.
+        if(ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()) {foregroundOwned=true;exitRequested=false;}
+        if(colourPending) {
+            colourPending=false;
+            if(!exitRequested && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()))) { if(colourFault) recoverColourAtForeground(); colourQueued=false; applyColour(pendingColour); }
+            else if(!exitRequested) { colourQueued=true; colourStatus="Colour: queued for foreground"; }
+            else { colourQueued=false; colourStatus="Colour: exit in progress"; }
+        }
+        if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         return;
     }
+    colourQueued=false; colourPending=false;
+    if(filterPending) desiredFilter=pendingFilter;
+    filterPending=false;
+    // Resolution switching does not require scaler foreground ownership
+    // when no custom hardware state needs restoration.
+    if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+       (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
+        gApplyOnMenuClose=false;
+        gRelaunchTitleId=0;
+        filterStatus="Resolution blocked: unsafe scaler state - reboot";
+        return;
+    }
+    pendingFilter=desiredFilter;
 
     // One-shot: never repeat the launch on a subsequent menu close.
+    exitRequested=true;
     gApplyOnMenuClose = false;
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
     if (!SetResolution(static_cast<uint32_t>(gPendingResolution)))
     {
+        exitRequested=false;
+        filterStatus="Resolution apply failed (AVM)";
         return;
     }
 
@@ -153,6 +787,8 @@ void ConfigMenuClosedCallback()
 
 INITIALIZE_PLUGIN()
 {
+    loadProfiles();
+    overlayReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
         IsSupportedResolution(static_cast<uint32_t>(configuredResolution)))
@@ -161,10 +797,151 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "QuickResolution"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.0"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
+// Match ScalerProbe: restore before surrendering foreground ownership.
+// Never access display registers from late application teardown.
+ON_APPLICATION_START()
+{
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
+    colourMenuOpen=false;colourChecks=0;
+    incomingDisplayPending=true;
+    if(colourActive) colourFault=true;
+    colourStatus="Colour: awaiting foreground verification";
+    pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
+    if(scalerActive) recoveryFailed=true;
+    appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
+    foregroundOwned=false; exitRequested=false;
+    filterStatus="Stock / not applied";
+}
+ON_ACQUIRED_FOREGROUND()
+{
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    armColourChecks();
+    foregroundOwned=true;
+    exitRequested=false;
+    if(colourFault || colourActive) recoverColourAtForeground();
+    if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
+        colourQueued=false; applyColour(pendingColour);
+    }
+    if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+}
+ON_APPLICATION_REQUESTS_EXIT()
+{
+    std::unique_lock<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
+    incomingDisplayPending=false;
+    colourChecks=0;
+    colourQueued=desiredColour!=0; colourPending=false; pendingColour=desiredColour;
+    if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
+    exitRequested=true;
+    filterPending=false;
+    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    lock.unlock();
+    saveProfiles();
+}
+ON_RELEASE_FOREGROUND()
+{
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
+    colourChecks=0;
+    if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
+    if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
+    filterPending=false;
+    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    foregroundOwned=false;
+    pendingFilter=desiredFilter;
+}
+ON_APPLICATION_ENDS()
+{
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    closeOverlay();
+    incomingDisplayPending=false;
+    colourChecks=0;
+    if(colourActive) colourFault=true;
+    pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
+    colourStatus="Colour: awaiting foreground verification";
+    foregroundOwned=false; exitRequested=true;
+    if(scalerActive) recoveryFailed=true;
+    appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
+}
 DEINITIALIZE_PLUGIN()
 {
+    saveProfiles();
+    closeOverlay();
+    if(overlayReady) NotificationModule_DeInitLibrary();
+    // No MMIO during loader teardown.
 }
+
+ // Bounded post-initialization checks on the game's normal frame path.
+ DECL_FUNCTION(void, GX2SwapScanBuffers) {
+   real_GX2SwapScanBuffers();
+   std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+   if(lock.owns_lock() && overlayRequest){
+     int direction=overlayRequest;overlayRequest=0;
+     if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+       foregroundOwned=true;
+       colourChecks=0;
+       if(overlayRow==0){
+         unsigned next=(desiredColour+26+direction)%26;
+         if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
+       }else{
+         unsigned next=(desiredFilter+11+direction)%11;
+         if(applyScaler(next)) desiredFilter=pendingFilter=next;
+       }
+       refreshOverlay();
+     }
+   }
+   if(lock.owns_lock() && incomingDisplayPending && !colourMenuOpen && !exitRequested &&
+      !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+     incomingDisplayPending=false;
+     foregroundOwned=true;
+     armColourChecks();
+   }
+   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
+   --colourChecks;
+   colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
+   bool current=colourActive&&!colourFault;
+   if(current&&matrixActive) current=matrixMatch(matrixCurrent);
+   if(current&&lutActive){
+     uint32_t check[384]{};
+     for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent[b])) current=false;
+   }
+   if(current) return;
+   if(colourActive||colourFault){if(!recoverColourAtForeground()) return;}
+   applyColour(desiredColour);
+ }
+ WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
+
+DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t count, VPADReadError* error){
+    const int32_t result=real_VPADRead(chan,buffers,count,error);
+    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
+    if(!lock.owns_lock()||colourMenuOpen||result<=0||!buffers)return result;
+    const bool wasOpen=overlayOpen;
+    constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
+    for(int32_t i=0;i<result;i++){
+        auto& v=buffers[i];
+        constexpr uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_ZL;
+        const bool chordHeld=(v.hold&chord)==chord;
+        if(chordHeld&&!overlayChordHeld) toggleOverlay();
+        overlayChordHeld=chordHeld;
+        if(v.hold&VPAD_BUTTON_TV){v.hold&=~VPAD_BUTTON_ZL;v.trigger&=~VPAD_BUTTON_ZL;v.release&=~VPAD_BUTTON_ZL;}
+        const uint32_t held=v.hold&mask, pressed=held&~overlayHeld;
+        overlayHeld=held;
+        if(wasOpen||overlayOpen){
+            if(overlayOpen){
+                if(pressed&VPAD_BUTTON_B)closeOverlay();
+                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
+                else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
+                else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
+            }
+            v.hold&=~mask;v.trigger&=~mask;v.release&=~mask;
+        }
+    }
+    return result;
+}
+WUPS_MUST_REPLACE(VPADRead,WUPS_LOADER_LIBRARY_VPAD,VPADRead);
