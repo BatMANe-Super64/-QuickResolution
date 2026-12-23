@@ -2,6 +2,12 @@
 
 # Quick Resolution v2.0
 
+
+
+
+
+
+
 ## Reshade Live / Sharpen Live
 
 **0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.**
