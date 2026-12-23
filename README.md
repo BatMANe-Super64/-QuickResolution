@@ -90,7 +90,27 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 
 ### Sharpness
 
-Choose **Balanced Mitchell** for a softer alternative to **High Detail Lanczos**, or **Reduced-ringing Lanczos** if you notice halos around high-contrast edges. Other options include **Crisp Catmull-Rom**, **Soft B-spline**, **V Precision + Y**, **V Ultra + Y**, **X Catmull-Rom**, **Y Smoothstep** and **Nearest**.
+**11 ways to see the same scene.** Look past your character at the grain in a wooden door, the rigging on a ship or the lettering on a distant sign. Open **TV + ZL**, select **Sharpness** and tap **← / →** to compare how the Wii U scales those details in real time.
+
+> **TV only · Requires 720p → 1080p scaling.** Set the Wii U’s TV output to **1080p**. Custom sharpness profiles apply when the TV scaler receives a 720p picture and scales it to 1080p. A native 1080p signal skips that step, so selecting 1080p alone doesn’t guarantee the filters will engage.
+
+Here’s every setting in Quick Menu order.
+
+| Sharpness profile | What to look for |
+| --- | --- |
+| **Stock** | The Wii U’s original scaling. Use it as your reference for fine textures and text. |
+| **High Detail Lanczos** | Brings out fine detail in wood grain, stonework and distant roof tiles. Start here for a crisp picture. |
+| **Balanced Mitchell** | Balances definition and softness. Try it on foliage or hair if fine edges look too busy. |
+| **Crisp Catmull-Rom** | Gives outlines a crisp, clean shape. Look at lettering, character silhouettes and thin railings. |
+| **Reduced-ringing Lanczos** | Blends Lanczos with linear scaling to tame bright or dark halos. Try it on branches against a bright sky. |
+| **Soft B-spline** | Smooths hard edges and fine texture. Try it on noisy backgrounds or pre-rendered video. |
+| **V Precision + Y** | Blends Lanczos, Catmull-Rom and Smoothstep for vertical scaling, with more weight on Lanczos. Watch the gaps between horizontal slats. |
+| **V Ultra + Y** | Shifts some of V Precision’s Lanczos weight to Smoothstep. Compare the two on stair edges or rows of bricks as you move. |
+| **X Catmull-Rom** | Uses Catmull-Rom on the horizontal axis. Look at the upright strokes of letters and the edges of fence posts. |
+| **Y Smoothstep** | Uses a smooth transition between rows. Watch thin horizontal lines, like roof edges or the bars of a HUD. |
+| **Nearest** | Keeps pixel boundaries hard by picking the nearest source pixel. Try it on pixel art. At 1.5× scaling, some pixels appear wider or taller than others. |
+
+**Try it in motion.** Leave Colour on **Stock** and slowly pan across a treeline. Start with **High Detail Lanczos** for leaf detail, switch to **Reduced-ringing Lanczos** to check the skyline for halos, then try **Balanced Mitchell**. Pick the one you like best while the camera moves.
 
 Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)** and **TV Hardware Filter (experimental)**.
 
