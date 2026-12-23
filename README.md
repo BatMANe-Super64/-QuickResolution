@@ -1,12 +1,6 @@
-
-
 # Quick Resolution v2.0
 
-
-
-
-
-
+https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
 ## Reshade Live / Sharpen Live
 
