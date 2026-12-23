@@ -51,7 +51,42 @@ Your selections persist across game launches and reboots and are restored after 
 
 ### Colour
 
-For subtle adjustments, try **Shadow Detail** or **Balanced Contrast**. For a more stylised look, try **Golden Hour**, **Silver Screen (Monochrome)** or **Old West**. **HDR (SDR)** and **HDR Ultra (SDR)** are SDR colour presets. They do not enable HDR output.
+**One scene, 26 looks.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
+
+Here’s every setting in Quick Menu order, available on both TV and GamePad.
+
+| Colour profile | What to look for |
+| --- | --- |
+| **Stock** | The original Wii U picture. Start here for a direct comparison in the same scene. |
+| **Shadow Detail** | Lifts darker tones so you can pick out stonework in a dim corridor. |
+| **Deep Tone** | Darkens midtones for richer shadows and a moodier picture. |
+| **Balanced Contrast** | Gently deepens shadows and brightens highlights while keeping midtones close to Stock. |
+| **HDR (SDR)** | Lifts shadows and midtones for a brighter picture in SDR. |
+| **HDR Ultra (SDR)** | A stronger lift than HDR (SDR), especially in dark areas. |
+| **High Contrast** | Pushes dark and light tones further apart for bold silhouettes. |
+| **Invert All Colours** | Turns the entire picture into a photographic negative. |
+| **Golden Hour** | Warms the scene with amber light. Try it on grass, stone and sunlit rooftops. |
+| **Arctic** | Adds an icy blue cast to water, snow and moonlit scenes. |
+| **Velvet** | Pairs violet shadows with rosy highlights. |
+| **Cinema 35** | Pairs cool teal shadows with warm highlights. Look for the split where sunlight meets shade. |
+| **Channel 0 Suppression** | Dials back channel 0 through the midtones, leaving the other two channels dominant. |
+| **Channel 1 Suppression** | Dials back channel 1. Compare it with the neighbouring settings to see how the colour balance shifts. |
+| **Channel 2 Suppression** | Dials back channel 2 for the third variation on the same effect. |
+| **Silver Screen (Monochrome)** | Strips away colour so light, shadow and texture carry the scene. |
+| **Sepia Gold** | Adds a golden tint to a nearly monochrome image, like a warm photographic print. |
+| **Classic Photographic** | Combines strong contrast with a faint warm tint for a darkroom look. |
+| **Muted Colour** | Softens intense colours while keeping the scene in colour. |
+| **Vivid Natural** | Gives foliage, skies and clothing a gentle boost in saturation. |
+| **Technicolor** | Doubles the saturation boost of Vivid Natural for bold arcade colours. |
+| **Vivid Sharp** | Combines the colour of Vivid Natural with stronger contrast. Pair it with a Sharpness profile to tune edges separately. |
+| **1920s Cinema** | Lifts the black level slightly and adds a warm tint for a faded film look. |
+| **Old West** | Deepens contrast and adds a dusty copper tint. Try it on timber, leather and desert landscapes. |
+| **Flavour Country** | Turns up the heat with a strong orange cast while keeping the scene in full colour. |
+| **Acid Trip** | Remaps each colour channel differently for surreal hues and punchy contrast. |
+
+**HDR (SDR)** and **HDR Ultra (SDR)** adjust the brightness curve within SDR. They do not enable HDR output.
+
+**Try this pairing** — select **Vivid Sharp** for colour and **High Detail Lanczos** for TV sharpness. Look at distant roof tiles, wood grain or lettering, then switch one setting at a time back to **Stock** to see what each one adds.
 
 ### Sharpness
 
