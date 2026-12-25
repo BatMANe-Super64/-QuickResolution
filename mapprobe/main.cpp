@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.25. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.26. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -16,7 +16,7 @@
 #include <initializer_list>
 #include <unistd.h>
 namespace probe {
-enum State : unsigned { idle, armed, tracing, ready, saving, timing, timed };
+enum State : unsigned { idle, armed, tracing, ready, saving, timing, timed, viewing };
 enum Kind : unsigned { target, texture, clip, scan };
 struct Key {
     unsigned type,slot,w,h,format,pitch,x,y;
@@ -162,7 +162,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.25 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.26 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -171,7 +171,78 @@ static bool saveTiming(){
     bool ok=!ferror(f);
     return fclose(f)==0&&ok;
 }
+static bool visual=false;
+static GX2Surface terrain{},under{},region{},readback{};
+static decltype(&GX2CopySurfaceEx) rectCopy;
+static std::atomic<bool> abortView{false};
+static unsigned shown=0,different=0;
+static bool recorded=false;
+static OSTime until;
+static const char* reason="off";
+static void releaseView(){
+    for(auto p:{&terrain,&under,&region,&readback}){free(p->image);*p={};}
+}
+static bool initView(){
+    if(terrain.image)return true;
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CopySurfaceEx",reinterpret_cast<void**>(&rectCopy))!=0||!rectCopy)return false;
+    for(auto p:{&terrain,&under,&region,&readback}){
+        *p=linear;p->image=nullptr;
+        if(p!=&readback)p->tileMode=static_cast<GX2TileMode>(4);
+        pGX2CalcSurfaceSizeAndAlignment(p);
+        unsigned n=p->imageSize,a=p->alignment;
+        if(n<imageBytes||n>524288||!a||a>65536||(a&(a-1))||
+           (p==&readback&&(n!=imageBytes||p->pitch!=192))||
+           !(p->image=memalign(a<64?64:a,n))){releaseView();return false;}
+        memset(p->image,0,n);pDCFlushRange(p->image,n);
+    }
+    return true;
+}
+static void startView(){
+    reason="no-source";
+    if(!done||resultText[0]!='c'||writingList())return;
+    reason="flat-source";
+    unsigned changed=0;
+    for(unsigned i=4;i<imageBytes;i+=4)changed+=memcmp(image,image+i,3)!=0;
+    if(!changed)return;
+    reason="setup-failed";
+    if(!initView())return;
+    pDCFlushRange(image,imageBytes);
+    pGX2CopySurface(&linear,0,0,&terrain,0,0);
+    if(!pGX2DrawDone())return;
+    abortView=false;until=OSGetTime()+OSMillisecondsToTicks(5000);
+    reason="timeout";state=viewing;
+}
+// One frozen texture, independent of display-list matches. Never resume after a gap.
+template<typename F> static void show(const GX2ColorBuffer* b,F submit){
+    if(lock.test_and_set()){abortView=true;submit();return;}
+    if(state!=viewing){lock.clear();submit();return;}
+    if(abortView||OSGetTime()>=until||!b||!validPad(*b)||writingList()){
+        if(abortView)reason="cancel-or-contention";
+        else if(OSGetTime()<until)reason="layout-or-list";
+        state=ready;lock.clear();submit();return;
+    }
+    GX2Surface dest=b->surface;
+    GX2Rect area{328,144,520,336},square{0,0,192,192};
+    GX2Point zero{0,0},pos{328,144};
+    rectCopy(&dest,0,0,&under,0,0,1,&area,&zero);
+    rectCopy(&terrain,0,0,&dest,0,0,1,&square,&pos);
+    if(!shown)rectCopy(&dest,0,0,&region,0,0,1,&area,&zero);
+    submit();
+    rectCopy(&under,0,0,&dest,0,0,1,&square,&pos);
+    if(!shown++){
+        pGX2CopySurface(&region,0,0,&readback,0,0);
+        if(pGX2DrawDone()){
+            pDCInvalidateRange(readback.image,imageBytes);
+            recorded=true;
+            auto* data=static_cast<unsigned char*>(readback.image);
+            for(unsigned i=0;i<imageBytes;i+=4)different+=memcmp(data+i,image+i,4)!=0;
+        }
+        if(!recorded||different){reason=recorded?"pixel-mismatch":"sync-failed";state=ready;}
+    }
+    lock.clear();
+}
 static void releaseImage(){
+    releaseView();
     free(image);image=nullptr;
     if(core){OSDynLoad_Release(core);core={};}
     if(gx){OSDynLoad_Release(gx);gx={};}
@@ -214,7 +285,8 @@ static void snapshot(){
     pDCInvalidateRange(image,imageBytes);
     resultText="copied";
 }
-static bool exportImage(FILE* log){
+static bool exportImage(FILE* log,bool rect=false){
+    auto* image=rect?static_cast<unsigned char*>(readback.image):probe::image;
     if(!pixels)return true;
     fprintf(log,"PIXEL capture=%u status=%s frame=%u tile=%u pitch=%u format=019\n",
         serial,resultText,sourceFrame,unsigned(src.tileMode),src.pitch);
@@ -226,7 +298,7 @@ static bool exportImage(FILE* log){
     }
     fprintf(log,"PIXELS fnv=%08X rgbDifferentFromFirst=%u/36864 swizzle=%X\n",hash,changed,src.swizzle);
     char stem[112],path[144];
-    snprintf(stem,sizeof stem,"map-%s-%u-%llu",labels[label],serial,(unsigned long long)OSGetTime());
+    snprintf(stem,sizeof stem,"map-%s-%u-%llu",rect?"rectangle":labels[label],serial,(unsigned long long)OSGetTime());
     auto openFile=[&](const char* ext){
         snprintf(path,sizeof path,"fs:/vol/external01/%s.%s",stem,ext);
         FILE* out=fopen(path,"wb");
@@ -256,11 +328,12 @@ static bool exportImage(FILE* log){
 }
 struct Layout {unsigned w,h,pitch,fmt,tile,use,align,bytes,swizzle,aa,dim,depth,levels,mip,first,slices;};
 static Layout drc{};
-static bool begin(unsigned mode,bool want){
+static bool begin(unsigned mode,bool want,bool showMap=false){
     if(mode>=9 || lock.test_and_set())return false;
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
+        visual=showMap;recorded=false;shown=different=0;reason="not-started";
         pixels=want;found=done=false;src={};sourceFrame=0;resultText="no-match";
         drc={};size=events=miss=frame=0;busyDrops=0;label=mode;++serial;state=armed;
     }
@@ -299,7 +372,7 @@ static void sample(unsigned i){
 static void boundary(){
     if(lock.test_and_set())return;
     if(state==armed){sample(0);state=tracing;}
-    else if(state==tracing){snapshot();sample(++frame);if(frame>=4)state=ready;}
+    else if(state==tracing){snapshot();sample(++frame);if(frame>=4){if(visual)startView();if(state!=viewing)state=ready;}}
     lock.clear();
 }
 static void observe(Key k,const GX2ColorBuffer* display=nullptr){
@@ -332,7 +405,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.25 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.26 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -374,7 +447,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.25");
+WUPS_PLUGIN_VERSION("v0.0.26");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -407,6 +480,10 @@ static int writer(int,const char**){
             phase=2;
             bool ok=report(f,titleID);
             bool saved=ok&&exportImage(f);
+            if(ok&&visual){
+                fprintf(f,"VIEW reason=%s submissions=%u recorded=%u differentPixels=%u/36864\n",reason,shown,unsigned(recorded),different);
+                if(recorded)saved=exportImage(f,true)&&saved;
+            }
             phase=3;
             if(f && fclose(f)!=0)ok=false;
             message=!ok?2u:!pixels?1u:saved?3u:resultText[0]=='c'?2u:4u;
@@ -497,7 +574,9 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
         probe::observe({probe::scan,unsigned(dst),d.width,d.height,unsigned(d.format),d.pitch,0,0,reinterpret_cast<uintptr_t>(d.image)},dst==GX2_SCAN_TARGET_DRC?b:nullptr);
     }
     if(probe::enabled && probe::state==probe::timing)probe::inspectScan(b,dst);
-    real_GX2CopyColorBufferToScanBuffer(b,dst);
+    if(probe::enabled&&dst==GX2_SCAN_TARGET_DRC&&probe::state==probe::viewing)
+        probe::show(b,[&]{real_GX2CopyColorBufferToScanBuffer(b,dst);});
+    else real_GX2CopyColorBufferToScanBuffer(b,dst);
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
@@ -510,7 +589,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
-    constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
+    constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|VPAD_BUTTON_B|capture;
     unsigned pressed=0;
     // Inspect every returned sample, newest first. Accept held ZR even if
     // another reader consumed the trigger edge. Latch until release.
@@ -525,6 +604,17 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             buffers[i].hold&=~consumed;buffers[i].trigger&=~consumed;buffers[i].release&=~consumed;
         }
         consumed&=pad.hold;
+    }
+    if(state==viewing){
+        if((pressed&VPAD_BUTTON_B)||(pad.trigger&VPAD_BUTTON_HOME))abortView=true;
+        if(!lock.test_and_set()){
+            if(state==viewing&&(abortView||OSGetTime()>=until)){
+                if(abortView)reason="cancel-or-contention";
+                state=ready;
+            }
+            lock.clear();
+        }
+        return result;
     }
     unsigned msg=message.exchange(0);
     if(msg==5)note("Slate: timing saved");
@@ -553,6 +643,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             unsigned p=phase.load();
             note(stage==ready?"MapProbe: waiting for worker":p==1?"MapProbe: opening SD file":p==2?"MapProbe: writing log":"MapProbe: closing file");
         }
+        return result;
+    }
+    if(pressed&VPAD_BUTTON_B){
+        started=OSGetTime();warned=false;phase=0;
+        if(!image||!begin(choice,true,true))note("Slate: capture unavailable");
         return result;
     }
     if(pressed&VPAD_BUTTON_Y){
