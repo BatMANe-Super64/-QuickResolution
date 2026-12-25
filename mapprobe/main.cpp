@@ -1,6 +1,8 @@
-// Super64 MapProbe v0.0.5. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.6. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
+#include <coreinit/dynload.h>
+#include <malloc.h>
 #include <coreinit/time.h>
 #include <gx2/surface.h>
 #include <gx2/event.h>
@@ -29,13 +31,34 @@ static bool pixels=false,found=false,done=false;
 static GX2Surface src{},linear{};
 static unsigned sourceFrame=0;
 static const char* resultText="off";
-alignas(256) static unsigned char image[192*192*4];
+static constexpr unsigned imageBytes=192*192*4;
+static unsigned char* image=nullptr;
+static OSDynLoad_Module gx{},core{};
+static decltype(&GX2DrawDone) pGX2DrawDone;
+static decltype(&GX2CopySurface) pGX2CopySurface;
+static decltype(&GX2CalcSurfaceSizeAndAlignment) pGX2CalcSurfaceSizeAndAlignment;
+static decltype(&DCInvalidateRange) pDCInvalidateRange;
+static decltype(&DCFlushRange) pDCFlushRange;
+static void setupImage(){
+    if(OSDynLoad_Acquire("gx2",&gx)!=0 || OSDynLoad_Acquire("coreinit",&core)!=0)return;
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2DrawDone",reinterpret_cast<void**>(&pGX2DrawDone))!=0 || !pGX2DrawDone)return;
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CopySurface",reinterpret_cast<void**>(&pGX2CopySurface))!=0 || !pGX2CopySurface)return;
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CalcSurfaceSizeAndAlignment",reinterpret_cast<void**>(&pGX2CalcSurfaceSizeAndAlignment))!=0 || !pGX2CalcSurfaceSizeAndAlignment)return;
+    if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCInvalidateRange",reinterpret_cast<void**>(&pDCInvalidateRange))!=0 || !pDCInvalidateRange)return;
+    if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCFlushRange",reinterpret_cast<void**>(&pDCFlushRange))!=0 || !pDCFlushRange)return;
+    image=static_cast<unsigned char*>(memalign(4096,imageBytes));
+}
+static void releaseImage(){
+    free(image);image=nullptr;
+    if(core){OSDynLoad_Release(core);core={};}
+    if(gx){OSDynLoad_Release(gx);gx={};}
+}
 static void candidate(const GX2Surface& s){
     if(s.width!=192||s.height!=192||unsigned(s.format)!=0x19||s.pitch!=192||!s.image)return;
     if(lock.test_and_set())return;
     if(state==tracing && pixels && !done && !found){
         if(s.depth==1 && s.dim==GX2_SURFACE_DIM_TEXTURE_2D && !unsigned(s.aa) &&
-           s.imageSize>=sizeof image && s.imageSize<=1024*1024){
+           s.imageSize>=imageBytes && s.imageSize<=1024*1024){
             src=s;found=true;sourceFrame=frame;
         }else resultText="unsupported-layout";
     }
@@ -54,16 +77,16 @@ static void snapshot(){
     linear.width=linear.height=192;linear.depth=linear.mipLevels=1;
     linear.format=src.format;linear.use=GX2_SURFACE_USE_TEXTURE;
     linear.tileMode=GX2_TILE_MODE_LINEAR_SPECIAL;
-    GX2CalcSurfaceSizeAndAlignment(&linear);
+    pGX2CalcSurfaceSizeAndAlignment(&linear);
     resultText="linear-layout";
-    if(linear.pitch!=192||linear.imageSize!=sizeof image||!linear.alignment||
+    if(linear.pitch!=192||linear.imageSize!=imageBytes||!linear.alignment||
        reinterpret_cast<uintptr_t>(image)%linear.alignment)return;
     linear.image=image;
-    DCFlushRange(image,sizeof image);
-    GX2CopySurface(&src,0,0,&linear,0,0);
+    pDCFlushRange(image,imageBytes);
+    pGX2CopySurface(&src,0,0,&linear,0,0);
     resultText="sync-failed";
-    if(!GX2DrawDone())return;
-    DCInvalidateRange(image,sizeof image);
+    if(!pGX2DrawDone())return;
+    pDCInvalidateRange(image,imageBytes);
     resultText="copied";
 }
 static bool exportImage(FILE* log){
@@ -81,7 +104,7 @@ static bool exportImage(FILE* log){
     };
     FILE* raw=openFile("raw");
     bool rawOK=false;
-    if(raw){rawOK=fwrite(image,1,sizeof image,raw)==sizeof image;rawOK=fclose(raw)==0&&rawOK;}
+    if(raw){rawOK=fwrite(image,1,imageBytes,raw)==imageBytes;rawOK=fclose(raw)==0&&rawOK;}
     unsigned char header[54]={'B','M'};
     auto le=[&](unsigned i,unsigned v){for(unsigned j=0;j<4;j++)header[i+j]=v>>(8*j);};
     le(2,54+192*192*3);le(10,54);le(14,40);le(18,192);le(22,192);le(26,1|(24u<<16));le(34,192*192*3);
@@ -170,7 +193,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.5 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.6 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -207,7 +230,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.5");
+WUPS_PLUGIN_VERSION("v0.0.6");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -252,6 +275,7 @@ static int writer(int,const char**){
 static void finish(){
     enabled=false;
     if(workerRunning){stop=true;OSJoinThread(&thread,nullptr);workerRunning=false;}
+    releaseImage();
 }
 static void surface(Kind type,unsigned slot,const GX2Surface& s){
     observe({type,slot,s.width,s.height,unsigned(s.format),s.pitch,0,0,reinterpret_cast<uintptr_t>(s.image)});
@@ -264,6 +288,7 @@ ON_APPLICATION_START(){
     using namespace probe;
     const uint64_t id=OSGetTitleID();
     if(id!=0x00050000101C9300ULL && id!=0x00050000101C9400ULL && id!=0x00050000101C9500ULL)return;
+    setupImage();
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}
@@ -339,6 +364,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
+    if((pressed&VPAD_BUTTON_X)&&!image){note("MapProbe: image unavailable, use ZR");return result;}
     if(pressed&capture){
         started=OSGetTime();warned=false;phase=0;
         if(begin(choice,!(pressed&VPAD_BUTTON_ZR)))note(pressed&VPAD_BUTTON_ZR?"MapProbe: ZR armed":"MapProbe: image armed");

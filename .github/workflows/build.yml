@@ -34,7 +34,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: MapProbe-v0.0.5
+          name: MapProbe-v0.0.6
           path: |
             MapProbe.wps
             SHA256SUMS.txt
@@ -43,4 +43,4 @@ jobs:
         if: failure() && steps.upload.outcome == 'failure'
         run: |
           sha256sum MapProbe.wps
-          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP005 /'
+          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP006 /'
