@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.20. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.21. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -11,6 +11,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <unistd.h>
 namespace probe {
 enum State : unsigned { idle, armed, tracing, ready, saving };
 enum Kind : unsigned { target, texture, clip, scan };
@@ -180,13 +183,14 @@ static bool exportImage(FILE* log){
 }
 struct Layout {unsigned w,h,pitch,fmt,tile,use,align,bytes,swizzle,aa,dim,depth,levels,mip,first,slices;};
 static Layout drc{};
-static bool begin(unsigned mode,bool want,bool attempt=false){
+static bool dedicated=false;
+static bool begin(unsigned mode,bool want,bool attempt=false,bool separate=false){
     if(mode>=9 || lock.test_and_set())return false;
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
         pixels=want;found=done=false;src={};sourceFrame=0;resultText="no-match";
-        resetFrame();nr=seq=overflow=swaps=0;test=attempt;
+        dedicated=separate;resetFrame();nr=seq=overflow=swaps=0;test=attempt;
         drc={};size=events=miss=frame=0;busyDrops=0;label=mode;++serial;state=armed;
     }
     lock.clear();return ok;
@@ -257,7 +261,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.20 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.21 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -300,7 +304,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.20");
+WUPS_PLUGIN_VERSION("v0.0.21");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -322,11 +326,43 @@ static void note(const char* text){
     if(NotificationModule_AddDynamicNotification(text,&handle)==NOTIFICATION_MODULE_RESULT_SUCCESS)
         NotificationModule_FinishDynamicNotification(handle,1.8f);
 }
+static unsigned saveDrawTrace(){
+    char path[112],line[320],end[48];
+    const auto stamp=(unsigned long long)OSGetTime();
+    FILE* f=nullptr;
+    for(const char* root:{"fs:/vol/external01/","sd:/"}){
+        snprintf(path,sizeof path,"%smap-draw-%llu.txt",root,stamp);
+        f=fopen(path,"wb");
+        if(f)break;
+    }
+    if(!f)return 5;
+    phase=2;
+    bool ok=report(f,titleID);
+    bool synced=ok && fsync(fileno(f))==0;
+    phase=3;
+    if(fclose(f)!=0||!ok)return 2;
+    f=fopen(path,"rb");
+    if(!f)return 6;
+    snprintf(end,sizeof end,"END %u\n",serial);
+    unsigned draws=0;
+    bool header=false,bind=false,finished=false;
+    while(fgets(line,sizeof line,f)){
+        if(strstr(line,"BEGIN MapProbe 0.0.21 ")==line)header=true;
+        if(strstr(line,"BIND ")==line)bind=true;
+        if(strstr(line,"DRAW ")==line)++draws;
+        finished=strcmp(line,end)==0;
+    }
+    ok=header && bind && finished && draws==nr && !ferror(f);
+    if(fclose(f)!=0||!ok)return 6;
+    if(!draws)return 7;
+    return synced?8:9;
+}
 static int writer(int,const char**){
     do {
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
             phase=1;
+            if(dedicated){message=saveDrawTrace();state=idle;continue;}
             FILE *f=fopen("fs:/vol/external01/map-probe.txt","a");
             if(!f)f=fopen("sd:/map-probe.txt","a");
             phase=2;
@@ -438,7 +474,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.20 | TV + Y: trace");}
+    if(announce){announce=false;note("MapProbe 0.0.21 | TV + Y: trace");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -459,7 +495,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     }
     if((pressed&VPAD_BUTTON_Y)&&state!=idle){note("Slate: capture busy, retry TV + Y");}
     unsigned msg=message.exchange(0);
-    if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
+    if(msg>=5)note(msg==5?"Trace: SD open failed":msg==6?"Trace: readback failed":msg==7?"Trace: zero rows":msg==8?"map-draw: verified":"map-draw: read OK, sync failed");
+    else if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
     if(state==armed||state==tracing){
         if(OSGetTime()-started>OSMillisecondsToTicks(3000) && !lock.test_and_set()){
             bool waiting=state==armed;
@@ -482,7 +519,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if((pressed&VPAD_BUTTON_Y)||(choice==9&&(pressed&capture))){
         bool attempt=(pressed&VPAD_BUTTON_Y)&&(pad.hold&VPAD_BUTTON_R);
         started=OSGetTime();warned=false;phase=0;
-        if(begin(choice==9?0:choice,false,attempt))note(attempt?"Slate: guarded bind":"Slate: tracing DRC");
+        if(begin(choice==9?0:choice,false,attempt,true))note(attempt?"Slate: guarded bind":"Trace started - wait for verified");
         else note("MapProbe: retry");
         return result;
     }
