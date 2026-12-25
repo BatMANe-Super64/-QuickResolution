@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.22. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.23. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -114,12 +114,67 @@ static std::atomic<unsigned> run{0},statusLog{0},hits{0},pads{0},placed{0},lists
 static std::atomic_flag gpuLock=ATOMIC_FLAG_INIT;
 static OSTime expires;
 static bool fresh=false;
+static decltype(&GX2GetCurrentDisplayList) currentList;
+struct PendingList {const void* key; unsigned bytes; unsigned epoch; GX2Surface tex;};
+static PendingList pending[12]{};
+static unsigned epoch=0,roundRobin=0;
+static std::atomic<unsigned> tagged{0},closed{0},called{0},direct{0},embedded{0},matched{0},nested{0},bad{0},drcRecording{0},lost{0},unknown{0};
+static void resetLists(){
+    for(auto& p:pending)p.key=nullptr;
+    epoch=0;roundRobin=0;tagged=0;closed=0;called=0;direct=0;embedded=0;matched=0;nested=0;bad=0;drcRecording=0;lost=0;unknown=0;
+}
+static PendingList* lookup(const void* key){
+    if(key)for(auto& p:pending)if(p.key==key)return &p;
+    return nullptr;
+}
+static bool tag(const GX2Surface& t){
+    void* ptr=nullptr;uint32_t bytes=0;
+    if(!currentList(&ptr,&bytes)||!ptr){++unknown;return false;}
+    auto* p=lookup(ptr);
+    if(!p)p=&pending[roundRobin++%12];
+    *p={ptr,0,epoch,t};++tagged;return true;
+}
+static void listEdge(const void* k,unsigned bytes,bool end){
+    if(run!=2)return;
+    if(gpuLock.test_and_set()){++lost;return;}
+    if(auto* p=lookup(k)){
+        if(end&&bytes){p->bytes=bytes;++closed;}
+        else p->key=nullptr;
+    }
+    gpuLock.clear();
+}
+static bool mappedTexture(const GX2Surface& s){
+    uintptr_t a=reinterpret_cast<uintptr_t>(s.image);
+    if(!a||s.imageSize<147456||s.imageSize>524288||a+s.imageSize<=a)return false;
+    for(unsigned i=0;i<s.imageSize;i+=4096)if(!OSIsAddressValid(a+i))return false;
+    return OSIsAddressValid(a+s.imageSize-1);
+}
+// An exact completed list is consumed once. Append the copy only after
+// the outermost submission; queue order provides the GPU dependency.
+static void submitted(const void* key,unsigned bytes,unsigned kind){
+    if(run!=2)return;
+    if(kind==0)++called;else if(kind==1)++direct;else ++embedded;
+    if(gpuLock.test_and_set()){++lost;return;}
+    auto* p=lookup(key);
+    if(p && run==2 && !fresh && OSGetTime()<expires){
+        if(bytes && bytes==p->bytes && epoch-p->epoch<=1){
+            GX2Surface t=p->tex;p->key=nullptr;++matched;
+            if(writingList()){if(tag(t))++nested;}
+            else if(mappedTexture(t)){
+                pGX2CopySurface(&t,0,0,&terrain,0,0);
+                fresh=true;++hits;
+            }else ++bad;
+        }else ++bad;
+    }
+    gpuLock.clear();
+}
 static bool prepare(){
     if(under.image)return true;
     if(!image||!gx)return false;
     if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CopySurfaceEx",reinterpret_cast<void**>(&rectCopy))!=0||
        OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2GetDisplayListWriteStatus",reinterpret_cast<void**>(&writingList))!=0||
-       !rectCopy||!writingList)return false;
+       OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2GetCurrentDisplayList",reinterpret_cast<void**>(&currentList))!=0||
+       !currentList||!rectCopy||!writingList)return false;
     terrain={};terrain.dim=GX2_SURFACE_DIM_TEXTURE_2D;
     terrain.width=terrain.height=192;terrain.depth=terrain.mipLevels=1;
     terrain.format=GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
@@ -149,7 +204,7 @@ static void terrainBind(const GX2Surface& s){
        s.imageSize<147456||s.dim!=GX2_SURFACE_DIM_TEXTURE_2D)return;
     if(gpuLock.test_and_set())return;
     if(run==2&&!fresh&&OSGetTime()<expires){
-        if(writingList())++lists;
+        if(writingList()){++lists;tag(s);}
         else {pGX2CopySurface(&s,0,0,&terrain,0,0);fresh=true;++hits;}
     }
     gpuLock.clear();
@@ -157,7 +212,8 @@ static void terrainBind(const GX2Surface& s){
 template<typename F> static void present(const GX2ColorBuffer& b,F submit){
     if(run!=2||gpuLock.test_and_set()){submit();return;}
     ++pads;
-    if(run!=2||!fresh||OSGetTime()>=expires||!validPad(b)||writingList()){
+    bool recording=writingList();if(recording)++drcRecording;
+    if(run!=2||!fresh||OSGetTime()>=expires||!validPad(b)||recording){
         if(!validPad(b))++mismatch;
         fresh=false;gpuLock.clear();submit();return;
     }
@@ -173,7 +229,9 @@ template<typename F> static void present(const GX2ColorBuffer& b,F submit){
 }
 static void tickTest(){
     if(!run||gpuLock.test_and_set())return;
+    ++epoch;
     if(run==1){
+        resetLists();
         fresh=false;hits=0;pads=0;placed=0;lists=0;mismatch=0;
         if(prepare()){expires=OSGetTime()+OSMillisecondsToTicks(5000);run=2;}
         else {run=0;statusLog=2;}
@@ -340,7 +398,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.22 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.23 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -384,7 +442,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.22");
+WUPS_PLUGIN_VERSION("v0.0.23");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -427,7 +485,7 @@ static unsigned saveDrawTrace(){
     unsigned draws=0;
     bool header=false,bind=false,finished=false;
     while(fgets(line,sizeof line,f)){
-        if(strstr(line,"BEGIN MapProbe 0.0.22 ")==line)header=true;
+        if(strstr(line,"BEGIN MapProbe 0.0.23 ")==line)header=true;
         if(strstr(line,"BIND ")==line)bind=true;
         if(strstr(line,"DRAW ")==line)++draws;
         finished=strcmp(line,end)==0;
@@ -443,7 +501,8 @@ static int writer(int,const char**){
         if(event){
             FILE* f=fopen("fs:/vol/external01/map-rect.txt","a");
             if(!f)f=fopen("sd:/map-rect.txt","a");
-            bool ok=f && fprintf(f,"RECT v0.0.22 status=%u terrain=%u drc=%u placed=%u listSkip=%u mismatch=%u\n",event,hits.load(),pads.load(),placed.load(),lists.load(),mismatch.load())>0;
+            bool ok=f && fprintf(f,"RECT v0.0.23 status=%u terrain=%u drc=%u placed=%u listSkip=%u mismatch=%u\n",event,hits.load(),pads.load(),placed.load(),lists.load(),mismatch.load())>0;
+            if(ok)ok=fprintf(f,"LIST tagged=%u ended=%u calls=%u direct=%u copied=%u matched=%u nested=%u rejected=%u drcRecording=%u lockDrops=%u unknown=%u\n",tagged.load(),closed.load(),called.load(),direct.load(),embedded.load(),matched.load(),nested.load(),bad.load(),drcRecording.load(),lost.load(),unknown.load())>0;
             if(f && fclose(f))ok=false;
             message=!ok?13u:event==2?12u:placed?10u:11u;
         }
@@ -502,6 +561,27 @@ ON_APPLICATION_REQUESTS_EXIT(){probe::enabled=false;}
 ON_APPLICATION_ENDS(){probe::finish();}
 DEINITIALIZE_PLUGIN(){probe::finish();}
 
+DECL_FUNCTION(void,GX2BeginDisplayListEx,void* ptr,uint32_t bytes,BOOL flag){
+    if(probe::enabled)probe::listEdge(ptr,0,false);
+    real_GX2BeginDisplayListEx(ptr,bytes,flag);
+}
+DECL_FUNCTION(uint32_t,GX2EndDisplayList,void* ptr){
+    auto bytes=real_GX2EndDisplayList(ptr);
+    if(probe::enabled)probe::listEdge(ptr,bytes,true);
+    return bytes;
+}
+DECL_FUNCTION(void,GX2CallDisplayList,const void* ptr,uint32_t bytes){
+    real_GX2CallDisplayList(ptr,bytes);
+    if(probe::enabled)probe::submitted(ptr,bytes,0);
+}
+DECL_FUNCTION(void,GX2DirectCallDisplayList,const void* ptr,uint32_t bytes){
+    real_GX2DirectCallDisplayList(ptr,bytes);
+    if(probe::enabled)probe::submitted(ptr,bytes,1);
+}
+DECL_FUNCTION(void,GX2CopyDisplayList,const void* ptr,uint32_t bytes){
+    real_GX2CopyDisplayList(ptr,bytes);
+    if(probe::enabled)probe::submitted(ptr,bytes,2);
+}
 DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slot){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && b)
         probe::surface(probe::target,unsigned(slot),b->surface);
@@ -566,7 +646,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.22 | TV + Y: rectangle");}
+    if(announce){announce=false;note("MapProbe 0.0.23 | TV + Y: rectangle");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -632,13 +712,13 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
 
 // No .wups.load replacements. Handles belong to one BOTW session.
 namespace probe {
-static PatchedFunctionHandle handles[8]{};
+static PatchedFunctionHandle handles[13]{};
 static unsigned countHooks=0;
 static bool patcherReady=false;
 static void removeHooks(){
     if(!patcherReady)return;
     unsigned left=0;
-    PatchedFunctionHandle retry[8]{};
+    PatchedFunctionHandle retry[13]{};
     while(countHooks){
         auto h=handles[--countHooks];
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[left++]=h;
@@ -658,9 +738,14 @@ static bool installHooks(){
         REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers,LIBRARY_GX2,GX2SwapScanBuffers,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2DrawEx,LIBRARY_GX2,GX2DrawEx,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2DrawIndexedEx,LIBRARY_GX2,GX2DrawIndexedEx,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2CallDisplayList,LIBRARY_GX2,GX2CallDisplayList,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2DirectCallDisplayList,LIBRARY_GX2,GX2DirectCallDisplayList,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2CopyDisplayList,LIBRARY_GX2,GX2CopyDisplayList,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2BeginDisplayListEx,LIBRARY_GX2,GX2BeginDisplayListEx,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2EndDisplayList,LIBRARY_GX2,GX2EndDisplayList,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(VPADRead,LIBRARY_VPAD,VPADRead,FP_TARGET_PROCESS_GAME)
     };
-    static_assert(sizeof hooks/sizeof hooks[0]==8);
+    static_assert(sizeof hooks/sizeof hooks[0]==13);
     for(auto& hook:hooks){
         bool active=false;
         if(FunctionPatcher_AddFunctionPatch(&hook,&handles[countHooks],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
