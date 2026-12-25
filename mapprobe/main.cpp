@@ -94,7 +94,7 @@ static bool report(FILE* f,unsigned title){
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
-        fprintf(f,"MAP boundary=%u event=%u signature=%X status=%s candidateMode=%u mapPtr=%08X towerWord=%08X\\n",
+        fprintf(f,"MAP boundary=%u event=%u signature=%X status=%s candidateMode=%u mapPtr=%08X towerWord=%08X\n",
                 i,s.event,s.signature,s.status,s.mode,s.map,s.bits);
     }
     fprintf(f,"kind slot width height format pitch x y surface first last calls frameMask\n");
