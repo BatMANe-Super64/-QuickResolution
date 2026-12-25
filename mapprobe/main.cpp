@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.21. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.22. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -8,6 +8,7 @@
 #include <gx2/event.h>
 #include <gx2/texture.h>
 #include <gx2/draw.h>
+#include <gx2/displaylist.h>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -104,7 +105,85 @@ static void setupImage(){
     if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCFlushRange",reinterpret_cast<void**>(&pDCFlushRange))!=0 || !pDCFlushRange)return;
     image=static_cast<unsigned char*>(memalign(4096,imageBytes));
 }
+// GPU command order: capture the terrain at bind time, then save, overlay,
+// submit once through the native DRC copy and restore the covered rectangle.
+static decltype(&GX2CopySurfaceEx) rectCopy;
+static decltype(&GX2GetDisplayListWriteStatus) writingList;
+static GX2Surface terrain{},under{};
+static std::atomic<unsigned> run{0},statusLog{0},hits{0},pads{0},placed{0},lists{0},mismatch{0};
+static std::atomic_flag gpuLock=ATOMIC_FLAG_INIT;
+static OSTime expires;
+static bool fresh=false;
+static bool prepare(){
+    if(under.image)return true;
+    if(!image||!gx)return false;
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CopySurfaceEx",reinterpret_cast<void**>(&rectCopy))!=0||
+       OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2GetDisplayListWriteStatus",reinterpret_cast<void**>(&writingList))!=0||
+       !rectCopy||!writingList)return false;
+    terrain={};terrain.dim=GX2_SURFACE_DIM_TEXTURE_2D;
+    terrain.width=terrain.height=192;terrain.depth=terrain.mipLevels=1;
+    terrain.format=GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
+    terrain.use=GX2_SURFACE_USE_TEXTURE;terrain.tileMode=static_cast<GX2TileMode>(4);
+    pGX2CalcSurfaceSizeAndAlignment(&terrain);
+    auto a=terrain.alignment,n=terrain.imageSize;
+    if(!a||a>65536||(a&(a-1))||n<192*192*4||n>524288)return false;
+    under=terrain;
+    terrain.image=memalign(a<64?64:a,n);under.image=memalign(a<64?64:a,n);
+    if(!terrain.image||!under.image){
+        free(terrain.image);free(under.image);terrain.image=under.image=nullptr;return false;
+    }
+    pDCFlushRange(terrain.image,n);pDCFlushRange(under.image,n);
+    return true;
+}
+static bool validPad(const GX2ColorBuffer& b){
+    auto& d=b.surface;
+    return d.image&&d.width==854&&d.height==480&&d.depth==1&&d.pitch==864&&
+      unsigned(d.tileMode)==4&&unsigned(d.format)==0x19&&!unsigned(d.aa)&&
+      d.swizzle==0xd0000&&d.imageSize==1658880&&d.alignment==2048&&
+      unsigned(d.use)==2&&unsigned(d.dim)==1&&d.mipLevels==1&&
+      b.viewNumSlices==1&&!b.viewMip&&!b.viewFirstSlice;
+}
+static void terrainBind(const GX2Surface& s){
+    if(run!=2||s.width!=192||s.height!=192||unsigned(s.format)!=0x19||
+       s.pitch!=192||s.depth!=1||unsigned(s.aa)||!s.image||unsigned(s.tileMode)!=4||
+       s.imageSize<147456||s.dim!=GX2_SURFACE_DIM_TEXTURE_2D)return;
+    if(gpuLock.test_and_set())return;
+    if(run==2&&!fresh&&OSGetTime()<expires){
+        if(writingList())++lists;
+        else {pGX2CopySurface(&s,0,0,&terrain,0,0);fresh=true;++hits;}
+    }
+    gpuLock.clear();
+}
+template<typename F> static void present(const GX2ColorBuffer& b,F submit){
+    if(run!=2||gpuLock.test_and_set()){submit();return;}
+    ++pads;
+    if(run!=2||!fresh||OSGetTime()>=expires||!validPad(b)||writingList()){
+        if(!validPad(b))++mismatch;
+        fresh=false;gpuLock.clear();submit();return;
+    }
+    fresh=false;
+    GX2Surface dest=b.surface;
+    GX2Rect area{328,144,520,336},square{0,0,192,192};
+    GX2Point zero{0,0},pos{328,144};
+    rectCopy(&dest,0,0,&under,0,0,1,&area,&zero);
+    rectCopy(&terrain,0,0,&dest,0,0,1,&square,&pos);
+    submit();
+    rectCopy(&under,0,0,&dest,0,0,1,&square,&pos);
+    ++placed;gpuLock.clear();
+}
+static void tickTest(){
+    if(!run||gpuLock.test_and_set())return;
+    if(run==1){
+        fresh=false;hits=0;pads=0;placed=0;lists=0;mismatch=0;
+        if(prepare()){expires=OSGetTime()+OSMillisecondsToTicks(5000);run=2;}
+        else {run=0;statusLog=2;}
+    }else if(run==3||OSGetTime()>=expires){
+        fresh=false;run=0;statusLog=1;
+    }
+    gpuLock.clear();
+}
 static void releaseImage(){
+    run=0;free(terrain.image);free(under.image);terrain={};under={};
     free(image);image=nullptr;
     if(core){OSDynLoad_Release(core);core={};}
     if(gx){OSDynLoad_Release(gx);gx={};}
@@ -232,7 +311,7 @@ static void boundary(){
     lock.clear();
 }
 static void observe(Key k,const GX2ColorBuffer* display=nullptr){
-    if(state.load(std::memory_order_relaxed)!=tracing)return;
+    if(state.load(std::memory_order_relaxed)!=tracing || dedicated)return;
     if(lock.test_and_set()){++busyDrops;return;}
     if(state==tracing){
         if(display && !drc.w){
@@ -261,7 +340,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.21 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.22 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -272,6 +351,7 @@ static bool report(FILE* f,unsigned title){
         drc.w,drc.h,drc.pitch,drc.fmt,drc.tile,drc.use,drc.align,drc.bytes,drc.swizzle,drc.aa,drc.dim,drc.depth,drc.levels,drc.mip,drc.first,drc.slices);
     else fprintf(f,"DRC_LAYOUT missing\n");
     dumpDraws(f);
+    if(dedicated)return fprintf(f,"END %u\n",serial)>0 && fflush(f)==0 && !ferror(f);
     fprintf(f,"kind slot width height format pitch x y surface first last calls frameMask\n");
     // Assign capture-local IDs to correlate render targets and textures without logging addresses.
     static uintptr_t ids[capacity];unsigned n=0;
@@ -304,7 +384,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.21");
+WUPS_PLUGIN_VERSION("v0.0.22");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -338,7 +418,7 @@ static unsigned saveDrawTrace(){
     if(!f)return 5;
     phase=2;
     bool ok=report(f,titleID);
-    bool synced=ok && fsync(fileno(f))==0;
+    bool synced=ok && fflush(f)==0;
     phase=3;
     if(fclose(f)!=0||!ok)return 2;
     f=fopen(path,"rb");
@@ -347,7 +427,7 @@ static unsigned saveDrawTrace(){
     unsigned draws=0;
     bool header=false,bind=false,finished=false;
     while(fgets(line,sizeof line,f)){
-        if(strstr(line,"BEGIN MapProbe 0.0.21 ")==line)header=true;
+        if(strstr(line,"BEGIN MapProbe 0.0.22 ")==line)header=true;
         if(strstr(line,"BIND ")==line)bind=true;
         if(strstr(line,"DRAW ")==line)++draws;
         finished=strcmp(line,end)==0;
@@ -359,6 +439,14 @@ static unsigned saveDrawTrace(){
 }
 static int writer(int,const char**){
     do {
+        unsigned event=statusLog.exchange(0);
+        if(event){
+            FILE* f=fopen("fs:/vol/external01/map-rect.txt","a");
+            if(!f)f=fopen("sd:/map-rect.txt","a");
+            bool ok=f && fprintf(f,"RECT v0.0.22 status=%u terrain=%u drc=%u placed=%u listSkip=%u mismatch=%u\n",event,hits.load(),pads.load(),placed.load(),lists.load(),mismatch.load())>0;
+            if(f && fclose(f))ok=false;
+            message=!ok?13u:event==2?12u:placed?10u:11u;
+        }
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
             phase=1;
@@ -405,7 +493,7 @@ ON_APPLICATION_START(){
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
     setupImage();
-    announce=true;
+    run=0;statusLog=0;gpuLock.clear();announce=true;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}else finish();
@@ -424,6 +512,7 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && t)
         {probe::surface(probe::texture,unit,t->surface);if(unit==0)probe::candidate(t->surface);}
     probe::watch([&]{probe::noteTex(t,unit);});
+    if(probe::enabled && probe::run==2 && t && unit==0)probe::terrainBind(t->surface);
     real_GX2SetPixelTexture(t,unit);
 }
 namespace probe {
@@ -464,17 +553,20 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
         probe::observe({probe::scan,unsigned(dst),d.width,d.height,unsigned(d.format),d.pitch,0,0,reinterpret_cast<uintptr_t>(d.image)},dst==GX2_SCAN_TARGET_DRC?b:nullptr);
     }
     probe::watch([&]{probe::record(4,unsigned(dst),b?&b->surface:nullptr);probe::clearPass();});
-    real_GX2CopyColorBufferToScanBuffer(b,dst);
+    if(probe::enabled && b && dst==GX2_SCAN_TARGET_DRC && probe::run==2)
+        probe::present(*b,[&]{real_GX2CopyColorBufferToScanBuffer(b,dst);});
+    else real_GX2CopyColorBufferToScanBuffer(b,dst);
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
+    if(probe::enabled && probe::run)probe::tickTest();
     real_GX2SwapScanBuffers();
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error){
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.21 | TV + Y: trace");}
+    if(announce){announce=false;note("MapProbe 0.0.22 | TV + Y: rectangle");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -494,8 +586,10 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         consumed&=pad.hold;
     }
     if((pressed&VPAD_BUTTON_Y)&&state!=idle){note("Slate: capture busy, retry TV + Y");}
+    if(run && (pad.trigger&VPAD_BUTTON_HOME))run=3;
     unsigned msg=message.exchange(0);
-    if(msg>=5)note(msg==5?"Trace: SD open failed":msg==6?"Trace: readback failed":msg==7?"Trace: zero rows":msg==8?"map-draw: verified":"map-draw: read OK, sync failed");
+    if(msg>=10)note(msg==10?"Slate: rectangle submitted":msg==11?"Slate: no matching pass":msg==12?"Slate: GPU setup failed":"Slate: log failed");
+    else if(msg>=5)note(msg==5?"Trace: SD open failed":msg==6?"Trace: readback failed":msg==7?"Trace: zero rows":msg==8?"map-draw: read OK":"map-draw: read OK, sync failed");
     else if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
     if(state==armed||state==tracing){
         if(OSGetTime()-started>OSMillisecondsToTicks(3000) && !lock.test_and_set()){
@@ -516,8 +610,12 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
+    if(run){if(pressed&VPAD_BUTTON_Y)run=3;return result;}
+    if((pressed&VPAD_BUTTON_Y)&&!(pad.hold&VPAD_BUTTON_R)){
+        run=1;note("Slate: rectangle 5s");return result;
+    }
     if((pressed&VPAD_BUTTON_Y)||(choice==9&&(pressed&capture))){
-        bool attempt=(pressed&VPAD_BUTTON_Y)&&(pad.hold&VPAD_BUTTON_R);
+        bool attempt=false;
         started=OSGetTime();warned=false;phase=0;
         if(begin(choice==9?0:choice,false,attempt,true))note(attempt?"Slate: guarded bind":"Trace started - wait for verified");
         else note("MapProbe: retry");
