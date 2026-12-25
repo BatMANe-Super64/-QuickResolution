@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.0.1-aspect-exp");
+WUPS_PLUGIN_VERSION("v2.0.2-aspect-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -715,6 +715,15 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
+        uint32_t diagnostic=0;
+        if (WUPSStorageAPI_GetU32(nullptr,"aspectDiagnostic",&diagnostic)==WUPS_STORAGE_ERROR_SUCCESS && (diagnostic&0x80000000u)) {
+            char report[128]{};
+            std::snprintf(report,sizeof(report),"Aspect %s: Set %s / Read %s (%s) / Save %s",
+                (diagnostic&256u)?"16:9":"4:3", (diagnostic&1u)?"OK":"FAIL",
+                (diagnostic&2u)?"OK":"FAIL", (diagnostic&1024u)?"16:9":"4:3",
+                !(diagnostic&8u)?"SKIP":(diagnostic&16u)?"OK":"FAIL");
+            root.add(WUPSConfigItemStub::Create(report));
+        }
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -796,12 +805,18 @@ void ConfigMenuClosedCallback()
         AVMTvAspectRatio previous = AVM_TV_ASPECT_RATIO_16_9;
         AVMGetTVAspectRatio(&previous);
         AVMTvAspectRatio actual = previous;
-        if (!AVMSetTVAspectRatio(gPendingAspect) || !AVMGetTVAspectRatio(&actual) || actual != gPendingAspect || AVMWriteSystemAspectRatioConfig(gPendingAspect) != 0) {
-            AVMSetTVAspectRatio(previous);
-            exitRequested=false;
-            filterStatus="Aspect ratio rejected (AVM); resolution may have changed";
-            return;
-        }
+        const BOOL setOK = AVMSetTVAspectRatio(gPendingAspect);
+        const BOOL readOK = AVMGetTVAspectRatio(&actual);
+        const bool verified = setOK && readOK && actual == gPendingAspect;
+        const int32_t writeResult = verified ? AVMWriteSystemAspectRatioConfig(gPendingAspect) : -999;
+        const bool accepted = verified && writeResult == 0;
+        if (!accepted) AVMSetTVAspectRatio(previous);
+        const uint32_t diagnostic = 0x80000000u | (static_cast<uint32_t>(gPendingAspect)<<8) |
+            (setOK?1u:0u) | (readOK?2u:0u) | (actual==gPendingAspect?4u:0u) |
+            (verified?8u:0u) | (writeResult==0?16u:0u) | (accepted?32u:0u) |
+            (static_cast<uint32_t>(actual)<<10);
+        if (WUPSStorageAPI_StoreU32(nullptr,"aspectDiagnostic",diagnostic)==WUPS_STORAGE_ERROR_SUCCESS)
+            WUPSStorageAPI_SaveStorage(false);
         gAspectStaged=false;
     }
 
@@ -828,7 +843,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.0.1 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.0.2 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
