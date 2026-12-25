@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.27. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.28. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -162,7 +162,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.27 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.28 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -186,7 +186,26 @@ static unsigned pixelDiff(const void* a,const void* b){
 }
 static OSTime until;
 static const char* reason="off";
+static GX2Surface full{};
+static void seed(GX2Surface& p,unsigned char value){
+    memset(p.image,value,p.imageSize);
+    pDCFlushRange(p.image,p.imageSize);
+}
+static void prepareReadbacks(){
+    // Only diagnostic destinations, never the game's surface or restore buffer.
+    seed(region,0x33);seed(readback,0x55);seed(uploaded,0x77);seed(background,0x99);
+    if(!full.image){
+        full=linear;full.image=nullptr;full.width=854;full.height=480;
+        pGX2CalcSurfaceSizeAndAlignment(&full);
+        unsigned a=full.alignment;
+        if(a && !(a&(a-1)) && a<=65536 && full.pitch>=854 && full.pitch<=1024 &&
+           full.imageSize>=full.pitch*480*4 && full.imageSize<=2097152)
+            full.image=memalign(a<64?64:a,full.imageSize);
+    }
+    if(full.image)seed(full,0xBB);
+}
 static void releaseView(){
+    free(full.image);full={};
     for(auto p:{&terrain,&under,&region,&readback,&uploaded,&background}){free(p->image);*p={};}
 }
 static bool initView(){
@@ -214,6 +233,7 @@ static void startView(){
     if(!changed)return;
     reason="setup-failed";
     if(!initView())return;
+    prepareReadbacks();
     pDCFlushRange(image,imageBytes);
     pGX2CopySurface(&linear,0,0,&terrain,0,0);
     if(!pGX2DrawDone())return;
@@ -241,6 +261,7 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
     GX2Point zero{0,0},pos{328,144};
     rectCopy(&dest,0,0,&under,0,0,1,&area,&zero);
     rectCopy(&terrain,0,0,&dest,0,0,1,&square,&pos);
+    if(!shown&&full.image)pGX2CopySurface(&dest,0,0,&full,0,0);
     if(!shown)rectCopy(&dest,0,0,&region,0,0,1,&area,&zero);
     submit();
     rectCopy(&under,0,0,&dest,0,0,1,&square,&pos);
@@ -251,6 +272,7 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
             pDCInvalidateRange(readback.image,imageBytes);
             pDCInvalidateRange(background.image,imageBytes);
             backgroundDiff=pixelDiff(background.image,readback.image);
+            if(full.image)pDCInvalidateRange(full.image,full.imageSize);
             recorded=true;
             auto* data=static_cast<unsigned char*>(readback.image);
             for(unsigned i=0;i<imageBytes;i+=4)different+=memcmp(data+i,image+i,4)!=0;
@@ -304,9 +326,20 @@ static void snapshot(){
     resultText="copied";
 }
 static bool exportImage(FILE* log,unsigned stage=0){
-    auto* image=stage?static_cast<unsigned char*>(stage==1?uploaded.image:stage==2?background.image:readback.image):probe::image;
-    const char* tag=stage==1?"upload":stage==2?"before":stage==3?"rectangle":labels[label];
+    auto* image=stage?static_cast<unsigned char*>(stage==1?uploaded.image:stage==2?background.image:stage==4?full.image:readback.image):probe::image;
+    const char* tag=stage==1?"upload":stage==2?"before":stage==3?"rectangle":stage==4?"fullcrop":labels[label];
     fprintf(log,"STAGE %s\n",tag);
+    if(stage){
+        unsigned counts[6]={};
+        const unsigned char marks[]={0,0x33,0x55,0x77,0x99,0xBB};
+        for(unsigned i=0;i<imageBytes;i+=4){
+            const auto* p=image+i;
+            if(p[0]==p[1]&&p[1]==p[2]&&p[2]==p[3])
+                for(unsigned j=0;j<6;j++)counts[j]+=p[0]==marks[j];
+        }
+        fprintf(log,"MARK %s zero=%u region33=%u read55=%u upload77=%u before99=%u fullBB=%u\n",
+            tag,counts[0],counts[1],counts[2],counts[3],counts[4],counts[5]);
+    }
     if(!pixels)return true;
     fprintf(log,"PIXEL capture=%u status=%s frame=%u tile=%u pitch=%u format=019\n",
         serial,resultText,sourceFrame,unsigned(src.tileMode),src.pitch);
@@ -425,7 +458,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.27 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.28 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -467,7 +500,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.27");
+WUPS_PLUGIN_VERSION("v0.0.28");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -507,6 +540,15 @@ static int writer(int,const char**){
                 if(recorded){
                     saved=exportImage(f,2)&&saved;
                     saved=exportImage(f,3)&&saved;
+                    if(full.image){
+                        // Compact the full linear copy on the SD thread after GPU completion.
+                        auto* data=static_cast<unsigned char*>(full.image);
+                        for(unsigned y=0;y<192;y++)
+                            memmove(data+y*768,data+4*((144+y)*full.pitch+328),768);
+                        fprintf(f,"FULL pitch=%u sourceDiff=%u rectDiff=%u beforeDiff=%u\n",
+                            unsigned(full.pitch),pixelDiff(data,image),pixelDiff(data,readback.image),pixelDiff(data,background.image));
+                        saved=exportImage(f,4)&&saved;
+                    }else fprintf(f,"FULL unavailable\n");
                 }
             }
             phase=3;
