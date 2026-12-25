@@ -111,7 +111,7 @@ static void note(const char* text){
     if(NotificationModule_AddDynamicNotification(text,&handle)==NOTIFICATION_MODULE_RESULT_SUCCESS)
         NotificationModule_FinishDynamicNotification(handle,1.8f);
 }
-static int writer(int,void*){
+static int writer(int,const char**){
     do {
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
