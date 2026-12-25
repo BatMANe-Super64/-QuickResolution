@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.34. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.35. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -164,7 +164,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.34 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.35 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -173,7 +173,9 @@ static bool saveTiming(){
     bool ok=!ferror(f);
     return fclose(f)==0&&ok;
 }
-static bool visual=false;
+static bool visual=false,holdMode=false;
+static unsigned lastSwapShown=0,heldSwaps=0,outsidePeak=0,changedFrames=0;
+static const unsigned maxHoldFrames=120;
 static GX2Surface full{},check{},backup{};
 static unsigned preDiff,backups,attempts,restored,restoreRetries;
 static bool nativeBlocked=false;
@@ -315,6 +317,7 @@ struct Delta {
 static Delta delta;
 static bool inMap(unsigned x,unsigned y){return x>=328&&x<520&&y>=144&&y<336;}
 static void measurePost(){
+    delta={};
     memset(changes,0,sizeof changes);
     auto* expected=static_cast<const unsigned char*>(full.image);
     auto* actual=static_cast<const unsigned char*>(check.image);
@@ -398,6 +401,7 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
     if(b){sourceW=b->surface.width;sourceH=b->surface.height;}
     if(abortView||OSGetTime()>=until||!b||!validPad(*b)||writingList()){
         if(abortView)reason="cancel-or-contention";
+        else if(holdMode&&shown&&OSGetTime()>=until)reason="hold-limit";
         else if(OSGetTime()<until)reason=!b?"null-source":!validPad(*b)?"unsupported-layout":"display-list";
         state=visual?summary:ready;lock.clear();submit(b);return;
     }
@@ -426,18 +430,36 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
         if(synced){
             pDCInvalidateRange(check.image,check.imageSize);
             measurePost();
+            if(postDiff)++changedFrames;
+            if(delta.outside>outsidePeak)outsidePeak=delta.outside;
         }
     }
     bool clean=restore(native);
     if(!clean){++restoreRetries;clean=restore(native);}
     if(clean)++restored;
     if(!sent)submit(b);
-    if(!clean||!synced||!sent||postDiff||restoreRetries){
+    // Outside changes are logged, but do not invalidate an intact map.
+    bool mismatch=holdMode?delta.inside!=0:postDiff!=0;
+    if(!clean||!synced||!sent||mismatch||restoreRetries){
         reason=!clean?"restore-failed":!synced?"native-sync":restoreRetries?"restore-retried":
             !sent?"native-precheck-or-cancel":"native-post-mismatch";
         if(!clean||!synced||restoreRetries)nativeBlocked=true;
         state=visual?summary:ready;
-    }else {reason="native-verified";state=summary;}
+    }else if(!holdMode){reason="native-verified";state=summary;}
+    else if(abortView||shown>=maxHoldFrames||OSGetTime()>=until){
+        reason=abortView?"cancel-or-contention":"hold-limit";state=summary;
+    }else reason="holding";
+    lock.clear();
+}
+// The arming swap precedes the first eligible DRC submission.
+static void holdBoundary(){
+    if(lock.test_and_set()){abortView=true;return;}
+    if(state==viewing&&holdMode&&shown){
+        if(abortView||shown==lastSwapShown||OSGetTime()>=until){
+            reason=abortView?"cancel-or-contention":shown==lastSwapShown?"missed-DRC":"hold-limit";
+            state=summary;
+        }else{lastSwapShown=shown;++heldSwaps;}
+    }
     lock.clear();
 }
 static void releaseImage(){
@@ -529,12 +551,13 @@ static bool exportImage(FILE* log,unsigned stage=0){
 }
 struct Layout {unsigned w,h,pitch,fmt,tile,use,align,bytes,swizzle,aa,dim,depth,levels,mip,first,slices;};
 static Layout drc{};
-static bool begin(unsigned mode,bool want,bool showMap=false){
+static bool begin(unsigned mode,bool want,bool showMap=false,bool hold=false){
     if(mode>=9 || lock.test_and_set())return false;
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
         delta={};
+        holdMode=hold;lastSwapShown=heldSwaps=outsidePeak=changedFrames=0;
         preDiff=backups=attempts=restored=restoreRetries=0;
         regMask=postDiff=sourceW=sourceH=0;postChecked=false;
         visual=showMap;haveBackground=false;frameDiff=backgroundDiff=0;recorded=false;shown=different=0;reason="not-started";
@@ -609,7 +632,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.34 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.35 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -651,7 +674,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.34");
+WUPS_PLUGIN_VERSION("v0.0.35");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -693,6 +716,8 @@ static int writer(int,const char**){
                     sourceW,sourceH,regMask,unsigned(postChecked),postDiff);
                 fprintf(f,"NATIVE preDiff=%u backups=%u writes=%u submissions=%u restored=%u retries=%u blocked=%u\n",
                     preDiff,backups,attempts,shown,restored,restoreRetries,unsigned(nativeBlocked));
+                if(holdMode)fprintf(f,"HOLD swaps=%u submissions=%u changedFrames=%u peakOutside=%u deltaFrame=%u\n",
+                    heldSwaps,shown,changedFrames,outsidePeak,shown);
                 if(postChecked){
                     fprintf(f,"DELTA inside=%u outside=%u alphaOnlyInside=%u alphaOnlyOutside=%u insideBackToOriginal=%u",
                         delta.inside,delta.outside,delta.alphaIn,delta.alphaOut,delta.original);
@@ -809,6 +834,7 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
     if(probe::enabled && probe::state==probe::timing)probe::tick();
+    if(probe::enabled&&probe::state==probe::viewing)probe::holdBoundary();
     real_GX2SwapScanBuffers();
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error){
@@ -817,7 +843,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
-    const unsigned controls=(pendingExport&&state==idle?unsigned(VPAD_BUTTON_A):0u)|VPAD_BUTTON_R|VPAD_BUTTON_Y|VPAD_BUTTON_B|capture;
+    const unsigned controls=(pendingExport&&state==idle?unsigned(VPAD_BUTTON_A):0u)|VPAD_BUTTON_R|VPAD_BUTTON_Y|VPAD_BUTTON_DOWN|VPAD_BUTTON_B|capture;
     unsigned pressed=0;
     // Inspect every returned sample, newest first. Accept held ZR even if
     // another reader consumed the trigger edge. Latch until release.
@@ -834,10 +860,10 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         consumed&=pad.hold;
     }
     if(state==viewing){
-        if((pressed&VPAD_BUTTON_B)||(pad.trigger&VPAD_BUTTON_HOME))abortView=true;
-        if(!lock.test_and_set()){
+        if((pressed&(VPAD_BUTTON_DOWN|VPAD_BUTTON_B))||(pad.trigger&VPAD_BUTTON_HOME))abortView=true;
+        if((abortView||OSGetTime()>=until)&&!lock.test_and_set()){
             if(state==viewing&&(abortView||OSGetTime()>=until)){
-                if(abortView)reason="cancel-or-contention";
+                if(abortView)reason="cancel-or-contention";else if(holdMode&&shown)reason="hold-limit";
                 state=visual?summary:ready;
             }
             lock.clear();
@@ -848,12 +874,15 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(lock.test_and_set())return result;
         if(state!=summary){lock.clear();return result;}
         char info[180];
-        if(postChecked){
-            snprintf(info,sizeof info,"Slate 34: map %u | outside %u | restored %u/%u%s",delta.inside,delta.outside,restored,attempts,nativeBlocked?" | BLOCKED":"");
+        if(holdMode&&attempts){
+            snprintf(info,sizeof info,"Slate 35: %s | sent %u | map diff %u | restored %u/%u%s",
+                     reason,shown,delta.inside,restored,attempts,nativeBlocked?" BLOCKED":"");
+        }else if(postChecked){
+            snprintf(info,sizeof info,"Slate 35: map %u | outside %u | restored %u/%u%s",delta.inside,delta.outside,restored,attempts,nativeBlocked?" | BLOCKED":"");
         }else if(!attempts){
-            snprintf(info,sizeof info,"Slate 34: %s | %s | %ux%u",reason,resultText,sourceW,sourceH);
+            snprintf(info,sizeof info,"Slate 35: %s | %s | %ux%u",reason,resultText,sourceW,sourceH);
         }else{
-            snprintf(info,sizeof info,"Slate 34: %s | sent %u | restored %u/%u | pre %u post %s%u | regs %X",
+            snprintf(info,sizeof info,"Slate 35: %s | sent %u | restored %u/%u | pre %u post %s%u | regs %X",
                      reason,shown,restored,attempts,preDiff,postChecked?"":"unchecked ",postDiff,regMask);
         }
         pendingExport=true;
@@ -904,15 +933,22 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     // Optional explicit export. The visual test never waits on SD.
     if(pendingExport&&(pressed&VPAD_BUTTON_A)){
         started=OSGetTime();warned=false;phase=0;
-        pendingExport=false;state=ready;note("Slate 34: exporting to SD");
+        pendingExport=false;state=ready;note("Slate 35: exporting to SD");
         return result;
     }
-    if(pressed&(capture|VPAD_BUTTON_B|VPAD_BUTTON_Y))pendingExport=false;
+    if(pressed&(capture|VPAD_BUTTON_B|VPAD_BUTTON_Y|VPAD_BUTTON_DOWN))pendingExport=false;
+    if(pressed&VPAD_BUTTON_DOWN){
+        started=OSGetTime();warned=false;phase=0;
+        if(!image)note("Slate: image buffer unavailable");
+        else if(!begin(choice,true,true,true))note("Slate: capture busy");
+        // Suppress the arming overlay during the hold.
+        return result;
+    }
     if(pressed&VPAD_BUTTON_B){
         started=OSGetTime();warned=false;phase=0;
         if(!image)note("Slate: image buffer unavailable");
         else if(!begin(choice,true,true))note("Slate: capture busy");
-        else note("Slate 34: capture armed");
+        else note("Slate 35: capture armed");
         return result;
     }
     if(pressed&VPAD_BUTTON_Y){
