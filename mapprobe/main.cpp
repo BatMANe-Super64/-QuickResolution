@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.16. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.17. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -25,7 +25,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.16: TV + X"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.17: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -53,6 +53,14 @@ static void observeLayout(const GX2ColorBuffer& b){
     layoutState=2;
 }
 static std::atomic<unsigned> seenLive{0},builtLive{0},sentLive{0};
+// Record addresses only until the swap. Never dereference or log them.
+static std::atomic<uintptr_t> tvBase{0},padBase{0};
+static std::atomic<unsigned> drcCalls{0},tvCalls{0},paired{0},shared{0},skips{0},swaps{0},regDiff{0};
+static std::atomic<bool> padOK{false};
+static void resetStats(){
+    drcCalls=0;tvCalls=0;paired=0;shared=0;skips=0;swaps=0;regDiff=0;
+    tvBase=0;padBase=0;padOK=false;
+}
 static std::atomic<unsigned> testMode{0},outputHash{0},sourceHash{0};
 static const char* tests[]={"1 Bars + checker","2 Frozen terrain","3 Live terrain"};
 static OSTime feedbackAt,deadline;
@@ -361,7 +369,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.16 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.17 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -404,7 +412,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.16");
+WUPS_PLUGIN_VERSION("v0.0.17");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -434,7 +442,7 @@ static int writer(int,const char**){
             if(!log)log=fopen("sd:/map-probe.txt","a");
             if(log){
                 static const char* names[]={"none","boot","on","off","check","unavailable","busy"};
-                fprintf(log,"SLATE v0.0.16 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
+                fprintf(log,"SLATE v0.0.17 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
                     names[event],unsigned(preview.surface.image!=nullptr),preview.surface.pitch,
                     unsigned(preview.surface.tileMode),preview.surface.imageSize,seenLive.load(),builtLive.load(),sentLive.load());
                 fprintf(log,"PREVIEW mode=%u sourceHash=%08X outputHash=%08X\n",testMode.load()+1,sourceHash.load(),outputHash.load());
@@ -448,6 +456,8 @@ static int writer(int,const char**){
                 }
                 fprintf(log,"TRANSFER copies=%u failures=%u chartReadback=%08X\n",copies.load(),failed.load(),readHash.load());
                 fprintf(log,"GATE phase=%u\n",checkState.load());
+                fprintf(log,"PRESENT late=1 swaps=%u drc=%u tv=%u paired=%u sharedBase=%u skipped=%u regDiffMask=%X\n",
+                    swaps.load(),drcCalls.load(),tvCalls.load(),paired.load(),shared.load(),skips.load(),regDiff.load());
                 if(event==5)fprintf(log,"SETUP reason=%s alignment=%u\n",reason,preview.surface.alignment);
                 fclose(log);
             }
@@ -494,7 +504,7 @@ ON_APPLICATION_START(){
     live=false;visible=false;found=false;testMode=0;lock.clear();
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
-    announce=true;diag=1;feedbackAt=0;
+    resetStats();announce=true;diag=1;feedbackAt=0;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}else finish();
@@ -523,9 +533,18 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && b)
         probe::surface(probe::scan,unsigned(dst),b->surface);
     if(dst==GX2_SCAN_TARGET_DRC && probe::enabled && b && !probe::layoutState)probe::observeLayout(*b);
-    if(dst==GX2_SCAN_TARGET_DRC && probe::enabled && probe::live && probe::visible && probe::checkState==3 && b &&
-       probe::nativeDRC(*b) && probe::nativeDRC(probe::preview)){b=&probe::preview;++probe::sentLive;}
+    // Never substitute a game-owned descriptor or write its image.
     real_GX2CopyColorBufferToScanBuffer(b,dst);
+    if(!probe::enabled||!probe::live)return;
+    if(dst==GX2_SCAN_TARGET_DRC){
+        ++probe::drcCalls;
+        bool valid=b && b->surface.image && probe::nativeDRC(*b);
+        probe::padBase=valid?reinterpret_cast<uintptr_t>(b->surface.image):0;
+        probe::padOK=valid;
+    }else if(dst==GX2_SCAN_TARGET_TV && b){
+        ++probe::tvCalls;
+        probe::tvBase=reinterpret_cast<uintptr_t>(b->surface.image);
+    }
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
@@ -536,14 +555,31 @@ DECL_FUNCTION(void,GX2SwapScanBuffers){
             probe::requestPreview=3;
         }
     }
-    if(probe::enabled && probe::live)probe::refresh();
+    if(probe::enabled && probe::live){
+        using namespace probe;
+        ++swaps;
+        const auto pad=padBase.exchange(0),tv=tvBase.exchange(0);
+        const bool match=padOK.exchange(false);
+        if(pad && tv){++paired;if(pad==tv)++shared;}
+        refresh();
+        if(live && visible && checkState==3 && enabled){
+            const auto own=reinterpret_cast<uintptr_t>(preview.surface.image);
+            if(match && pad && own && own!=pad && own!=tv && nativeDRC(preview)){
+                unsigned diff=0;
+                for(unsigned i=0;i<5;i++)if(original.regs[i]!=preview.regs[i])diff|=1u<<i;
+                regDiff=diff;
+                real_GX2CopyColorBufferToScanBuffer(&preview,GX2_SCAN_TARGET_DRC);
+                ++sentLive;
+            }else ++skips;
+        }
+    }
     real_GX2SwapScanBuffers();
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error){
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.16 | TV + Y: tests");}
+    if(announce){announce=false;note("MapProbe 0.0.17 | TV + Y: tests");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -602,7 +638,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         feedbackAt=0;diag=4;
         if(checkState==2){note("Slate: verified. TV + R for chart");return result;}
         if(checkState==4){note("Slate: GPU test failed. TV + Y exits");return result;}
-        note(failed?"Slate: GPU sync failed":!testMode&&copies&&readHash.load()!=outputHash.load()?"Slate: chart mismatch":sentLive?"Slate: GamePad buffer submitted":builtLive?"Slate: no matching DRC copy":seenLive?"Slate: readback failed":"Slate: no terrain texture");
+        note(failed?"Slate: GPU sync failed":!testMode&&copies&&readHash.load()!=outputHash.load()?"Slate: chart mismatch":sentLive?"Slate: late DRC submitted":builtLive?"Slate: no matching DRC copy":seenLive?"Slate: readback failed":"Slate: no terrain texture");
     }
     bool cycle=live && (pressed&VPAD_BUTTON_R) && !(pressed&VPAD_BUTTON_Y);
     if(cycle && checkState!=3){
@@ -616,7 +652,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(!preview.surface.image){requestPreview=1;note("Slate: preparing GamePad");return result;}
         if(lock.test_and_set()){diag=6;note("Slate: busy, retry");return result;}
         visible=false;found=false;nextUpdate=0;
-        seenLive=0;builtLive=0;sentLive=0;
+        resetStats();seenLive=0;builtLive=0;sentLive=0;
         if(cycle)testMode=(testMode.load()+1)%3;
         else {if(!live)testMode=0;live=!live.load();}
         sourceHash=0;outputHash=0;copies=0;readHash=0;failed=0;
