@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.28. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.29. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -162,7 +162,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.28 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.29 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -172,12 +172,15 @@ static bool saveTiming(){
     return fclose(f)==0&&ok;
 }
 static bool visual=false;
-static GX2Surface terrain{},under{},region{},readback{},uploaded{},background{};
-static decltype(&GX2CopySurfaceEx) rectCopy;
+static GX2Surface full{},check{};
+static GX2ColorBuffer composed{};
+static void* tiled=nullptr;
+static unsigned char *background=nullptr,*readback=nullptr;
+static unsigned frameDiff=0;
 static std::atomic<bool> abortView{false};
 static unsigned shown=0,different=0;
-static bool recorded=false,uploadOK=false;
-static unsigned uploadDiff=0,backgroundDiff=0;
+static bool recorded=false,haveBackground=false;
+static unsigned backgroundDiff=0;
 static unsigned pixelDiff(const void* a,const void* b){
     unsigned n=0;
     for(unsigned i=0;i<imageBytes;i+=4)
@@ -186,42 +189,27 @@ static unsigned pixelDiff(const void* a,const void* b){
 }
 static OSTime until;
 static const char* reason="off";
-static GX2Surface full{};
-static void seed(GX2Surface& p,unsigned char value){
-    memset(p.image,value,p.imageSize);
-    pDCFlushRange(p.image,p.imageSize);
-}
-static void prepareReadbacks(){
-    // Only diagnostic destinations, never the game's surface or restore buffer.
-    seed(region,0x33);seed(readback,0x55);seed(uploaded,0x77);seed(background,0x99);
-    if(!full.image){
-        full=linear;full.image=nullptr;full.width=854;full.height=480;
-        pGX2CalcSurfaceSizeAndAlignment(&full);
-        unsigned a=full.alignment;
-        if(a && !(a&(a-1)) && a<=65536 && full.pitch>=854 && full.pitch<=1024 &&
-           full.imageSize>=full.pitch*480*4 && full.imageSize<=2097152)
-            full.image=memalign(a<64?64:a,full.imageSize);
-    }
-    if(full.image)seed(full,0xBB);
-}
 static void releaseView(){
-    free(full.image);full={};
-    for(auto p:{&terrain,&under,&region,&readback,&uploaded,&background}){free(p->image);*p={};}
+    free(tiled);tiled=nullptr;composed={};
+    free(background);background=nullptr;
+    free(readback);readback=nullptr;
+    free(full.image);full={};free(check.image);check={};
 }
 static bool initView(){
-    if(terrain.image)return true;
-    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CopySurfaceEx",reinterpret_cast<void**>(&rectCopy))!=0||!rectCopy)return false;
-    for(auto p:{&terrain,&under,&region,&readback,&uploaded,&background}){
-        *p=linear;p->image=nullptr;
-        bool cpu=p==&readback||p==&uploaded||p==&background;
-        if(!cpu)p->tileMode=static_cast<GX2TileMode>(4);
-        pGX2CalcSurfaceSizeAndAlignment(p);
-        unsigned n=p->imageSize,a=p->alignment;
-        if(n<imageBytes||n>524288||!a||a>65536||(a&(a-1))||
-           (cpu&&(n!=imageBytes||p->pitch!=192))||
-           !(p->image=memalign(a<64?64:a,n))){releaseView();return false;}
-        memset(p->image,0,n);pDCFlushRange(p->image,n);
-    }
+    if(tiled)return true;
+    full=linear;full.image=nullptr;full.width=854;full.height=480;
+    pGX2CalcSurfaceSizeAndAlignment(&full);
+    unsigned a=full.alignment,n=full.imageSize;
+    if(!a||(a&(a-1))||a>65536||full.pitch<854||full.pitch>1024||
+       n<full.pitch*480*4||n>2097152)return false;
+    check=full;
+    full.image=memalign(a<64?64:a,n);
+    check.image=memalign(a<64?64:a,n);
+    background=static_cast<unsigned char*>(memalign(64,imageBytes));
+    readback=static_cast<unsigned char*>(memalign(64,imageBytes));
+    // Matches the exact native tiled layout guarded by validPad().
+    tiled=memalign(2048,1658880);
+    if(!full.image||!check.image||!background||!readback||!tiled){releaseView();return false;}
     return true;
 }
 static void startView(){
@@ -233,52 +221,68 @@ static void startView(){
     if(!changed)return;
     reason="setup-failed";
     if(!initView())return;
-    prepareReadbacks();
-    pDCFlushRange(image,imageBytes);
-    pGX2CopySurface(&linear,0,0,&terrain,0,0);
-    if(!pGX2DrawDone())return;
-    reason="upload-sync";
-    pGX2CopySurface(&terrain,0,0,&uploaded,0,0);
-    if(!pGX2DrawDone())return;
-    pDCInvalidateRange(uploaded.image,imageBytes);
-    uploadOK=true;
-    uploadDiff=pixelDiff(uploaded.image,image);
-    if(uploadDiff){reason="upload-mismatch";return;}
     abortView=false;until=OSGetTime()+OSMillisecondsToTicks(5000);
     reason="timeout";state=viewing;
 }
-// One frozen texture, independent of display-list matches. Never resume after a gap.
+// Snapshot once. Only the private tiled image is submitted during the preview.
+static bool compose(const GX2ColorBuffer& b){
+    composed=b;
+    composed.surface.image=tiled;
+    composed.surface.mipmaps=nullptr;
+    composed.aaBuffer=nullptr;
+    memset(full.image,0xBB,full.imageSize);
+    pDCFlushRange(full.image,full.imageSize);
+    pGX2CopySurface(&b.surface,0,0,&full,0,0);
+    reason="source-sync";
+    if(!pGX2DrawDone())return false;
+    pDCInvalidateRange(full.image,full.imageSize);
+    auto* data=static_cast<unsigned char*>(full.image);
+    for(unsigned y=0;y<192;y++){
+        auto* row=data+4*((144+y)*full.pitch+328);
+        memcpy(background+y*768,row,768);
+        memcpy(row,image+y*768,768);
+    }
+    haveBackground=true;
+    backgroundDiff=pixelDiff(background,image);
+    reason="source-untouched";
+    bool changed=false;
+    for(unsigned i=0;i<imageBytes;i++)if(background[i]!=0xBB){changed=true;break;}
+    if(!changed)return false;
+    memset(check.image,0x55,check.imageSize);
+    pDCFlushRange(check.image,check.imageSize);
+    pDCFlushRange(full.image,full.imageSize);
+    pDCFlushRange(tiled,composed.surface.imageSize);
+    pGX2CopySurface(&full,0,0,&composed.surface,0,0);
+    reason="upload-sync";
+    if(!pGX2DrawDone())return false;
+    pGX2CopySurface(&composed.surface,0,0,&check,0,0);
+    reason="verify-sync";
+    if(!pGX2DrawDone())return false;
+    pDCInvalidateRange(check.image,check.imageSize);
+    auto* out=static_cast<unsigned char*>(check.image);
+    for(unsigned y=0;y<480;y++){
+        unsigned off=4*y*full.pitch;
+        if(memcmp(data+off,out+off,854*4))
+            for(unsigned x=0;x<854;x++)frameDiff+=memcmp(data+off+4*x,out+off+4*x,4)!=0;
+        if(y>=144&&y<336)memcpy(readback+(y-144)*768,out+off+328*4,768);
+    }
+    different=pixelDiff(readback,image);
+    recorded=true;
+    reason=frameDiff?"frame-mismatch":"verified";
+    return !frameDiff&&!different;
+}
 template<typename F> static void show(const GX2ColorBuffer* b,F submit){
-    if(lock.test_and_set()){abortView=true;submit();return;}
-    if(state!=viewing){lock.clear();submit();return;}
+    if(lock.test_and_set()){abortView=true;submit(b);return;}
+    if(state!=viewing){lock.clear();submit(b);return;}
     if(abortView||OSGetTime()>=until||!b||!validPad(*b)||writingList()){
         if(abortView)reason="cancel-or-contention";
         else if(OSGetTime()<until)reason="layout-or-list";
-        state=ready;lock.clear();submit();return;
+        state=ready;lock.clear();submit(b);return;
     }
-    GX2Surface dest=b->surface;
-    GX2Rect area{328,144,520,336},square{0,0,192,192};
-    GX2Point zero{0,0},pos{328,144};
-    rectCopy(&dest,0,0,&under,0,0,1,&area,&zero);
-    rectCopy(&terrain,0,0,&dest,0,0,1,&square,&pos);
-    if(!shown&&full.image)pGX2CopySurface(&dest,0,0,&full,0,0);
-    if(!shown)rectCopy(&dest,0,0,&region,0,0,1,&area,&zero);
-    submit();
-    rectCopy(&under,0,0,&dest,0,0,1,&square,&pos);
-    if(!shown++){
-        pGX2CopySurface(&under,0,0,&background,0,0);
-        pGX2CopySurface(&region,0,0,&readback,0,0);
-        if(pGX2DrawDone()){
-            pDCInvalidateRange(readback.image,imageBytes);
-            pDCInvalidateRange(background.image,imageBytes);
-            backgroundDiff=pixelDiff(background.image,readback.image);
-            if(full.image)pDCInvalidateRange(full.image,full.imageSize);
-            recorded=true;
-            auto* data=static_cast<unsigned char*>(readback.image);
-            for(unsigned i=0;i<imageBytes;i+=4)different+=memcmp(data+i,image+i,4)!=0;
-        }
-        if(!recorded||different){reason=recorded?"pixel-mismatch":"sync-failed";state=ready;}
+    if(!shown&&(!compose(*b)||abortView||OSGetTime()>=until)){
+        state=ready;lock.clear();submit(b);return;
     }
+    submit(&composed);++shown;
     lock.clear();
 }
 static void releaseImage(){
@@ -326,20 +330,9 @@ static void snapshot(){
     resultText="copied";
 }
 static bool exportImage(FILE* log,unsigned stage=0){
-    auto* image=stage?static_cast<unsigned char*>(stage==1?uploaded.image:stage==2?background.image:stage==4?full.image:readback.image):probe::image;
-    const char* tag=stage==1?"upload":stage==2?"before":stage==3?"rectangle":stage==4?"fullcrop":labels[label];
+    auto* image=stage==1?background:stage==2?readback:probe::image;
+    const char* tag=stage==1?"before":stage==2?"fullcrop":labels[label];
     fprintf(log,"STAGE %s\n",tag);
-    if(stage){
-        unsigned counts[6]={};
-        const unsigned char marks[]={0,0x33,0x55,0x77,0x99,0xBB};
-        for(unsigned i=0;i<imageBytes;i+=4){
-            const auto* p=image+i;
-            if(p[0]==p[1]&&p[1]==p[2]&&p[2]==p[3])
-                for(unsigned j=0;j<6;j++)counts[j]+=p[0]==marks[j];
-        }
-        fprintf(log,"MARK %s zero=%u region33=%u read55=%u upload77=%u before99=%u fullBB=%u\n",
-            tag,counts[0],counts[1],counts[2],counts[3],counts[4],counts[5]);
-    }
     if(!pixels)return true;
     fprintf(log,"PIXEL capture=%u status=%s frame=%u tile=%u pitch=%u format=019\n",
         serial,resultText,sourceFrame,unsigned(src.tileMode),src.pitch);
@@ -386,7 +379,7 @@ static bool begin(unsigned mode,bool want,bool showMap=false){
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
-        visual=showMap;uploadOK=false;uploadDiff=backgroundDiff=0;recorded=false;shown=different=0;reason="not-started";
+        visual=showMap;haveBackground=false;frameDiff=backgroundDiff=0;recorded=false;shown=different=0;reason="not-started";
         pixels=want;found=done=false;src={};sourceFrame=0;resultText="no-match";
         drc={};size=events=miss=frame=0;busyDrops=0;label=mode;++serial;state=armed;
     }
@@ -458,7 +451,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.28 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.29 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -500,7 +493,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.28");
+WUPS_PLUGIN_VERSION("v0.0.29");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -535,21 +528,9 @@ static int writer(int,const char**){
             bool saved=ok&&exportImage(f);
             if(ok&&visual){
                 fprintf(f,"VIEW reason=%s submissions=%u recorded=%u differentPixels=%u/36864\n",reason,shown,unsigned(recorded),different);
-                fprintf(f,"COMPARE uploadOK=%u uploadDiff=%u backgroundDiff=%u pixels=36864\n",unsigned(uploadOK),uploadDiff,backgroundDiff);
-                if(uploadOK)saved=exportImage(f,1)&&saved;
-                if(recorded){
-                    saved=exportImage(f,2)&&saved;
-                    saved=exportImage(f,3)&&saved;
-                    if(full.image){
-                        // Compact the full linear copy on the SD thread after GPU completion.
-                        auto* data=static_cast<unsigned char*>(full.image);
-                        for(unsigned y=0;y<192;y++)
-                            memmove(data+y*768,data+4*((144+y)*full.pitch+328),768);
-                        fprintf(f,"FULL pitch=%u sourceDiff=%u rectDiff=%u beforeDiff=%u\n",
-                            unsigned(full.pitch),pixelDiff(data,image),pixelDiff(data,readback.image),pixelDiff(data,background.image));
-                        saved=exportImage(f,4)&&saved;
-                    }else fprintf(f,"FULL unavailable\n");
-                }
+                fprintf(f,"FULL pitch=%u frameDiff=%u/409920 backgroundDiff=%u/36864\n",unsigned(full.pitch),frameDiff,backgroundDiff);
+                if(haveBackground)saved=exportImage(f,1)&&saved;
+                if(recorded)saved=exportImage(f,2)&&saved;
             }
             phase=3;
             if(f && fclose(f)!=0)ok=false;
@@ -642,7 +623,7 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
     }
     if(probe::enabled && probe::state==probe::timing)probe::inspectScan(b,dst);
     if(probe::enabled&&dst==GX2_SCAN_TARGET_DRC&&probe::state==probe::viewing)
-        probe::show(b,[&]{real_GX2CopyColorBufferToScanBuffer(b,dst);});
+        probe::show(b,[&](const GX2ColorBuffer* src){real_GX2CopyColorBufferToScanBuffer(src,dst);});
     else real_GX2CopyColorBufferToScanBuffer(b,dst);
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
