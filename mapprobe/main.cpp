@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.8. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.9. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -24,7 +24,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live preview: TV + X"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.9: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -43,6 +43,8 @@ static std::atomic<bool> live{false},visible{false};
 static GX2ColorBuffer preview{};
 static std::atomic<unsigned> seenLive{0},builtLive{0},sentLive{0};
 static OSTime feedbackAt;
+static std::atomic<unsigned> diag{0};
+static bool announce=false;
 static OSTime nextUpdate,lastGood;
 static decltype(&GX2InitColorBufferRegs) initRegs;
 static void setupImage(){
@@ -250,7 +252,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.8 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.9 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -287,7 +289,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.8");
+WUPS_PLUGIN_VERSION("v0.0.9");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -311,6 +313,18 @@ static void note(const char* text){
 }
 static int writer(int,const char**){
     do {
+        unsigned event=diag.exchange(0);
+        if(event){
+            FILE* log=fopen("fs:/vol/external01/map-probe.txt","a");
+            if(!log)log=fopen("sd:/map-probe.txt","a");
+            if(log){
+                static const char* names[]={"none","boot","on","off","check","unavailable","busy"};
+                fprintf(log,"SLATE v0.0.9 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
+                    names[event],unsigned(preview.surface.image!=nullptr),preview.surface.pitch,
+                    unsigned(preview.surface.tileMode),preview.surface.imageSize,seenLive.load(),builtLive.load(),sentLive.load());
+                fclose(log);
+            }
+        }
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
             phase=1;
@@ -346,6 +360,7 @@ ON_APPLICATION_START(){
     const uint64_t id=OSGetTitleID();
     if(id!=0x00050000101C9300ULL && id!=0x00050000101C9400ULL && id!=0x00050000101C9500ULL)return;
     setupImage();
+    announce=true;diag=1;feedbackAt=0;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}
@@ -386,6 +401,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
+    if(announce){announce=false;note("MapProbe 0.0.9 | TV + Y: live map");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -394,7 +410,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     // another reader consumed the trigger edge. Latch until release.
     for(uint32_t i=0;i<count && i<uint32_t(result);++i){
         const auto &p=buffers[i];
-        if(p.hold&VPAD_BUTTON_TV)
+        if((p.hold|p.trigger)&VPAD_BUTTON_TV)
             pressed|=((p.trigger&controls)|(p.hold&(capture|VPAD_BUTTON_Y)))&~consumed;
     }
     consumed|=pressed;
@@ -404,6 +420,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         consumed&=pad.hold;
     }
+    if((pressed&VPAD_BUTTON_Y)&&state!=idle){diag=6;note("Slate: capture busy, retry TV + Y");}
     unsigned msg=message.exchange(0);
     if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
     if(state==armed||state==tracing){
@@ -426,18 +443,19 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         return result;
     }
     if(live && feedbackAt && OSGetTime()>=feedbackAt){
-        feedbackAt=0;
+        feedbackAt=0;diag=4;
         note(sentLive?"Slate: GamePad buffer submitted":builtLive?"Slate: no matching DRC copy":seenLive?"Slate: readback failed":"Slate: no terrain texture");
     }
     if((pressed&VPAD_BUTTON_Y)||((pressed&VPAD_BUTTON_X)&&(choice==9||live))){
-        if(!preview.surface.image){note("MapProbe: preview unavailable");return result;}
-        if(lock.test_and_set()){note("Slate: busy, retry");return result;}
+        if(!preview.surface.image){diag=5;note("MapProbe: preview unavailable");return result;}
+        if(lock.test_and_set()){diag=6;note("Slate: busy, retry");return result;}
         visible=false;found=false;nextUpdate=0;
         seenLive=0;builtLive=0;sentLive=0;
         live=!live.load();
         feedbackAt=live?OSGetTime()+OSMillisecondsToTicks(2500):0;
         lock.clear();
-        note(live?"Slate: terrain on":"Slate: GamePad restored");
+        diag=live?2u:3u;
+        note(live?"Slate 0.0.9: terrain on":"Slate: GamePad restored");
         return result;
     }
     if(choice==9 && (pressed&VPAD_BUTTON_ZR)){note("Live preview: TV + X");return result;}
