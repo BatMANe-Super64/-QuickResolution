@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.18. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.19. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -6,6 +6,7 @@
 #include <coreinit/time.h>
 #include <gx2/surface.h>
 #include <gx2/event.h>
+#include <gx2/clear.h>
 #include <gx2/display.h>
 #include <gx2/context.h>
 #include <gx2/mem.h>
@@ -27,7 +28,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.18: TV + X"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.19: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -64,7 +65,14 @@ static void resetStats(){
     tvBase=0;padBase=0;padOK=false;
 }
 static std::atomic<unsigned> testMode{0},outputHash{0},sourceHash{0};
-static const char* tests[]={"1 Bars + checker","2 Frozen terrain","3 Live terrain"};
+static const char* tests[]={"Chart","RGB10 clears","RGBA8 clears","BOTW DRC copy","Frozen terrain","Live terrain"};
+static decltype(&GX2ClearColor) clearColour;
+static GX2ColorBuffer rgba{};
+static std::atomic<unsigned> stepIndex{0},samples[6]{},differences[6]{},mirrorReady{0};
+static void restartTest(){
+    stepIndex=0;mirrorReady=0;
+    for(unsigned i=0;i<6;i++){samples[i]=0;differences[i]=0;}
+}
 static OSTime feedbackAt,deadline;
 static std::atomic<unsigned> checkState{0}; // 1 pending, 2 verified offscreen, 3 approved, 4 failed
 static bool attempted=false;
@@ -87,6 +95,8 @@ static void setupImage(){
     if(!image)return;
     reason="Slate: GX2 invalidate missing";
     if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2Invalidate",reinterpret_cast<void**>(&invalidateGX))!=0)return;
+    clearColour=nullptr;
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2ClearColor",reinterpret_cast<void**>(&clearColour))!=0)clearColour=nullptr;
     reason="Slate: GX2 init export missing";
     if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2InitColorBufferRegs",reinterpret_cast<void**>(&initRegs))!=0)initRegs=nullptr;
 }
@@ -124,10 +134,17 @@ static void setupPreview(){
     reason="Slate: DRC allocation failed";
     if(!allocate(d)){free(staging.image);staging={};return;}
     preview.viewNumSlices=1;initRegs(&preview);reason="Slate: ready";
+    rgba={};
+    auto& a=rgba.surface;
+    a.dim=d.dim;a.width=d.width;a.height=d.height;a.depth=a.mipLevels=1;
+    a.format=GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;a.use=d.use;a.tileMode=d.tileMode;a.swizzle=d.swizzle;
+    pGX2CalcSurfaceSizeAndAlignment(&a);
+    if(allocate(a)){rgba.viewNumSlices=1;initRegs(&rgba);}
 }
 static void releaseImage(){
     live=false;visible=false;
     free(staging.image);staging={};
+    free(rgba.surface.image);rgba={};
     free(preview.surface.image);preview={};
     free(image);image=nullptr;
     if(core){OSDynLoad_Release(core);core={};}
@@ -211,6 +228,24 @@ static bool transfer(bool verify){
     }
     return true;
 }
+// Read the private target back once per step. Record raw packed pixels, not addresses.
+static bool sampleOutput(GX2Surface& d,unsigned index){
+    GX2Surface linearOut=staging;
+    linearOut.format=d.format;
+    invalidateGX(GX2_INVALIDATE_MODE_TEXTURE,d.image,d.imageSize);
+    pGX2CopySurface(&d,0,0,&linearOut,0,0);
+    if(!pGX2DrawDone())return false;
+    pDCInvalidateRange(linearOut.image,linearOut.imageSize);
+    auto p=static_cast<unsigned char*>(linearOut.image);
+    auto get=[&](unsigned x,unsigned y){
+        auto q=p+4*(y*linearOut.pitch+x);
+        return unsigned(q[0])|(unsigned(q[1])<<8)|(unsigned(q[2])<<16)|(unsigned(q[3])<<24);
+    };
+    unsigned center=get(427,240),diff=0;
+    for(unsigned y=8;y<480;y+=16)for(unsigned x=8;x<854;x+=16)diff+=get(x,y)!=center;
+    samples[index]=center;differences[index]=diff;
+    readHash=fingerprint(p,linearOut.imageSize);++copies;return true;
+}
 static void refresh(){
     if(lock.test_and_set())return;
     if(live && state==idle){
@@ -235,7 +270,28 @@ static void refresh(){
             }
             found=false;lock.clear();return;
         }
-        if(mode==1 && visible){found=false;lock.clear();return;}
+        if(mode>=1 && mode<=3){
+            unsigned i=stepIndex.load();
+            if(mode==3){
+                if(!visible && mirrorReady.exchange(0)){
+                    if(sampleOutput(preview.surface,0)){visible=true;++builtLive;stepIndex=1;}
+                    else {++failed;checkState=4;}
+                }
+            }else if(i<6 && now>=nextUpdate){
+                static const float colours[6][3]={{0,0,0},{1,0,0},{0,1,0},{0,0,1},{1,1,1},{0.5f,0.5f,0.5f}};
+                auto& dst=mode==2?rgba:preview;
+                bool ok=clearColour && dst.surface.image && pGX2DrawDone();
+                if(ok){
+                    clearColour(&dst,colours[i][0],colours[i][1],colours[i][2],1.0f);
+                    invalidateGX(GX2_INVALIDATE_MODE_COLOR_BUFFER,dst.surface.image,dst.surface.imageSize);
+                    ok=sampleOutput(dst.surface,i);
+                }
+                if(ok){visible=true;++builtLive;stepIndex=i+1;nextUpdate=now+OSMillisecondsToTicks(2000);diag=9;}
+                else {visible=false;++failed;checkState=4;diag=9;}
+            }
+            found=false;lock.clear();return;
+        }
+        if(mode==4 && visible){found=false;lock.clear();return;}
         if(visible && now-lastGood>OSMillisecondsToTicks(650))visible=false;
         if(found && now>=nextUpdate){
             nextUpdate=now+OSMillisecondsToTicks(200);
@@ -371,7 +427,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.18 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.19 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -414,7 +470,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.18");
+WUPS_PLUGIN_VERSION("v0.0.19");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -478,8 +534,8 @@ static int writer(int,const char**){
             FILE* log=fopen("fs:/vol/external01/map-probe.txt","a");
             if(!log)log=fopen("sd:/map-probe.txt","a");
             if(log){
-                static const char* names[]={"none","boot","on","off","check","unavailable","busy","setter","after"};
-                fprintf(log,"SLATE v0.0.18 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
+                static const char* names[]={"none","boot","on","off","check","unavailable","busy","setter","after","solid"};
+                fprintf(log,"SLATE v0.0.19 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
                     names[event],unsigned(preview.surface.image!=nullptr),preview.surface.pitch,
                     unsigned(preview.surface.tileMode),preview.surface.imageSize,seenLive.load(),builtLive.load(),sentLive.load());
                 fprintf(log,"PREVIEW mode=%u sourceHash=%08X outputHash=%08X\n",testMode.load()+1,sourceHash.load(),outputHash.load());
@@ -496,6 +552,9 @@ static int writer(int,const char**){
                 fprintf(log,"PRESENT late=1 swaps=%u drc=%u tv=%u paired=%u sharedBase=%u skipped=%u regDiffMask=%X\n",
                     swaps.load(),drcCalls.load(),tvCalls.load(),paired.load(),shared.load(),skips.load(),regDiff.load());
                 if(event==5)fprintf(log,"SETUP reason=%s alignment=%u\n",reason,preview.surface.alignment);
+                fprintf(log,"SOLID mode=%u count=%u clear=%u rgba=%u packed=",testMode.load()+1,stepIndex.load(),unsigned(clearColour!=nullptr),unsigned(rgba.surface.image!=nullptr));
+                for(unsigned i=0;i<6;i++)fprintf(log," %08X/%u",samples[i].load(),differences[i].load());
+                fprintf(log,"\n");
                 trace.log(log);
                 fclose(log);
             }
@@ -542,7 +601,7 @@ ON_APPLICATION_START(){
     live=false;visible=false;found=false;testMode=0;lock.clear();
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
-    trace.reset();resetStats();announce=true;diag=1;feedbackAt=0;
+    restartTest();trace.reset();resetStats();announce=true;diag=1;feedbackAt=0;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}else finish();
@@ -607,6 +666,14 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
         bool valid=b && b->surface.image && probe::nativeDRC(*b);
         probe::padBase=valid?reinterpret_cast<uintptr_t>(b->surface.image):0;
         probe::padOK=valid;
+        if(valid && probe::testMode==3 && probe::checkState==3 && !probe::visible && !probe::lock.test_and_set()){
+            using namespace probe;
+            if(live && testMode==3 && !mirrorReady && preview.surface.image && preview.surface.image!=b->surface.image){
+                pGX2CopySurface(&b->surface,0,0,&preview.surface,0,0);
+                mirrorReady=1;
+            }
+            probe::lock.clear();
+        }
     }else if(dst==GX2_SCAN_TARGET_TV && b){
         ++probe::tvCalls;
         probe::tvBase=reinterpret_cast<uintptr_t>(b->surface.image);
@@ -629,12 +696,13 @@ DECL_FUNCTION(void,GX2SwapScanBuffers){
         if(pad && tv){++paired;if(pad==tv)++shared;}
         refresh();
         if(live && visible && checkState==3 && enabled){
-            const auto own=reinterpret_cast<uintptr_t>(preview.surface.image);
-            if(match && pad && own && own!=pad && own!=tv && nativeDRC(preview)){
+            auto& output=testMode==2?rgba:preview;
+            const auto own=reinterpret_cast<uintptr_t>(output.surface.image);
+            if(match && pad && own && own!=pad && own!=tv && (&output==&rgba || nativeDRC(output))){
                 unsigned diff=0;
-                for(unsigned i=0;i<5;i++)if(original.regs[i]!=preview.regs[i])diff|=1u<<i;
+                for(unsigned i=0;i<5;i++)if(original.regs[i]!=output.regs[i])diff|=1u<<i;
                 regDiff=diff;
-                real_GX2CopyColorBufferToScanBuffer(&preview,GX2_SCAN_TARGET_DRC);
+                real_GX2CopyColorBufferToScanBuffer(&output,GX2_SCAN_TARGET_DRC);
                 trace.mark(3);trace.pctx=trace.changes.load();++sentLive;
             }else ++skips;
         }
@@ -646,7 +714,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.18 | TV + Y: tests");}
+    if(announce){announce=false;note("MapProbe 0.0.19 | TV + Y: tests");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -708,19 +776,20 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         note(failed?"Slate: GPU sync failed":!testMode&&copies&&readHash.load()!=outputHash.load()?"Slate: chart mismatch":sentLive?"Slate: late DRC submitted":builtLive?"Slate: no matching DRC copy":seenLive?"Slate: readback failed":"Slate: no terrain texture");
     }
     bool cycle=live && (pressed&VPAD_BUTTON_R) && !(pressed&VPAD_BUTTON_Y);
+    if(cycle && checkState==4 && testMode!=0)checkState=3;
     if(cycle && checkState!=3){
         if(checkState!=2){note(checkState==4?"Slate: failed. TV + Y exits":"Slate: checking");return result;}
         if(lock.test_and_set()){note("Slate: retry R");return result;}
         checkState=3;visible=true;deadline=OSGetTime()+OSMillisecondsToTicks(20000);
         feedbackAt=OSGetTime()+OSMillisecondsToTicks(2500);
-        lock.clear();note("Slate: chart | TV + R frozen");return result;
+        lock.clear();note("Chart | TV + R: RGB10");return result;
     }
     if(cycle||(pressed&VPAD_BUTTON_Y)||((pressed&VPAD_BUTTON_X)&&(choice==9||live))){
         if(!preview.surface.image){requestPreview=1;note("Slate: preparing GamePad");return result;}
         if(lock.test_and_set()){diag=6;note("Slate: busy, retry");return result;}
         visible=false;found=false;nextUpdate=0;
-        resetStats();seenLive=0;builtLive=0;sentLive=0;
-        if(cycle)testMode=(testMode.load()+1)%3;
+        restartTest();resetStats();seenLive=0;builtLive=0;sentLive=0;
+        if(cycle)testMode=(testMode.load()+1)%6;
         else {if(!live)testMode=0;live=!live.load();}
         sourceHash=0;outputHash=0;copies=0;readHash=0;failed=0;
         if(!cycle)checkState=live?1u:0u;
