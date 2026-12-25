@@ -1,5 +1,9 @@
-// Super64 MapProbe v0.0.4. GX2 and candidate map metadata, never pixel contents.
+// Super64 MapProbe v0.0.5. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
+#include <coreinit/cache.h>
+#include <coreinit/time.h>
+#include <gx2/surface.h>
+#include <gx2/event.h>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -21,11 +25,87 @@ static unsigned used[capacity],size,events,miss,frame,serial,label;
 static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
-static bool begin(unsigned mode){
+static bool pixels=false,found=false,done=false;
+static GX2Surface src{},linear{};
+static unsigned sourceFrame=0;
+static const char* resultText="off";
+alignas(256) static unsigned char image[192*192*4];
+static void candidate(const GX2Surface& s){
+    if(s.width!=192||s.height!=192||unsigned(s.format)!=0x19||s.pitch!=192||!s.image)return;
+    if(lock.test_and_set())return;
+    if(state==tracing && pixels && !done && !found){
+        if(s.depth==1 && s.dim==GX2_SURFACE_DIM_TEXTURE_2D && !unsigned(s.aa) &&
+           s.imageSize>=sizeof image && s.imageSize<=1024*1024){
+            src=s;found=true;sourceFrame=frame;
+        }else resultText="unsupported-layout";
+    }
+    lock.clear();
+}
+// Called only at swap, with capture lock held. Never enqueue into a game display list.
+static void snapshot(){
+    if(!found||done||!pixels)return;
+    found=false;done=true;
+    uintptr_t p=reinterpret_cast<uintptr_t>(src.image);
+    resultText="unmapped";
+    if(p+src.imageSize<p)return;
+    for(unsigned i=0;i<src.imageSize;i+=4096)if(!OSIsAddressValid(p+i))return;
+    if(!OSIsAddressValid(p+src.imageSize-1))return;
+    linear={};linear.dim=GX2_SURFACE_DIM_TEXTURE_2D;
+    linear.width=linear.height=192;linear.depth=linear.mipLevels=1;
+    linear.format=src.format;linear.use=GX2_SURFACE_USE_TEXTURE;
+    linear.tileMode=GX2_TILE_MODE_LINEAR_SPECIAL;
+    GX2CalcSurfaceSizeAndAlignment(&linear);
+    resultText="linear-layout";
+    if(linear.pitch!=192||linear.imageSize!=sizeof image||!linear.alignment||
+       reinterpret_cast<uintptr_t>(image)%linear.alignment)return;
+    linear.image=image;
+    DCFlushRange(image,sizeof image);
+    GX2CopySurface(&src,0,0,&linear,0,0);
+    resultText="sync-failed";
+    if(!GX2DrawDone())return;
+    DCInvalidateRange(image,sizeof image);
+    resultText="copied";
+}
+static bool exportImage(FILE* log){
+    if(!pixels)return true;
+    fprintf(log,"PIXEL capture=%u status=%s frame=%u tile=%u pitch=%u format=019\n",
+        serial,resultText,sourceFrame,unsigned(src.tileMode),src.pitch);
+    if(!done||resultText[0]!='c')return false;
+    char stem[112],path[144];
+    snprintf(stem,sizeof stem,"map-%s-%u-%llu",labels[label],serial,(unsigned long long)OSGetTime());
+    auto openFile=[&](const char* ext){
+        snprintf(path,sizeof path,"fs:/vol/external01/%s.%s",stem,ext);
+        FILE* out=fopen(path,"wb");
+        if(!out){snprintf(path,sizeof path,"sd:/%s.%s",stem,ext);out=fopen(path,"wb");}
+        return out;
+    };
+    FILE* raw=openFile("raw");
+    bool rawOK=false;
+    if(raw){rawOK=fwrite(image,1,sizeof image,raw)==sizeof image;rawOK=fclose(raw)==0&&rawOK;}
+    unsigned char header[54]={'B','M'};
+    auto le=[&](unsigned i,unsigned v){for(unsigned j=0;j<4;j++)header[i+j]=v>>(8*j);};
+    le(2,54+192*192*3);le(10,54);le(14,40);le(18,192);le(22,192);le(26,1|(24u<<16));le(34,192*192*3);
+    FILE* bmp=openFile("bmp");
+    bool ok=bmp&&fwrite(header,1,54,bmp)==54;
+    for(int y=191;ok&&y>=0;--y){
+        unsigned char row[576];
+        for(unsigned x=0;x<192;x++){
+            auto q=image+4*(y*192+x);
+            unsigned v=q[0]|(unsigned(q[1])<<8)|(unsigned(q[2])<<16)|(unsigned(q[3])<<24);
+            for(unsigned k=0;k<3;k++)row[x*3+2-k]=(v>>(10*k+2))&255;
+        }
+        ok=fwrite(row,1,sizeof row,bmp)==sizeof row;
+    }
+    if(bmp)ok=fclose(bmp)==0&&ok;
+    fprintf(log,"IMAGE stem=%s bmp=%u raw=%u\n",stem,unsigned(ok),unsigned(rawOK));
+    return ok&&rawOK;
+}
+static bool begin(unsigned mode,bool want){
     if(mode>=9 || lock.test_and_set())return false;
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
+        pixels=want;found=done=false;src={};sourceFrame=0;resultText="no-match";
         size=events=miss=frame=0;busyDrops=0;label=mode;++serial;state=armed;
     }
     lock.clear();return ok;
@@ -63,7 +143,7 @@ static void sample(unsigned i){
 static void boundary(){
     if(lock.test_and_set())return;
     if(state==armed){sample(0);state=tracing;}
-    else if(state==tracing){sample(++frame);if(frame>=4)state=ready;}
+    else if(state==tracing){snapshot();sample(++frame);if(frame>=4)state=ready;}
     lock.clear();
 }
 static void observe(Key k){
@@ -90,7 +170,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.4 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.5 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -127,7 +207,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.4");
+WUPS_PLUGIN_VERSION("v0.0.5");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -158,9 +238,10 @@ static int writer(int,const char**){
             if(!f)f=fopen("sd:/map-probe.txt","a");
             phase=2;
             bool ok=report(f,titleID);
+            bool saved=ok&&exportImage(f);
             phase=3;
             if(f && fclose(f)!=0)ok=false;
-            message=ok?1u:2u;
+            message=!ok?2u:!pixels?1u:saved?3u:resultText[0]=='c'?2u:4u;
             state=idle;
         }
         if(stop)break;
@@ -198,7 +279,7 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
 }
 DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && t)
-        probe::surface(probe::texture,unit,t->surface);
+        {probe::surface(probe::texture,unit,t->surface);if(unit==0)probe::candidate(t->surface);}
     real_GX2SetPixelTexture(t,unit);
 }
 DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h){
@@ -238,7 +319,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         consumed&=pad.hold;
     }
     unsigned msg=message.exchange(0);
-    if(msg)note(msg==1?"MapProbe: saved":"MapProbe: SD write failed");
+    if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
     if(state==armed||state==tracing){
         if(OSGetTime()-started>OSMillisecondsToTicks(3000) && !lock.test_and_set()){
             bool waiting=state==armed;
@@ -260,7 +341,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     }
     if(pressed&capture){
         started=OSGetTime();warned=false;phase=0;
-        if(begin(choice))note(pressed&VPAD_BUTTON_ZR?"MapProbe: ZR armed":"MapProbe: X armed");
+        if(begin(choice,!(pressed&VPAD_BUTTON_ZR)))note(pressed&VPAD_BUTTON_ZR?"MapProbe: ZR armed":"MapProbe: image armed");
         else note("MapProbe: busy, retry");
     } else if(pressed&VPAD_BUTTON_R){choice=(choice+1)%9;note(labels[choice]);}
     return result;
