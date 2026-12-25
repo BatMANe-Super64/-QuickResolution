@@ -2,7 +2,7 @@ name: Build Wii U Aroma Plugin
 
 on:
   push:
-    branches: [main, master, experiment/live-resolution-apply, experiment/hardware-scaler, experiment/v-ultra-colour]
+    branches: [main, master, experiment/live-resolution-apply, experiment/hardware-scaler, experiment/v-ultra-colour, experiment/combined-sharpness]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -32,9 +32,15 @@ jobs:
           '
 
       - name: Upload WPS artifact
+        id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: QuickResolution-Plugin-${{ (github.ref_name == 'experiment/hardware-scaler' || github.ref_name == 'experiment/v-ultra-colour') && 'experimental' || 'standard' }}
+          name: QuickResolution-Plugin-${{ (github.ref_name == 'experiment/combined-sharpness' || github.ref_name == 'experiment/hardware-scaler' || github.ref_name == 'experiment/v-ultra-colour') && 'experimental' || 'standard' }}
           path: QuickResolution.wps
           if-no-files-found: error
           compression-level: 0
+      - name: Provide verified experimental build if artifact upload fails
+        if: failure() && steps.upload.outcome == 'failure' && github.ref_name == 'experiment/combined-sharpness'
+        run: |
+          sha256sum QuickResolution.wps
+          gzip -cn QuickResolution.wps | base64 -w 2048 | sed 's/^/QREXP1 /'
