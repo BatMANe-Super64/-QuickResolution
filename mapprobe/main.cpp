@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.9. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.10. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -24,7 +24,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.9: TV + X"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.10: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -47,7 +47,10 @@ static std::atomic<unsigned> diag{0};
 static bool announce=false;
 static OSTime nextUpdate,lastGood;
 static decltype(&GX2InitColorBufferRegs) initRegs;
+static std::atomic<unsigned> requestPreview{0};
+static const char* reason="Slate: image setup failed";
 static void setupImage(){
+    requestPreview=0;reason="Slate: image setup failed";initRegs=nullptr;
     if(OSDynLoad_Acquire("gx2",&gx)!=0 || OSDynLoad_Acquire("coreinit",&core)!=0)return;
     if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2DrawDone",reinterpret_cast<void**>(&pGX2DrawDone))!=0 || !pGX2DrawDone)return;
     if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2CopySurface",reinterpret_cast<void**>(&pGX2CopySurface))!=0 || !pGX2CopySurface)return;
@@ -55,17 +58,30 @@ static void setupImage(){
     if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCInvalidateRange",reinterpret_cast<void**>(&pDCInvalidateRange))!=0 || !pDCInvalidateRange)return;
     if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCFlushRange",reinterpret_cast<void**>(&pDCFlushRange))!=0 || !pDCFlushRange)return;
     image=static_cast<unsigned char*>(memalign(4096,imageBytes));
-    if(!image||OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2InitColorBufferRegs",reinterpret_cast<void**>(&initRegs))!=0)return;
+    if(!image)return;
+    reason="Slate: GX2 init export missing";
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2InitColorBufferRegs",reinterpret_cast<void**>(&initRegs))!=0)initRegs=nullptr;
+}
+static void setupPreview(){
+    if(!image||!initRegs||preview.surface.image)return;
     preview={};
     auto& d=preview.surface;
     d.dim=GX2_SURFACE_DIM_TEXTURE_2D;d.width=854;d.height=480;d.mipLevels=d.depth=1;
     d.use=GX2_SURFACE_USE_COLOR_BUFFER;d.format=GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
     d.tileMode=GX2_TILE_MODE_LINEAR_ALIGNED;
     pGX2CalcSurfaceSizeAndAlignment(&d);
-    if(!initRegs||!d.alignment||d.alignment>4096||d.pitch<854||d.pitch>2048||
-       d.tileMode!=GX2_TILE_MODE_LINEAR_ALIGNED||d.imageSize<d.pitch*480*4||d.imageSize>4194304)return;
-    d.image=memalign(4096,d.imageSize);
+    reason="Slate: invalid alignment";
+    if(!d.alignment||d.alignment>65536||(d.alignment&(d.alignment-1)))return;
+    reason="Slate: unexpected pitch";
+    if(d.pitch<854||d.pitch>2048)return;
+    reason="Slate: unexpected tile mode";
+    if(d.tileMode!=GX2_TILE_MODE_LINEAR_ALIGNED)return;
+    reason="Slate: invalid buffer size";
+    if(d.imageSize<d.pitch*480*4||d.imageSize>4194304)return;
+    reason="Slate: buffer allocation failed";
+    d.image=memalign(d.alignment<64?64:d.alignment,d.imageSize);
     if(!d.image)return;
+    reason="Slate: ready";
     preview.viewNumSlices=1;initRegs(&preview);
     auto dst=static_cast<unsigned char*>(d.image);
     for(unsigned i=0;i<d.imageSize;i++)dst[i]=(i%4==3)?192:0;
@@ -252,7 +268,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.9 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.10 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -289,7 +305,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.9");
+WUPS_PLUGIN_VERSION("v0.0.10");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -319,9 +335,10 @@ static int writer(int,const char**){
             if(!log)log=fopen("sd:/map-probe.txt","a");
             if(log){
                 static const char* names[]={"none","boot","on","off","check","unavailable","busy"};
-                fprintf(log,"SLATE v0.0.9 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
+                fprintf(log,"SLATE v0.0.10 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
                     names[event],unsigned(preview.surface.image!=nullptr),preview.surface.pitch,
                     unsigned(preview.surface.tileMode),preview.surface.imageSize,seenLive.load(),builtLive.load(),sentLive.load());
+                if(event==5)fprintf(log,"SETUP reason=%s alignment=%u\n",reason,preview.surface.alignment);
                 fclose(log);
             }
         }
@@ -394,6 +411,13 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
+    if(probe::enabled && probe::requestPreview.load()==1){
+        unsigned expected=1;
+        if(probe::requestPreview.compare_exchange_strong(expected,2)){
+            probe::setupPreview();
+            probe::requestPreview=3;
+        }
+    }
     if(probe::enabled && probe::live)probe::refresh();
     real_GX2SwapScanBuffers();
 }
@@ -401,7 +425,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.9 | TV + Y: live map");}
+    if(announce){announce=false;note("MapProbe 0.0.10 | TV + Y: live map");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -442,12 +466,19 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
+    unsigned req=requestPreview.load();
+    if(req==1||req==2)return result;
+    if(req==3){
+        requestPreview=0;
+        if(!preview.surface.image){diag=5;note(reason);return result;}
+        pressed=VPAD_BUTTON_Y;
+    }
     if(live && feedbackAt && OSGetTime()>=feedbackAt){
         feedbackAt=0;diag=4;
         note(sentLive?"Slate: GamePad buffer submitted":builtLive?"Slate: no matching DRC copy":seenLive?"Slate: readback failed":"Slate: no terrain texture");
     }
     if((pressed&VPAD_BUTTON_Y)||((pressed&VPAD_BUTTON_X)&&(choice==9||live))){
-        if(!preview.surface.image){diag=5;note("MapProbe: preview unavailable");return result;}
+        if(!preview.surface.image){requestPreview=1;note("Slate: preparing GamePad");return result;}
         if(lock.test_and_set()){diag=6;note("Slate: busy, retry");return result;}
         visible=false;found=false;nextUpdate=0;
         seenLive=0;builtLive=0;sentLive=0;
@@ -455,7 +486,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         feedbackAt=live?OSGetTime()+OSMillisecondsToTicks(2500):0;
         lock.clear();
         diag=live?2u:3u;
-        note(live?"Slate 0.0.9: terrain on":"Slate: GamePad restored");
+        note(live?"Slate 0.0.10: terrain on":"Slate: GamePad restored");
         return result;
     }
     if(choice==9 && (pressed&VPAD_BUTTON_ZR)){note("Live preview: TV + X");return result;}
