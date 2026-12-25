@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.14. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.15. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -24,7 +24,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.14: TV + X"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.15: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -317,7 +317,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.14 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.15 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -345,6 +345,8 @@ static bool report(FILE* f,unsigned title){
 }
 }
 #include <wups.h>
+#undef DECL_FUNCTION
+#include <function_patcher/function_patching.h>
 #include <coreinit/title.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -357,7 +359,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.14");
+WUPS_PLUGIN_VERSION("v0.0.15");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -387,7 +389,7 @@ static int writer(int,const char**){
             if(!log)log=fopen("sd:/map-probe.txt","a");
             if(log){
                 static const char* names[]={"none","boot","on","off","check","unavailable","busy"};
-                fprintf(log,"SLATE v0.0.14 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
+                fprintf(log,"SLATE v0.0.15 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
                     names[event],unsigned(preview.surface.image!=nullptr),preview.surface.pitch,
                     unsigned(preview.surface.tileMode),preview.surface.imageSize,seenLive.load(),builtLive.load(),sentLive.load());
                 fprintf(log,"PREVIEW mode=%u sourceHash=%08X outputHash=%08X\n",testMode.load()+1,sourceHash.load(),outputHash.load());
@@ -413,31 +415,41 @@ static int writer(int,const char**){
     } while(true);
     return 0;
 }
+static bool installHooks();
+static void removeHooks();
+static bool session=false;
 static void finish(){
+    enabled=false;
+    removeHooks();
+    if(!session)return;
+    session=false;
     enabled=false;
     if(workerRunning){stop=true;OSJoinThread(&thread,nullptr);workerRunning=false;}
     releaseImage();
+    if(notifyReady)NotificationModule_DeInitLibrary();
+    notifyReady=false;
 }
 static void surface(Kind type,unsigned slot,const GX2Surface& s){
     observe({type,slot,s.width,s.height,unsigned(s.format),s.pitch,0,0,reinterpret_cast<uintptr_t>(s.image)});
 }
 }
-INITIALIZE_PLUGIN(){
-    probe::notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
-}
 ON_APPLICATION_START(){
     using namespace probe;
     const uint64_t id=OSGetTitleID();
     if(id!=0x00050000101C9300ULL && id!=0x00050000101C9400ULL && id!=0x00050000101C9500ULL)return;
+    if(session)return;
+    session=true;
+    notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
+    if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
     setupImage();
     announce=true;diag=1;feedbackAt=0;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
-    if(workerRunning){OSResumeThread(&thread);enabled=true;}
+    if(workerRunning){OSResumeThread(&thread);enabled=true;}else finish();
 }
 ON_APPLICATION_REQUESTS_EXIT(){probe::enabled=false;}
 ON_APPLICATION_ENDS(){probe::finish();}
-DEINITIALIZE_PLUGIN(){probe::finish();if(probe::notifyReady)NotificationModule_DeInitLibrary();}
+DEINITIALIZE_PLUGIN(){probe::finish();}
 
 DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slot){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && b)
@@ -481,7 +493,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.14 | TV + Y: tests");}
+    if(announce){announce=false;note("MapProbe 0.0.15 | TV + Y: tests");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -558,9 +570,42 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     } else if(pressed&VPAD_BUTTON_R){choice=choice==0?9:choice==9?1:(choice+1)%9;note(labels[choice]);}
     return result;
 }
-WUPS_MUST_REPLACE(GX2SetColorBuffer,WUPS_LOADER_LIBRARY_GX2,GX2SetColorBuffer);
-WUPS_MUST_REPLACE(GX2SetPixelTexture,WUPS_LOADER_LIBRARY_GX2,GX2SetPixelTexture);
-WUPS_MUST_REPLACE(GX2SetScissor,WUPS_LOADER_LIBRARY_GX2,GX2SetScissor);
-WUPS_MUST_REPLACE(GX2CopyColorBufferToScanBuffer,WUPS_LOADER_LIBRARY_GX2,GX2CopyColorBufferToScanBuffer);
-WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
-WUPS_MUST_REPLACE(VPADRead,WUPS_LOADER_LIBRARY_VPAD,VPADRead);
+
+// No .wups.load replacements. Handles belong to one BOTW session.
+namespace probe {
+static PatchedFunctionHandle handles[6]{};
+static unsigned countHooks=0;
+static bool patcherReady=false;
+static void removeHooks(){
+    if(!patcherReady)return;
+    unsigned left=0;
+    PatchedFunctionHandle retry[6]{};
+    while(countHooks){
+        auto h=handles[--countHooks];
+        if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[left++]=h;
+    }
+    while(left)handles[countHooks++]=retry[--left];
+    if(!countHooks){FunctionPatcher_DeInitLibrary();patcherReady=false;}
+}
+static bool installHooks(){
+    if(patcherReady)removeHooks();
+    if(patcherReady||FunctionPatcher_InitLibrary()!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
+    patcherReady=true;
+    function_replacement_data_t hooks[]={
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetColorBuffer,LIBRARY_GX2,GX2SetColorBuffer,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetPixelTexture,LIBRARY_GX2,GX2SetPixelTexture,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetScissor,LIBRARY_GX2,GX2SetScissor,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers,LIBRARY_GX2,GX2SwapScanBuffers,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(VPADRead,LIBRARY_VPAD,VPADRead,FP_TARGET_PROCESS_GAME)
+    };
+    static_assert(sizeof hooks/sizeof hooks[0]==6);
+    for(auto& hook:hooks){
+        bool active=false;
+        if(FunctionPatcher_AddFunctionPatch(&hook,&handles[countHooks],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
+        ++countHooks;
+        if(!active)return false;
+    }
+    return true;
+}
+}
