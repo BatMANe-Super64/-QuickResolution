@@ -1,4 +1,5 @@
-// Super64 MapProbe v0.0.2. Only metadata, never pixel contents.
+// Super64 MapProbe v0.0.3. GX2 and candidate map metadata, never pixel contents.
+#include <coreinit/memorymap.h>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -29,10 +30,40 @@ static bool begin(unsigned mode){
     }
     lock.clear();return ok;
 }
+// Candidate v208 layout inferred from Sithishade's Collector's Map.
+// Check vanilla branch words before inspecting globals. Never write game data.
+struct Sample { unsigned event,signature,mode,map,bits; const char *status; };
+static Sample samples[5];
+static bool mapped(unsigned a){
+    return OSIsAddressValid(a) && OSEffectiveToPhysical(a)!=0;
+}
+static unsigned word(unsigned a){
+    return *reinterpret_cast<volatile const uint32_t*>(a);
+}
+static void sample(unsigned i){
+    auto &s=samples[i];
+    s={events,0,0,0,0,"layout-mismatch"};
+    constexpr unsigned sites[]={0x02E976FC,0x02E97728,0x02E97790,0x02E977BC};
+    for(unsigned j=0;j<4;++j)
+        if(mapped(sites[j]) && word(sites[j])==((j&1)?0x41820024u:0x40820050u))
+            s.signature|=1u<<j;
+    if(s.signature!=15)return;
+    constexpr unsigned root=0x104698F8, flag=0x1046991C;
+    s.status="globals-unmapped";
+    if(!mapped(root)||!mapped(flag))return;
+    s.mode=*reinterpret_cast<volatile const uint8_t*>(flag);
+    unsigned p=s.map=word(root);
+    s.status=p?"invalid-pointer":"null";
+    if(p<0x10000000u || p>0x4FFFFF30u || (p&3) || !mapped(p) || !mapped(p+0xCC))return;
+    if(word(root)!=p){s.status="changed";return;}
+    unsigned bits=word(p+0xCC);
+    if(word(root)!=p){s.status="changed";return;}
+    s.bits=bits;s.status="sampled";
+}
 static void boundary(){
     if(lock.test_and_set())return;
-    if(state==armed)state=tracing;
-    else if(state==tracing && ++frame>=4)state=ready;
+    if(state==armed){sample(0);state=tracing;}
+    else if(state==tracing){sample(++frame);if(frame>=4)state=ready;}
     lock.clear();
 }
 static void observe(Key k){
@@ -59,8 +90,13 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.2 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.3 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
+    for(unsigned i=0;i<=frame;++i){
+        const auto &s=samples[i];
+        fprintf(f,"MAP boundary=%u event=%u signature=%X status=%s candidateMode=%u mapPtr=%08X towerWord=%08X\\n",
+                i,s.event,s.signature,s.status,s.mode,s.map,s.bits);
+    }
     fprintf(f,"kind slot width height format pitch x y surface first last calls frameMask\n");
     // Assign capture-local IDs to correlate render targets and textures without logging addresses.
     static uintptr_t ids[capacity];unsigned n=0;
@@ -90,8 +126,8 @@ static bool report(FILE* f,unsigned title){
 #include <notifications/notifications.h>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
-WUPS_PLUGIN_DESCRIPTION("BOTW GX2 metadata diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.2");
+WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
+WUPS_PLUGIN_VERSION("v0.0.3");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
