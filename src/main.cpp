@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v.2.0.1");
+WUPS_PLUGIN_VERSION("v.2.1-exp1");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -87,7 +87,7 @@ static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
 
 // All profiles use the validated 8H/6V layout and identical phase offsets.
 static const char* profileName(unsigned profile) {
-    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep"};
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost"};
     return names[profile];
 }
 static double cubicWeight(double x,double B,double C) {
@@ -96,14 +96,38 @@ static double cubicWeight(double x,double B,double C) {
     if(x<2) return ((-B-6*C)*x*x*x+(6*B+30*C)*x*x+(-12*B-48*C)*x+8*B+24*C)/6;
     return 0;
 }
+// Combine kernels before quantization. All three profiles use the same
+// auxiliary Smoothstep table as Y Smoothstep. No extra pass or MMIO path.
+static void combinedWeights(unsigned taps,unsigned p,unsigned profile,double (&w)[8]) {
+    const double t=double(p)/16.0, smooth=t*t*(3-2*t);
+    const double pi=3.14159265358979323846, a=double(taps)/2;
+    double sum=0;
+    for(unsigned j=0;j<taps;j++) {
+        double x=double(j)-double(taps/2-1)-t;
+        w[j]=std::abs(x)<1e-10?1:std::abs(x)>=a?0:std::sin(pi*x)*std::sin(pi*x/a)/(pi*pi*x*x/a);
+        sum+=w[j];
+    }
+    for(unsigned j=0;j<taps;j++) {
+        double x=double(j)-double(taps/2-1)-t;
+        double l=w[j]/sum, c=cubicWeight(x,0,0.5);
+        double y=j==taps/2-1?1-smooth:j==taps/2?smooth:0;
+        // The boost adds a zero-sum detail term to preserve flat fields.
+        if(profile==5) w[j]=0.50*l+0.20*c+0.30*y;
+        else if(profile==6) w[j]=0.75*l+0.15*c+0.10*y;
+        else w[j]=l+0.10*(l-y);
+    }
+}
 static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
-    if(profile>4 || (taps!=6 && taps!=8)) return false;
+    if(profile>7 || (taps!=6 && taps!=8)) return false;
     for(unsigned p=0;p<9;p++) {
         if(!profile) {
             for(unsigned k=0;k<taps/2;k++) out[p][k]=lanczosWord(taps,p,k);
         } else {
             double w[8]{},sum=0; int q[8]{},total=0;
-            for(unsigned j=0;j<taps;j++) {
+            if(profile>=5) {
+                combinedWeights(taps,p,profile,w);
+                for(unsigned j=0;j<taps;j++) sum+=w[j];
+            } else for(unsigned j=0;j<taps;j++) {
                 double x=double(j)-double(taps/2-1)-double(p)/16;
                 if(profile==3) {
                     const double pi=3.14159265358979323846,a=double(taps)/2;
@@ -231,14 +255,14 @@ static bool applyScaler(unsigned filter) {
  if(!restoreScaler()) return false;
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
- if(filter>10 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ if(filter>13 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
  if(filter==10) {
  wr(H,1); wr(V,0x01000001u);
  if(rd(H)!=1 || rd(V)!=0x01000001u) { wr(H,0); wr(V,0x01000000u); recoveryFailed=rd(H)!=0||rd(V)!=0x01000000u; return false; }
  nearestActive=true; scalerActive=true; appliedFilter=filter; filterStatus="Nearest"; return true;
  }
  uint32_t target[3][9][4]{};
- for(unsigned b=0;b<3;b++) if(!profileTable(b<2?6:8,filter>=6?0:filter-1,target[b])) return false;
+ for(unsigned b=0;b<3;b++) if(!profileTable(b<2?6:8,filter>=11?filter-6:filter>=6?0:filter-1,target[b])) return false;
  if((filter==6||filter==7) && !hybridTable(filter==6?2:3,target)) return false;
  savedIndex=rd(CI); bool ok=snapshot(stock,stockNext); wr(CI,savedIndex);
  if(!ok || rd(CI)!=savedIndex || stock[0][0][0]!=0x10000000u || stock[2][0][0]!=0x10000000u || stock[0][8][1]!=0x3f000900u || stock[2][8][1]!=0x3f000900u) { filterStatus="Stock capture refused"; return false; }
@@ -297,8 +321,8 @@ static bool applyScaler(unsigned filter) {
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
  return rd(EN)==1;
 }
-constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"}};
-void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) { pendingFilter=value; filterPending=true; } }
+constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"}};
+void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) { pendingFilter=value; filterPending=true; } }
 
 
  // Independent TV PWL experiment. No scaler register writes.
@@ -645,7 +669,7 @@ static uint32_t savedProfiles=0xffffffffu;
 static void loadProfiles(){
     uint32_t value=0;
     if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
-       (value>>8)<=10 && (value&255u)<=35){
+       (value>>8)<=13 && (value&255u)<=35){
         // Earlier cinematic builds stored OLED Cinema at 35, identical to profile 21.
         const unsigned savedColour=value&255u;
         desiredColour=pendingColour=(savedColour==35u ? 21u : savedColour);
@@ -671,7 +695,7 @@ static bool compactOverlay(){
 }
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia"};
-    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest"};
+    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost"};
     const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
@@ -810,7 +834,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.0.1"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.1-exp1"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -902,7 +926,7 @@ DEINITIALIZE_PLUGIN()
          unsigned next=(desiredColour+35+direction)%35;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
-         unsigned next=(desiredFilter+11+direction)%11;
+         unsigned next=(desiredFilter+14+direction)%14;
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
