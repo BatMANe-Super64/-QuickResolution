@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.7. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.8. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -24,7 +24,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live preview: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -41,6 +41,8 @@ static decltype(&DCInvalidateRange) pDCInvalidateRange;
 static decltype(&DCFlushRange) pDCFlushRange;
 static std::atomic<bool> live{false},visible{false};
 static GX2ColorBuffer preview{};
+static std::atomic<unsigned> seenLive{0},builtLive{0},sentLive{0};
+static OSTime feedbackAt;
 static OSTime nextUpdate,lastGood;
 static decltype(&GX2InitColorBufferRegs) initRegs;
 static void setupImage(){
@@ -80,6 +82,7 @@ static void candidate(const GX2Surface& s){
     if(((state==tracing && pixels && !done) || (live && state==idle)) && !found){
         if(s.depth==1 && s.dim==GX2_SURFACE_DIM_TEXTURE_2D && !unsigned(s.aa) &&
            s.imageSize>=imageBytes && s.imageSize<=1024*1024){
+            if(live)++seenLive;
             src=s;found=true;sourceFrame=frame;
         }else resultText="unsupported-layout";
     }
@@ -136,7 +139,7 @@ static void refresh(){
                     }
                 }
                 pDCFlushRange(out,d.imageSize);
-                lastGood=now;visible=true;
+                lastGood=now;visible=true;++builtLive;
             }else visible=false;
         }
         found=false;
@@ -247,7 +250,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.7 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.8 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -284,7 +287,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.7");
+WUPS_PLUGIN_VERSION("v0.0.8");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -371,7 +374,7 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && b)
         probe::surface(probe::scan,unsigned(dst),b->surface);
     if(dst==GX2_SCAN_TARGET_DRC && probe::enabled && probe::live && probe::visible && b &&
-       b->surface.width==854 && b->surface.height==480)b=&probe::preview;
+       b->surface.width==854 && b->surface.height==480){b=&probe::preview;++probe::sentLive;}
     real_GX2CopyColorBufferToScanBuffer(b,dst);
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
@@ -392,7 +395,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     for(uint32_t i=0;i<count && i<uint32_t(result);++i){
         const auto &p=buffers[i];
         if(p.hold&VPAD_BUTTON_TV)
-            pressed|=((p.trigger&controls)|(p.hold&capture))&~consumed;
+            pressed|=((p.trigger&controls)|(p.hold&(capture|VPAD_BUTTON_Y)))&~consumed;
     }
     consumed|=pressed;
     if(consumed){
@@ -422,21 +425,29 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
-    if(pressed&VPAD_BUTTON_Y){
+    if(live && feedbackAt && OSGetTime()>=feedbackAt){
+        feedbackAt=0;
+        note(sentLive?"Slate: GamePad buffer submitted":builtLive?"Slate: no matching DRC copy":seenLive?"Slate: readback failed":"Slate: no terrain texture");
+    }
+    if((pressed&VPAD_BUTTON_Y)||((pressed&VPAD_BUTTON_X)&&(choice==9||live))){
         if(!preview.surface.image){note("MapProbe: preview unavailable");return result;}
-        if(lock.test_and_set()){note("MapProbe: retry Y");return result;}
-        visible=false;found=false;nextUpdate=0;live=!live.load();
+        if(lock.test_and_set()){note("Slate: busy, retry");return result;}
+        visible=false;found=false;nextUpdate=0;
+        seenLive=0;builtLive=0;sentLive=0;
+        live=!live.load();
+        feedbackAt=live?OSGetTime()+OSMillisecondsToTicks(2500):0;
         lock.clear();
         note(live?"Slate: terrain on":"Slate: GamePad restored");
         return result;
     }
+    if(choice==9 && (pressed&VPAD_BUTTON_ZR)){note("Live preview: TV + X");return result;}
     if(live && (pressed&capture)){note("TV + Y first to stop preview");return result;}
     if((pressed&VPAD_BUTTON_X)&&!image){note("MapProbe: image unavailable, use ZR");return result;}
     if(pressed&capture){
         started=OSGetTime();warned=false;phase=0;
         if(begin(choice,!(pressed&VPAD_BUTTON_ZR)))note(pressed&VPAD_BUTTON_ZR?"MapProbe: ZR armed":"MapProbe: image armed");
         else note("MapProbe: busy, retry");
-    } else if(pressed&VPAD_BUTTON_R){choice=(choice+1)%9;note(labels[choice]);}
+    } else if(pressed&VPAD_BUTTON_R){choice=choice==0?9:choice==9?1:(choice+1)%9;note(labels[choice]);}
     return result;
 }
 WUPS_MUST_REPLACE(GX2SetColorBuffer,WUPS_LOADER_LIBRARY_GX2,GX2SetColorBuffer);
