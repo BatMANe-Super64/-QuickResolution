@@ -30,11 +30,24 @@ jobs:
           '
 
       - name: Package MapProbe
-        run: sha256sum MapProbe.wps > SHA256SUMS.txt
+        run: |
+          python3 - <<'PY'
+          import struct,zlib
+          d=open('MapProbe.wps','rb').read()
+          assert d[:4]==b'\x7fELF'
+          t=struct.unpack_from('>I',d,32)[0]
+          i=int.from_bytes(d[50:52],'big')
+          _,_,fl,_,o,l,*_=struct.unpack_from('>10I',d,t+i*40)
+          names=d[o:o+l]
+          if fl&0x8000000: names=zlib.decompress(names[4:])
+          assert b'.wups.hooks' in names and b'.wups.load' not in names
+          PY
+          sha256sum MapProbe.wps > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: MapProbe-v0.0.17
+          name: MapProbe-v0.0.18
           path: |
             MapProbe.wps
             SHA256SUMS.txt
@@ -43,4 +56,4 @@ jobs:
         if: failure() && steps.upload.outcome == 'failure'
         run: |
           sha256sum MapProbe.wps
-          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP017 /'
+          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP018 /'

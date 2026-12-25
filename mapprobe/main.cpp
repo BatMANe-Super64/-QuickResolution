@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.17. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.18. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -6,6 +6,8 @@
 #include <coreinit/time.h>
 #include <gx2/surface.h>
 #include <gx2/event.h>
+#include <gx2/display.h>
+#include <gx2/context.h>
 #include <gx2/mem.h>
 #include <atomic>
 #include <cstdint>
@@ -25,7 +27,7 @@ struct Item { Key key; unsigned first,last,count,frames; };
 static constexpr unsigned capacity=2048;
 static Item table[capacity];
 static unsigned used[capacity],size,events,miss,frame,serial,label;
-static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.17: TV + X"};
+static const char* labels[]={"Normal","Pro","Rotate","Walk","FullMap","Zoom","Closed","OffTV","Other","Live 0.0.18: TV + X"};
 static std::atomic<unsigned> state{idle},busyDrops{0};
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool pixels=false,found=false,done=false;
@@ -369,7 +371,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.17 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.18 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -412,7 +414,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.17");
+WUPS_PLUGIN_VERSION("v0.0.18");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -434,15 +436,50 @@ static void note(const char* text){
     if(NotificationModule_AddDynamicNotification(text,&handle)==NOTIFICATION_MODULE_RESULT_SUCCESS)
         NotificationModule_FinishDynamicNotification(handle,1.8f);
 }
+// Last observed setter values; zero calls means unknown, not a default.
+struct OutputTrace {
+    std::atomic<unsigned> db{0},tb{0},ds{0},ts{0},dx{0},dy{0},tx{0},ty{0};
+    std::atomic<unsigned> bytes{0},fmt{0},mode{0},buffers{0},tvBytes{0},tvMode{0},tvFmt{0},tvBuffers{0};
+    std::atomic<unsigned> ctx{0},changes{0},frames{0},order{0},drops{0},last{0},dctx{0},tctx{0},pctx{0};
+    std::atomic<uintptr_t> previous{0};
+    std::atomic<bool> dirty{false};
+    void reset(){
+        db=0;tb=0;ds=0;ts=0;dx=0;dy=0;tx=0;ty=0;bytes=0;fmt=0;mode=0;buffers=0;
+        tvBytes=0;tvMode=0;tvFmt=0;tvBuffers=0;ctx=0;changes=0;frames=0;order=0;drops=0;last=0;
+        dctx=0;tctx=0;pctx=0;previous=0;dirty=false;
+    }
+    void mark(unsigned n){
+        unsigned old=order.load();
+        if(!order.compare_exchange_strong(old,(old<<4)|n))++drops;
+    }
+    void log(FILE* f){
+        fprintf(f,"OUTPUT frame=%u DRCbufCalls=%u bytes=%u mode=%u fmt=%X buffering=%u scaleCalls=%u x=%u y=%u\n",
+          frames.load(),db.load(),bytes.load(),mode.load(),fmt.load(),buffers.load(),ds.load(),dx.load(),dy.load());
+        fprintf(f,"TVOUT bufCalls=%u bytes=%u mode=%u fmt=%X buffering=%u scaleCalls=%u x=%u y=%u\n",
+          tb.load(),tvBytes.load(),tvMode.load(),tvFmt.load(),tvBuffers.load(),ts.load(),tx.load(),ty.load());
+        fprintf(f,"ORDER last=%X (1=DRC 2=TV 3=preview) contextCalls=%u switches=%u drcCtx=%u tvCtx=%u previewCtx=%u orderDrops=%u\n",
+          last.load(),ctx.load(),changes.load(),dctx.load(),tctx.load(),pctx.load(),drops.load());
+    }
+};
+static OutputTrace trace;
 static int writer(int,const char**){
     do {
+        static unsigned after=0;
         unsigned event=diag.exchange(0);
+        if(event==1)after=0;
+        if(event==3)after=40;
+        static unsigned throttle=0;
+        if(throttle)--throttle;
+        bool changed=!throttle && trace.dirty.exchange(false);
+        if(changed)throttle=40;
+        if(!event && after && !--after)event=8;
+        if(!event && changed)event=7;
         if(event){
             FILE* log=fopen("fs:/vol/external01/map-probe.txt","a");
             if(!log)log=fopen("sd:/map-probe.txt","a");
             if(log){
-                static const char* names[]={"none","boot","on","off","check","unavailable","busy"};
-                fprintf(log,"SLATE v0.0.17 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
+                static const char* names[]={"none","boot","on","off","check","unavailable","busy","setter","after"};
+                fprintf(log,"SLATE v0.0.18 event=%s buffer=%u pitch=%u tile=%u bytes=%u seen=%u built=%u submitted=%u\n",
                     names[event],unsigned(preview.surface.image!=nullptr),preview.surface.pitch,
                     unsigned(preview.surface.tileMode),preview.surface.imageSize,seenLive.load(),builtLive.load(),sentLive.load());
                 fprintf(log,"PREVIEW mode=%u sourceHash=%08X outputHash=%08X\n",testMode.load()+1,sourceHash.load(),outputHash.load());
@@ -459,6 +496,7 @@ static int writer(int,const char**){
                 fprintf(log,"PRESENT late=1 swaps=%u drc=%u tv=%u paired=%u sharedBase=%u skipped=%u regDiffMask=%X\n",
                     swaps.load(),drcCalls.load(),tvCalls.load(),paired.load(),shared.load(),skips.load(),regDiff.load());
                 if(event==5)fprintf(log,"SETUP reason=%s alignment=%u\n",reason,preview.surface.alignment);
+                trace.log(log);
                 fclose(log);
             }
         }
@@ -504,7 +542,7 @@ ON_APPLICATION_START(){
     live=false;visible=false;found=false;testMode=0;lock.clear();
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
-    resetStats();announce=true;diag=1;feedbackAt=0;
+    trace.reset();resetStats();announce=true;diag=1;feedbackAt=0;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}else finish();
@@ -529,12 +567,40 @@ DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h){
         probe::observe({probe::clip,0,w,h,0,0,x,y,0});
     real_GX2SetScissor(x,y,w,h);
 }
+DECL_FUNCTION(void,GX2SetDRCScale,uint32_t x,uint32_t y){
+    real_GX2SetDRCScale(x,y);
+    if(probe::enabled){auto& t=probe::trace;t.dx=x;t.dy=y;++t.ds;t.dirty=true;}
+}
+DECL_FUNCTION(void,GX2SetDRCBuffer,void* addr,uint32_t size,GX2DrcRenderMode mode,GX2SurfaceFormat fmt,GX2BufferingMode buffers){
+    real_GX2SetDRCBuffer(addr,size,mode,fmt,buffers);
+    if(probe::enabled){auto& t=probe::trace;t.bytes=size;t.mode=unsigned(mode);t.fmt=unsigned(fmt);t.buffers=unsigned(buffers);++t.db;t.dirty=true;}
+}
+DECL_FUNCTION(void,GX2SetTVScale,uint32_t x,uint32_t y){
+    real_GX2SetTVScale(x,y);
+    if(probe::enabled){auto& t=probe::trace;t.tx=x;t.ty=y;++t.ts;t.dirty=true;}
+}
+DECL_FUNCTION(void,GX2SetTVBuffer,void* addr,uint32_t size,GX2TVRenderMode mode,GX2SurfaceFormat fmt,GX2BufferingMode buffers){
+    real_GX2SetTVBuffer(addr,size,mode,fmt,buffers);
+    if(probe::enabled){auto& t=probe::trace;t.tvBytes=size;t.tvMode=unsigned(mode);t.tvFmt=unsigned(fmt);t.tvBuffers=unsigned(buffers);++t.tb;t.dirty=true;}
+}
+DECL_FUNCTION(void,GX2SetContextState,GX2ContextState* c){
+    real_GX2SetContextState(c);
+    if(probe::enabled){auto& t=probe::trace;++t.ctx;
+        uintptr_t id=reinterpret_cast<uintptr_t>(c);
+        if(t.previous.exchange(id)!=id)++t.changes;
+    }
+}
 DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2ScanTarget dst){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && b)
         probe::surface(probe::scan,unsigned(dst),b->surface);
     if(dst==GX2_SCAN_TARGET_DRC && probe::enabled && b && !probe::layoutState)probe::observeLayout(*b);
     // Never substitute a game-owned descriptor or write its image.
     real_GX2CopyColorBufferToScanBuffer(b,dst);
+    if(probe::enabled){
+        auto& t=probe::trace;
+        if(dst==GX2_SCAN_TARGET_DRC){t.mark(1);t.dctx=t.changes.load();}
+        if(dst==GX2_SCAN_TARGET_TV){t.mark(2);t.tctx=t.changes.load();}
+    }
     if(!probe::enabled||!probe::live)return;
     if(dst==GX2_SCAN_TARGET_DRC){
         ++probe::drcCalls;
@@ -569,17 +635,18 @@ DECL_FUNCTION(void,GX2SwapScanBuffers){
                 for(unsigned i=0;i<5;i++)if(original.regs[i]!=preview.regs[i])diff|=1u<<i;
                 regDiff=diff;
                 real_GX2CopyColorBufferToScanBuffer(&preview,GX2_SCAN_TARGET_DRC);
-                ++sentLive;
+                trace.mark(3);trace.pctx=trace.changes.load();++sentLive;
             }else ++skips;
         }
     }
+    if(probe::enabled){auto& t=probe::trace;t.last=t.order.exchange(0);++t.frames;}
     real_GX2SwapScanBuffers();
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error){
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.17 | TV + Y: tests");}
+    if(announce){announce=false;note("MapProbe 0.0.18 | TV + Y: tests");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -675,13 +742,13 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     return result;
 }
 namespace probe {
-static PatchedFunctionHandle handles[6]{};
+static PatchedFunctionHandle handles[11]{};
 static unsigned countHooks=0;
 static bool patcherReady=false;
 static void removeHooks(){
     if(!patcherReady)return;
     unsigned left=0;
-    PatchedFunctionHandle retry[6]{};
+    PatchedFunctionHandle retry[11]{};
     while(countHooks){
         auto h=handles[--countHooks];
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[left++]=h;
@@ -699,9 +766,14 @@ static bool installHooks(){
         REPLACE_FUNCTION_FOR_PROCESS(GX2SetScissor,LIBRARY_GX2,GX2SetScissor,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2SwapScanBuffers,LIBRARY_GX2,GX2SwapScanBuffers,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(VPADRead,LIBRARY_VPAD,VPADRead,FP_TARGET_PROCESS_GAME)
+        REPLACE_FUNCTION_FOR_PROCESS(VPADRead,LIBRARY_VPAD,VPADRead,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetDRCScale,LIBRARY_GX2,GX2SetDRCScale,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetDRCBuffer,LIBRARY_GX2,GX2SetDRCBuffer,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetTVScale,LIBRARY_GX2,GX2SetTVScale,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetTVBuffer,LIBRARY_GX2,GX2SetTVBuffer,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetContextState,LIBRARY_GX2,GX2SetContextState,FP_TARGET_PROCESS_GAME)
     };
-    static_assert(sizeof hooks/sizeof hooks[0]==6);
+    static_assert(sizeof hooks/sizeof hooks[0]==11);
     for(auto& hook:hooks){
         bool active=false;
         if(FunctionPatcher_AddFunctionPatch(&hook,&handles[countHooks],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
