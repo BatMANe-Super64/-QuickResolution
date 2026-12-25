@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.1. Only metadata, never pixel contents.
+// Super64 MapProbe v0.0.2. Only metadata, never pixel contents.
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -59,7 +59,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.1 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.2 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     fprintf(f,"kind slot width height format pitch x y surface first last calls frameMask\n");
     // Assign capture-local IDs to correlate render targets and textures without logging addresses.
@@ -91,7 +91,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 metadata diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.1");
+WUPS_PLUGIN_VERSION("v0.0.2");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -179,7 +179,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     const auto pad=buffers[0];
-    constexpr unsigned controls=VPAD_BUTTON_L|VPAD_BUTTON_R|VPAD_BUTTON_ZR;
+    constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_ZR;
     if(pad.hold&VPAD_BUTTON_TV)consumed|=pad.trigger&controls;
     if(consumed){
         for(uint32_t i=0;i<count && i<uint32_t(result);i++){
@@ -202,7 +202,6 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
 
     if(pad.hold&VPAD_BUTTON_TV){
         if(pad.trigger&VPAD_BUTTON_R){choice=(choice+1)%9;note(labels[choice]);}
-        else if(pad.trigger&VPAD_BUTTON_L){choice=(choice+8)%9;note(labels[choice]);}
         else if(pad.trigger&VPAD_BUTTON_ZR){started=OSGetTime();begin(choice);}
     }
     return result;
