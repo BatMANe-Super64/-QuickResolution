@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v.2.1-exp2");
+WUPS_PLUGIN_VERSION("v2.1");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -593,11 +593,11 @@ bool gApplyOnMenuClose = false;
 uint64_t gRelaunchTitleId = 0;
 
 constexpr WUPSConfigItemMultipleValues::ValuePair kResolutionOptions[] = {
-    {AVM_TV_RESOLUTION_480P, "480p 16:9"},
-    {k480p43, "480p 4:3"},
-    {AVM_TV_RESOLUTION_720P, "720p"},
-    {AVM_TV_RESOLUTION_1080I, "1080i (Experimental)"},
     {AVM_TV_RESOLUTION_1080P, "1080p"},
+    {AVM_TV_RESOLUTION_1080I, "1080i"},
+    {AVM_TV_RESOLUTION_720P, "720p"},
+    {AVM_TV_RESOLUTION_480P, "480p"},
+    {k480p43, "480p 4:3"},
 };
 
 bool IsSupportedResolution(uint32_t value)
@@ -855,7 +855,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.1-exp2"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
