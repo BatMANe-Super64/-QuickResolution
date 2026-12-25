@@ -1,4 +1,4 @@
-# Quick Resolution v2.0
+# Quick Resolution v2.1
 
 https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
@@ -18,7 +18,7 @@ If the picture looks washed out, start with **Vivid Natural**. Look at the green
 
 If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **OLED Cinema** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
 
-Choose from **[35 colour settings](#colour)** on both screens and **[11 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
+Choose from **[35 colour settings](#colour)** on both screens and **[14 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
 
 [**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
@@ -56,7 +56,7 @@ Your selections persist across game launches and reboots and are restored after 
 | Setting | Output | Choices, including Stock |
 | --- | --- | --- |
 | Colour | TV and GamePad | 35 |
-| Sharpness | TV hardware scaler | 11 |
+| Sharpness | TV hardware scaler | 14 |
 
 ### Colour
 
@@ -108,7 +108,7 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 
 ### Sharpness
 
-**11 ways to see the same scene.** Look past your character at the grain in a wooden door, the rigging on a ship or the lettering on a distant sign. Open **TV + ZL**, select **Sharpness** and tap **← / →** to compare how the Wii U scales those details in real time.
+**14 ways to see the same scene.** Look past your character at the grain in a wooden door, the rigging on a ship or the lettering on a distant sign. Open **TV + ZL**, select **Sharpness** and tap **← / →** to compare how the Wii U scales those details in real time.
 
 > **TV only · Requires 720p → 1080p scaling.** Set the Wii U’s TV output to **1080p**. Custom sharpness profiles apply when the TV scaler receives a 720p picture and scales it to 1080p. A native 1080p signal skips that step, so selecting 1080p alone doesn’t guarantee the filters will engage.
 
@@ -127,6 +127,9 @@ Here’s every setting in Quick Menu order.
 | **X Catmull-Rom** | Uses Catmull-Rom on the horizontal axis. Look at the upright strokes of letters and the edges of fence posts. |
 | **Y Smoothstep** | Uses a smooth transition between rows. Watch thin horizontal lines, like roof edges or the bars of a HUD. |
 | **Nearest** | Keeps pixel boundaries hard by picking the nearest source pixel. Try it on pixel art. At 1.5× scaling, some pixels appear wider or taller than others. |
+| **Smoothstep Clean** | Combined sharpening preset. |
+| **Smoothstep Detail** | Combined sharpening preset. |
+| **Smoothstep Boost** | Combined sharpening preset. |
 
 **Try it in motion.** Leave Colour on **Stock** and slowly pan across a treeline. Start with **High Detail Lanczos** for leaf detail, switch to **Reduced-ringing Lanczos** to check the skyline for halos, then try **Balanced Mitchell**. Pick the one you like best while the camera moves.
 
@@ -136,9 +139,11 @@ Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)*
 
 **Save your game first.** Applying a resolution restarts the current game. Unsaved progress may be lost. If you’re on the Wii U Menu, Quick Resolution restarts the Menu instead.
 
-1. Open the Aroma plugin configuration menu and select **Quick Resolution v.2.0.1**.
-2. Under **Display Resolution (staged until Apply)**, choose **480p**, **720p**, **1080i (experimental)** or **1080p**. Selecting a mode alone leaves the current output unchanged.
+1. Open the Aroma plugin configuration menu and select **Quick Resolution v2.1**.
+2. Under **Display Resolution (staged until Apply)**, choose **1080p**, **1080i**, **720p**, **480p** or **480p 4:3**. Selecting a mode alone leaves the current output unchanged.
 3. Select **Apply Resolution & Restart Game**.
+
+**480p 4:3** can be selected directly from Aroma without visiting System Settings, particularly useful for native Virtual Console titles and 4:3 displays.
 
 Only choose a mode your display supports. **1080i is experimental** and hardware validation is pending. There is no automatic rollback if your display loses the picture.
 
