@@ -1,10 +1,11 @@
-// Super64 MapProbe v0.0.29. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.30. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
 #include <malloc.h>
 #include <coreinit/time.h>
 #include <gx2/surface.h>
+#include <gx2/mem.h>
 #include <gx2/event.h>
 #include <gx2/texture.h>
 #include <gx2/draw.h>
@@ -162,7 +163,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.29 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.30 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -174,6 +175,10 @@ static bool saveTiming(){
 static bool visual=false;
 static GX2Surface full{},check{};
 static GX2ColorBuffer composed{};
+static decltype(&GX2InitColorBufferRegs) initRegs;
+static decltype(&GX2Invalidate) invalidateGPU;
+static unsigned regMask,postDiff,sourceW,sourceH;
+static bool postChecked=false;
 static void* tiled=nullptr;
 static unsigned char *background=nullptr,*readback=nullptr;
 static unsigned frameDiff=0;
@@ -219,6 +224,9 @@ static void startView(){
     unsigned changed=0;
     for(unsigned i=4;i<imageBytes;i+=4)changed+=memcmp(image,image+i,3)!=0;
     if(!changed)return;
+    reason="presentation-exports";
+    if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2InitColorBufferRegs",reinterpret_cast<void**>(&initRegs))!=0||!initRegs||
+       OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2Invalidate",reinterpret_cast<void**>(&invalidateGPU))!=0||!invalidateGPU)return;
     reason="setup-failed";
     if(!initView())return;
     abortView=false;until=OSGetTime()+OSMillisecondsToTicks(5000);
@@ -229,7 +237,10 @@ static bool compose(const GX2ColorBuffer& b){
     composed=b;
     composed.surface.image=tiled;
     composed.surface.mipmaps=nullptr;
-    composed.aaBuffer=nullptr;
+    composed.aaBuffer=nullptr;composed.aaSize=0;
+    memset(composed.regs,0,sizeof composed.regs);
+    initRegs(&composed);
+    for(unsigned i=0;i<5;i++)if(b.regs[i]!=composed.regs[i])regMask|=1u<<i;
     memset(full.image,0xBB,full.imageSize);
     pDCFlushRange(full.image,full.imageSize);
     pGX2CopySurface(&b.surface,0,0,&full,0,0);
@@ -274,15 +285,38 @@ static bool compose(const GX2ColorBuffer& b){
 template<typename F> static void show(const GX2ColorBuffer* b,F submit){
     if(lock.test_and_set()){abortView=true;submit(b);return;}
     if(state!=viewing){lock.clear();submit(b);return;}
+    if(b){sourceW=b->surface.width;sourceH=b->surface.height;}
     if(abortView||OSGetTime()>=until||!b||!validPad(*b)||writingList()){
         if(abortView)reason="cancel-or-contention";
-        else if(OSGetTime()<until)reason="layout-or-list";
+        else if(OSGetTime()<until)reason=!b?"null-source":!validPad(*b)?"unsupported-layout":"display-list";
         state=ready;lock.clear();submit(b);return;
     }
     if(!shown&&(!compose(*b)||abortView||OSGetTime()>=until)){
         state=ready;lock.clear();submit(b);return;
     }
+    if(!shown){
+        // Synchronize only our private color buffer before the first scan copy.
+        invalidateGPU(static_cast<GX2InvalidateMode>(GX2_INVALIDATE_MODE_COLOR_BUFFER|GX2_INVALIDATE_MODE_TEXTURE),
+                      tiled,composed.surface.imageSize);
+    }
     submit(&composed);++shown;
+    if(shown==1){
+        // Check the SOURCE again after the scan command. This is not scan-out readback.
+        memset(check.image,0x66,check.imageSize);
+        pDCFlushRange(check.image,check.imageSize);
+        pGX2CopySurface(&composed.surface,0,0,&check,0,0);
+        if(!pGX2DrawDone()){reason="post-sync";state=ready;lock.clear();return;}
+        pDCInvalidateRange(check.image,check.imageSize);
+        auto* a=static_cast<unsigned char*>(full.image);
+        auto* c=static_cast<unsigned char*>(check.image);
+        for(unsigned y=0;y<480;y++){
+            unsigned off=4*y*full.pitch;
+            if(memcmp(a+off,c+off,854*4))
+                for(unsigned x=0;x<854;x++)postDiff+=memcmp(a+off+4*x,c+off+4*x,4)!=0;
+        }
+        postChecked=true;
+        if(postDiff){reason="post-source-mismatch";state=ready;}
+    }
     lock.clear();
 }
 static void releaseImage(){
@@ -379,6 +413,7 @@ static bool begin(unsigned mode,bool want,bool showMap=false){
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
+        regMask=postDiff=sourceW=sourceH=0;postChecked=false;
         visual=showMap;haveBackground=false;frameDiff=backgroundDiff=0;recorded=false;shown=different=0;reason="not-started";
         pixels=want;found=done=false;src={};sourceFrame=0;resultText="no-match";
         drc={};size=events=miss=frame=0;busyDrops=0;label=mode;++serial;state=armed;
@@ -451,7 +486,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.29 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.30 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -493,7 +528,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.29");
+WUPS_PLUGIN_VERSION("v0.0.30");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -529,6 +564,8 @@ static int writer(int,const char**){
             if(ok&&visual){
                 fprintf(f,"VIEW reason=%s submissions=%u recorded=%u differentPixels=%u/36864\n",reason,shown,unsigned(recorded),different);
                 fprintf(f,"FULL pitch=%u frameDiff=%u/409920 backgroundDiff=%u/36864\n",unsigned(full.pitch),frameDiff,backgroundDiff);
+                fprintf(f,"PRESENT source=%ux%u regDiffMask=%X postSourceChecked=%u postSourceDiff=%u/409920\n",
+                    sourceW,sourceH,regMask,unsigned(postChecked),postDiff);
                 if(haveBackground)saved=exportImage(f,1)&&saved;
                 if(recorded)saved=exportImage(f,2)&&saved;
             }
