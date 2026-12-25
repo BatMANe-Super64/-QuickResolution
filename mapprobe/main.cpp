@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.6. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.7. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -39,6 +39,10 @@ static decltype(&GX2CopySurface) pGX2CopySurface;
 static decltype(&GX2CalcSurfaceSizeAndAlignment) pGX2CalcSurfaceSizeAndAlignment;
 static decltype(&DCInvalidateRange) pDCInvalidateRange;
 static decltype(&DCFlushRange) pDCFlushRange;
+static std::atomic<bool> live{false},visible{false};
+static GX2ColorBuffer preview{};
+static OSTime nextUpdate,lastGood;
+static decltype(&GX2InitColorBufferRegs) initRegs;
 static void setupImage(){
     if(OSDynLoad_Acquire("gx2",&gx)!=0 || OSDynLoad_Acquire("coreinit",&core)!=0)return;
     if(OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2DrawDone",reinterpret_cast<void**>(&pGX2DrawDone))!=0 || !pGX2DrawDone)return;
@@ -47,8 +51,25 @@ static void setupImage(){
     if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCInvalidateRange",reinterpret_cast<void**>(&pDCInvalidateRange))!=0 || !pDCInvalidateRange)return;
     if(OSDynLoad_FindExport(core,OS_DYNLOAD_EXPORT_FUNC,"DCFlushRange",reinterpret_cast<void**>(&pDCFlushRange))!=0 || !pDCFlushRange)return;
     image=static_cast<unsigned char*>(memalign(4096,imageBytes));
+    if(!image||OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2InitColorBufferRegs",reinterpret_cast<void**>(&initRegs))!=0)return;
+    preview={};
+    auto& d=preview.surface;
+    d.dim=GX2_SURFACE_DIM_TEXTURE_2D;d.width=854;d.height=480;d.mipLevels=d.depth=1;
+    d.use=GX2_SURFACE_USE_COLOR_BUFFER;d.format=GX2_SURFACE_FORMAT_UNORM_R10_G10_B10_A2;
+    d.tileMode=GX2_TILE_MODE_LINEAR_ALIGNED;
+    pGX2CalcSurfaceSizeAndAlignment(&d);
+    if(!initRegs||!d.alignment||d.alignment>4096||d.pitch<854||d.pitch>2048||
+       d.tileMode!=GX2_TILE_MODE_LINEAR_ALIGNED||d.imageSize<d.pitch*480*4||d.imageSize>4194304)return;
+    d.image=memalign(4096,d.imageSize);
+    if(!d.image)return;
+    preview.viewNumSlices=1;initRegs(&preview);
+    auto dst=static_cast<unsigned char*>(d.image);
+    for(unsigned i=0;i<d.imageSize;i++)dst[i]=(i%4==3)?192:0;
+    pDCFlushRange(dst,d.imageSize);
 }
 static void releaseImage(){
+    live=false;visible=false;
+    free(preview.surface.image);preview={};
     free(image);image=nullptr;
     if(core){OSDynLoad_Release(core);core={};}
     if(gx){OSDynLoad_Release(gx);gx={};}
@@ -56,7 +77,7 @@ static void releaseImage(){
 static void candidate(const GX2Surface& s){
     if(s.width!=192||s.height!=192||unsigned(s.format)!=0x19||s.pitch!=192||!s.image)return;
     if(lock.test_and_set())return;
-    if(state==tracing && pixels && !done && !found){
+    if(((state==tracing && pixels && !done) || (live && state==idle)) && !found){
         if(s.depth==1 && s.dim==GX2_SURFACE_DIM_TEXTURE_2D && !unsigned(s.aa) &&
            s.imageSize>=imageBytes && s.imageSize<=1024*1024){
             src=s;found=true;sourceFrame=frame;
@@ -88,6 +109,39 @@ static void snapshot(){
     if(!pGX2DrawDone())return;
     pDCInvalidateRange(image,imageBytes);
     resultText="copied";
+}
+// One synchronous readback at most every 200ms. Only reuse a source seen this frame.
+static void refresh(){
+    if(lock.test_and_set())return;
+    if(live && state==idle){
+        const auto now=OSGetTime();
+        if(visible && now-lastGood>OSMillisecondsToTicks(650))visible=false;
+        if(found && now>=nextUpdate){
+            nextUpdate=now+OSMillisecondsToTicks(200);
+            pixels=true;done=false;snapshot();pixels=false;
+            if(resultText[0]=='c'){
+                auto& d=preview.surface;
+                auto out=static_cast<unsigned char*>(d.image);
+                for(unsigned y=0;y<480;y++){
+                    auto row=out+4*(y*d.pitch+187);
+                    for(unsigned x=0;x<480;x++){
+                        auto q=image+4*((y*2/5)*192+x*2/5);
+                        unsigned v=q[0]|(unsigned(q[1])<<8)|(unsigned(q[2])<<16)|(unsigned(q[3])<<24);
+                        unsigned rgb=0xc0000000u;
+                        for(unsigned shift=0;shift<30;shift+=10){
+                            unsigned c=(v>>shift)&1023;
+                            rgb|=(c>255?1023:c*4)<<shift;
+                        }
+                        for(unsigned k=0;k<4;k++)row[x*4+k]=rgb>>(8*k);
+                    }
+                }
+                pDCFlushRange(out,d.imageSize);
+                lastGood=now;visible=true;
+            }else visible=false;
+        }
+        found=false;
+    }
+    lock.clear();
 }
 static bool exportImage(FILE* log){
     if(!pixels)return true;
@@ -193,7 +247,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.6 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.7 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -230,7 +284,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.6");
+WUPS_PLUGIN_VERSION("v0.0.7");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -305,6 +359,7 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
 DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && t)
         {probe::surface(probe::texture,unit,t->surface);if(unit==0)probe::candidate(t->surface);}
+    if(probe::enabled && probe::live && t && unit==0)probe::candidate(t->surface);
     real_GX2SetPixelTexture(t,unit);
 }
 DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h){
@@ -315,10 +370,13 @@ DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h){
 DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2ScanTarget dst){
     if(probe::state.load(std::memory_order_relaxed)==probe::tracing && probe::enabled && b)
         probe::surface(probe::scan,unsigned(dst),b->surface);
+    if(dst==GX2_SCAN_TARGET_DRC && probe::enabled && probe::live && probe::visible && b &&
+       b->surface.width==854 && b->surface.height==480)b=&probe::preview;
     real_GX2CopyColorBufferToScanBuffer(b,dst);
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
+    if(probe::enabled && probe::live)probe::refresh();
     real_GX2SwapScanBuffers();
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error){
@@ -327,7 +385,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
-    constexpr unsigned controls=VPAD_BUTTON_R|capture;
+    constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
     unsigned pressed=0;
     // Inspect every returned sample, newest first. Accept held ZR even if
     // another reader consumed the trigger edge. Latch until release.
@@ -364,6 +422,15 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
+    if(pressed&VPAD_BUTTON_Y){
+        if(!preview.surface.image){note("MapProbe: preview unavailable");return result;}
+        if(lock.test_and_set()){note("MapProbe: retry Y");return result;}
+        visible=false;found=false;nextUpdate=0;live=!live.load();
+        lock.clear();
+        note(live?"Slate: terrain on":"Slate: GamePad restored");
+        return result;
+    }
+    if(live && (pressed&capture)){note("TV + Y first to stop preview");return result;}
     if((pressed&VPAD_BUTTON_X)&&!image){note("MapProbe: image unavailable, use ZR");return result;}
     if(pressed&capture){
         started=OSGetTime();warned=false;phase=0;
