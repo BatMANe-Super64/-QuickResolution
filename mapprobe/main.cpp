@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.31. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.32. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -164,7 +164,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.31 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.32 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -174,7 +174,9 @@ static bool saveTiming(){
     return fclose(f)==0&&ok;
 }
 static bool visual=false;
-static GX2Surface full{},check{};
+static GX2Surface full{},check{},backup{};
+static unsigned preDiff,backups,attempts,restored,restoreRetries;
+static bool nativeBlocked=false;
 static GX2ColorBuffer composed{};
 static decltype(&GX2InitColorBufferRegs) initRegs;
 static decltype(&GX2Invalidate) invalidateGPU;
@@ -199,6 +201,7 @@ static void releaseView(){
     free(tiled);tiled=nullptr;composed={};
     free(background);background=nullptr;
     free(readback);readback=nullptr;
+    free(backup.image);backup={};
     free(full.image);full={};free(check.image);check={};
 }
 static bool initView(){
@@ -208,17 +211,19 @@ static bool initView(){
     unsigned a=full.alignment,n=full.imageSize;
     if(!a||(a&(a-1))||a>65536||full.pitch<854||full.pitch>1024||
        n<full.pitch*480*4||n>2097152)return false;
-    check=full;
+    check=full;backup=full;
+    backup.image=memalign(a<64?64:a,n);
     full.image=memalign(a<64?64:a,n);
     check.image=memalign(a<64?64:a,n);
     background=static_cast<unsigned char*>(memalign(64,imageBytes));
     readback=static_cast<unsigned char*>(memalign(64,imageBytes));
     // Matches the exact native tiled layout guarded by validPad().
     tiled=memalign(2048,1658880);
-    if(!full.image||!check.image||!background||!readback||!tiled){releaseView();return false;}
+    if(!backup.image||!full.image||!check.image||!background||!readback||!tiled){releaseView();return false;}
     return true;
 }
 static void startView(){
+    if(nativeBlocked){reason="native-disabled";return;}
     reason="no-source";
     if(!done||resultText[0]!='c'||writingList())return;
     reason="flat-source";
@@ -230,10 +235,10 @@ static void startView(){
        OSDynLoad_FindExport(gx,OS_DYNLOAD_EXPORT_FUNC,"GX2Invalidate",reinterpret_cast<void**>(&invalidateGPU))!=0||!invalidateGPU)return;
     reason="setup-failed";
     if(!initView())return;
-    abortView=false;until=OSGetTime()+OSMillisecondsToTicks(5000);
+    abortView=false;until=OSGetTime()+OSMillisecondsToTicks(2000);
     reason="timeout";state=viewing;
 }
-// Snapshot once. Only the private tiled image is submitted during the preview.
+// Verify the frozen composition privately before touching a native surface.
 static bool compose(const GX2ColorBuffer& b){
     composed=b;
     composed.surface.image=tiled;
@@ -283,6 +288,46 @@ static bool compose(const GX2ColorBuffer& b){
     reason=frameDiff?"frame-mismatch":"verified";
     return !frameDiff&&!different;
 }
+// Read two independently seeded copies of this submission's original pixels.
+// The TV and pad can share storage, so never reuse a previous frame's backup.
+static void queueRead(const GX2Surface& srcSurface,GX2Surface& dst,unsigned char seed){
+    memset(dst.image,seed,dst.imageSize);
+    pDCFlushRange(dst.image,dst.imageSize);
+    pGX2CopySurface(&srcSurface,0,0,&dst,0,0);
+}
+static unsigned differences(const GX2Surface& expected){
+    auto* a=static_cast<const unsigned char*>(expected.image);
+    auto* c=static_cast<const unsigned char*>(check.image);
+    unsigned count=0;
+    for(unsigned y=0;y<480;y++){
+        unsigned off=4*y*full.pitch;
+        if(memcmp(a+off,c+off,854*4))
+            for(unsigned x=0;x<854;x++)count+=memcmp(a+off+4*x,c+off+4*x,4)!=0;
+    }
+    return count;
+}
+static bool preserve(const GX2Surface& native){
+    queueRead(native,backup,0x47);
+    queueRead(native,check,0xAC);
+    if(!pGX2DrawDone())return false;
+    pDCInvalidateRange(backup.image,backup.imageSize);
+    pDCInvalidateRange(check.image,check.imageSize);
+    if(differences(backup))return false;
+    ++backups;
+    return true;
+}
+static void writeNative(const GX2Surface& from,GX2Surface& dest){
+    pGX2CopySurface(&from,0,0,&dest,0,0);
+    invalidateGPU(static_cast<GX2InvalidateMode>(GX2_INVALIDATE_MODE_COLOR_BUFFER|GX2_INVALIDATE_MODE_TEXTURE),
+                  dest.image,dest.imageSize);
+}
+static bool restore(GX2Surface& dest){
+    writeNative(backup,dest);
+    queueRead(dest,check,0x96);
+    if(!pGX2DrawDone())return false;
+    pDCInvalidateRange(check.image,check.imageSize);
+    return differences(backup)==0;
+}
 template<typename F> static void show(const GX2ColorBuffer* b,F submit){
     if(lock.test_and_set()){abortView=true;submit(b);return;}
     if(state!=viewing){lock.clear();submit(b);return;}
@@ -295,29 +340,40 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
     if(!shown&&(!compose(*b)||abortView||OSGetTime()>=until)){
         state=ready;lock.clear();submit(b);return;
     }
-    if(!shown){
-        // Synchronize only our private color buffer before the first scan copy.
-        invalidateGPU(static_cast<GX2InvalidateMode>(GX2_INVALIDATE_MODE_COLOR_BUFFER|GX2_INVALIDATE_MODE_TEXTURE),
-                      tiled,composed.surface.imageSize);
+    GX2Surface native=b->surface;
+    if(!preserve(native)||abortView||OSGetTime()>=until){
+        reason="backup-or-cancel";state=ready;lock.clear();submit(b);return;
     }
-    submit(&composed);++shown;
-    if(shown==1){
-        // Check the SOURCE again after the scan command. This is not scan-out readback.
-        memset(check.image,0x66,check.imageSize);
-        pDCFlushRange(check.image,check.imageSize);
-        pGX2CopySurface(&composed.surface,0,0,&check,0,0);
-        if(!pGX2DrawDone()){reason="post-sync";state=ready;lock.clear();return;}
+    ++attempts;
+    // After this point every path restores the current native frame.
+    writeNative(full,native);
+    queueRead(native,check,0x66);
+    bool synced=pGX2DrawDone();
+    if(synced){
         pDCInvalidateRange(check.image,check.imageSize);
-        auto* a=static_cast<unsigned char*>(full.image);
-        auto* c=static_cast<unsigned char*>(check.image);
-        for(unsigned y=0;y<480;y++){
-            unsigned off=4*y*full.pitch;
-            if(memcmp(a+off,c+off,854*4))
-                for(unsigned x=0;x<854;x++)postDiff+=memcmp(a+off+4*x,c+off+4*x,4)!=0;
-        }
-        postChecked=true;
-        if(postDiff){reason="post-source-mismatch";state=ready;}
+        preDiff=differences(full);
     }
+    bool sent=synced&&!preDiff&&!abortView;
+    if(sent){
+        submit(b);++shown;
+        // Ordered after the native scan copy and before restoration.
+        queueRead(native,check,0x77);
+        synced=pGX2DrawDone();
+        if(synced){
+            pDCInvalidateRange(check.image,check.imageSize);
+            postDiff=differences(full);postChecked=true;
+        }
+    }
+    bool clean=restore(native);
+    if(!clean){++restoreRetries;clean=restore(native);}
+    if(clean)++restored;
+    if(!sent)submit(b);
+    if(!clean||!synced||!sent||postDiff||restoreRetries){
+        reason=!clean?"restore-failed":!synced?"native-sync":restoreRetries?"restore-retried":
+            !sent?"native-precheck-or-cancel":"native-post-mismatch";
+        if(!clean||!synced||restoreRetries)nativeBlocked=true;
+        state=ready;
+    }else reason="native-verified";
     lock.clear();
 }
 static void releaseImage(){
@@ -414,6 +470,7 @@ static bool begin(unsigned mode,bool want,bool showMap=false){
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
+        preDiff=backups=attempts=restored=restoreRetries=0;
         regMask=postDiff=sourceW=sourceH=0;postChecked=false;
         visual=showMap;haveBackground=false;frameDiff=backgroundDiff=0;recorded=false;shown=different=0;reason="not-started";
         pixels=want;found=done=false;src={};sourceFrame=0;resultText="no-match";
@@ -487,7 +544,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.31 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.32 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -529,7 +586,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.31");
+WUPS_PLUGIN_VERSION("v0.0.32");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -555,11 +612,11 @@ static const char* outputPath=nullptr;
 static std::atomic<int> sdError{0};
 static unsigned checkLog(){
     char marker[96];
-    int n=snprintf(marker,sizeof marker,"START MapProbe 0.0.31 capture=%u tick=%llu\n",serial,(unsigned long long)OSGetTime());
+    int n=snprintf(marker,sizeof marker,"START MapProbe 0.0.32 capture=%u tick=%llu\n",serial,(unsigned long long)OSGetTime());
     unsigned failure=10;
     outputPath=nullptr;
     for(const char* path:{"fs:/vol/external01/map-probe.txt","sd:/map-probe.txt",
-                          "fs:/vol/external01/MAP031.TXT","sd:/MAP031.TXT"}){
+                          "fs:/vol/external01/MAP032.TXT","sd:/MAP032.TXT"}){
         errno=0;
         FILE* f=fopen(path,"a");
         if(!f){if(failure==10)sdError=errno;continue;}
@@ -601,6 +658,8 @@ static int writer(int,const char**){
                 fprintf(f,"FULL pitch=%u frameDiff=%u/409920 backgroundDiff=%u/36864\n",unsigned(full.pitch),frameDiff,backgroundDiff);
                 fprintf(f,"PRESENT source=%ux%u regDiffMask=%X postSourceChecked=%u postSourceDiff=%u/409920\n",
                     sourceW,sourceH,regMask,unsigned(postChecked),postDiff);
+                fprintf(f,"NATIVE preDiff=%u backups=%u writes=%u submissions=%u restored=%u retries=%u blocked=%u\n",
+                    preDiff,backups,attempts,shown,restored,restoreRetries,unsigned(nativeBlocked));
                 ok=fflush(f)==0&&!ferror(f);
             }
             if(ok)ok=report(f,titleID);
@@ -613,8 +672,8 @@ static int writer(int,const char**){
             if(ferror(f))ok=false;
             if(!ok)sdError=errno;
             if(fclose(f)!=0){ok=false;sdError=errno;}
-            message=!ok?14u:!pixels?1u:!saved?(resultText[0]=='c'?6u:4u):
-                    visual&&strstr(outputPath,"MAP031")?7u:visual&&!shown?8u:3u;
+            message=visual&&nativeBlocked?9u:!ok?14u:!pixels?1u:!saved?(resultText[0]=='c'?6u:4u):
+                    visual&&strstr(outputPath,"MAP032")?7u:visual&&!shown?8u:3u;
             state=idle;
         }
         if(stop)break;
@@ -650,6 +709,7 @@ ON_APPLICATION_START(){
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
     setupImage();
     if(!prepare()){note("Slate: GX2 setup failed");finish();return;}
+    nativeBlocked=false;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}else {note("Slate: writer unavailable");finish();}
@@ -751,7 +811,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         snprintf(info,sizeof info,"MapProbe SD %s failed (errno %d)",why[msg-10],sdError.load());
         note(info);
     }else if(msg==6)note("MapProbe: log saved, image write failed");
-    else if(msg==7)note("Slate: saved to MAP031.TXT");
+    else if(msg==7)note("Slate: saved to MAP032.TXT");
+    else if(msg==9)note("Slate: native test disabled, check log");
     else if(msg==8)note("Slate: log saved, preview skipped");
     else if(msg==5)note("Slate: timing saved");
     else if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
@@ -786,7 +847,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         started=OSGetTime();warned=false;phase=0;
         if(!image)note("Slate: image buffer unavailable");
         else if(!begin(choice,true,true))note("Slate: capture busy");
-        else note("Slate 31: checking SD");
+        else note("Slate 32: checking SD");
         return result;
     }
     if(pressed&VPAD_BUTTON_Y){
