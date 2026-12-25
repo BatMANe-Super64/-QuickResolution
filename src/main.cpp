@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v.2.1-exp1");
+WUPS_PLUGIN_VERSION("v.2.1-exp2");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -586,13 +586,15 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
  void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=34){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
-AVMTvResolution gCurrentResolution = kDefaultResolution;
-AVMTvResolution gPendingResolution = kDefaultResolution;
+constexpr uint32_t k480p43 = 0x100u; // Menu only, never passed to AVM.
+uint32_t gCurrentResolution = kDefaultResolution;
+uint32_t gPendingResolution = kDefaultResolution;
 bool gApplyOnMenuClose = false;
 uint64_t gRelaunchTitleId = 0;
 
 constexpr WUPSConfigItemMultipleValues::ValuePair kResolutionOptions[] = {
-    {AVM_TV_RESOLUTION_480P, "480p"},
+    {AVM_TV_RESOLUTION_480P, "480p 16:9"},
+    {k480p43, "480p 4:3"},
     {AVM_TV_RESOLUTION_720P, "720p"},
     {AVM_TV_RESOLUTION_1080I, "1080i (Experimental)"},
     {AVM_TV_RESOLUTION_1080P, "1080p"},
@@ -618,18 +620,34 @@ bool SetResolution(uint32_t value)
         return false;
     }
 
-    const auto resolution = static_cast<AVMTvResolution>(value);
-    if (AVMSetTVScanResolution(resolution) != 0)
-    {
+    AVMTvResolution oldRes{};
+    AVMTvAspectRatio oldAspect{};
+    if (AVMReadSystemVideoResConfig(&oldRes) != 0 ||
+        AVMReadSystemAspectRatioConfig(&oldAspect) != 0) return false;
+    const auto resolution = value == k480p43 ? AVM_TV_RESOLUTION_480P : static_cast<AVMTvResolution>(value);
+    const auto aspect = value == k480p43 ? AVM_TV_ASPECT_RATIO_4_3 : AVM_TV_ASPECT_RATIO_16_9;
+    // Return to wide before leaving SD. Enter SD before requesting 4:3.
+    auto setLive = [](AVMTvResolution res, AVMTvAspectRatio ratio) {
+        if (ratio == AVM_TV_ASPECT_RATIO_16_9 && !AVMSetTVAspectRatio(ratio)) return false;
+        return AVMSetTVScanResolution(res) == 0 &&
+               (ratio == AVM_TV_ASPECT_RATIO_16_9 || AVMSetTVAspectRatio(ratio));
+    };
+    AVMTvResolution savedRes{};
+    AVMTvAspectRatio savedAspect{};
+    if (!setLive(resolution, aspect)) {
+        setLive(oldRes, oldAspect);
         return false;
     }
-
-    if (AVMWriteSystemVideoResConfig(resolution) != 0)
-    {
+    if (AVMWriteSystemVideoResConfig(resolution) != 0 ||
+        (oldAspect != aspect && AVMWriteSystemAspectRatioConfig(aspect) != 0) ||
+        AVMReadSystemVideoResConfig(&savedRes) != 0 || savedRes != resolution ||
+        AVMReadSystemAspectRatioConfig(&savedAspect) != 0 || savedAspect != aspect) {
+        setLive(oldRes, oldAspect);
+        AVMWriteSystemVideoResConfig(oldRes);
+        AVMWriteSystemAspectRatioConfig(oldAspect);
         return false;
     }
-
-    gCurrentResolution = resolution;
+    gCurrentResolution = value;
     return true;
 }
 
@@ -639,7 +657,7 @@ void OnResolutionChanged(ConfigItemMultipleValues* item, uint32_t newValue)
     (void)item;
     if (IsSupportedResolution(newValue))
     {
-        gPendingResolution = static_cast<AVMTvResolution>(newValue);
+        gPendingResolution = newValue;
     }
 }
 
@@ -830,11 +848,14 @@ INITIALIZE_PLUGIN()
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
         IsSupportedResolution(static_cast<uint32_t>(configuredResolution)))
     {
-        gCurrentResolution = configuredResolution;
+        AVMTvAspectRatio aspect{};
+        gCurrentResolution = configuredResolution == AVM_TV_RESOLUTION_480P &&
+            AVMReadSystemAspectRatioConfig(&aspect) == 0 && aspect == AVM_TV_ASPECT_RATIO_4_3
+            ? k480p43 : static_cast<uint32_t>(configuredResolution);
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.1-exp1"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.1-exp2"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
