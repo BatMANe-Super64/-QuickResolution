@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.33. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.34. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -164,7 +164,7 @@ static bool saveTiming(){
     FILE* f=fopen("fs:/vol/external01/map-timing.txt","a");
     if(!f)f=fopen("sd:/map-timing.txt","a");
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.33 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.34 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -306,6 +306,70 @@ static unsigned differences(const GX2Surface& expected){
     }
     return count;
 }
+// Two bits per visible pixel, independent of the tiled pitch.
+static unsigned char changes[854*480/4];
+struct Delta {
+    unsigned inside=0,outside=0,alphaIn=0,alphaOut=0,original=0;
+    unsigned left=854,top=480,right=0,bottom=0;
+};
+static Delta delta;
+static bool inMap(unsigned x,unsigned y){return x>=328&&x<520&&y>=144&&y<336;}
+static void measurePost(){
+    memset(changes,0,sizeof changes);
+    auto* expected=static_cast<const unsigned char*>(full.image);
+    auto* actual=static_cast<const unsigned char*>(check.image);
+    auto* prior=static_cast<const unsigned char*>(backup.image);
+    for(unsigned y=0;y<480;y++){
+        unsigned offset=y*full.pitch*4;
+        if(!memcmp(expected+offset,actual+offset,854*4))continue;
+        for(unsigned x=0;x<854;x++){
+            unsigned i=offset+x*4;
+            const auto* p=expected+i;
+            const auto* q=actual+i;
+            if(!memcmp(p,q,4))continue;
+            bool inside=inMap(x,y);
+            bool alpha=!memcmp(p,q,3)&&!((p[3]^q[3])&63);
+            if(inside){
+                ++delta.inside;delta.alphaIn+=alpha;
+                delta.original+=memcmp(prior+i,q,4)==0;
+            }else{++delta.outside;delta.alphaOut+=alpha;}
+            if(x<delta.left)delta.left=x;
+            if(x>delta.right)delta.right=x;
+            if(y<delta.top)delta.top=y;
+            if(y>delta.bottom)delta.bottom=y;
+            unsigned n=y*854+x;
+            changes[n/4]|=(alpha?2u:1u)<<(2*(n%4));
+        }
+    }
+    postDiff=delta.inside+delta.outside;
+    postChecked=true;
+}
+static bool exportDelta(FILE* log){
+    char stem[96],path[144];
+    snprintf(stem,sizeof stem,"map-diff-%u-%llu.bmp",serial,(unsigned long long)OSGetTime());
+    snprintf(path,sizeof path,"fs:/vol/external01/%s",stem);
+    FILE* out=fopen(path,"wb");
+    if(!out){snprintf(path,sizeof path,"sd:/%s",stem);out=fopen(path,"wb");}
+    constexpr unsigned stride=(854*3+3)&~3u;
+    unsigned char header[54]={'B','M'};
+    auto le=[&](unsigned i,unsigned v){for(unsigned j=0;j<4;j++)header[i+j]=v>>(8*j);};
+    le(2,54+stride*480);le(10,54);le(14,40);le(18,854);le(22,480);le(26,1|(24u<<16));le(34,stride*480);
+    bool ok=out&&fwrite(header,1,54,out)==54;
+    unsigned char row[stride]={};
+    for(int y=479;ok&&y>=0;--y){
+        for(unsigned x=0;x<854;x++){
+            unsigned n=y*854+x;
+            unsigned code=(changes[n/4]>>(2*(n%4)))&3;
+            unsigned rgb=code==2?0xFFD441:code==1?(inMap(x,y)?0xFF4060:0x29D9FF):
+                         inMap(x,y)?0x293544:0x090E16;
+            for(unsigned j=0;j<3;j++)row[x*3+j]=rgb>>(8*j);
+        }
+        ok=fwrite(row,1,stride,out)==stride;
+    }
+    if(out&&fclose(out))ok=false;
+    fprintf(log,"DIFF file=%s saved=%u red=mapRGB cyan=outsideRGB yellow=alphaOnly\n",stem,unsigned(ok));
+    return ok;
+}
 static bool preserve(const GX2Surface& native){
     queueRead(native,backup,0x47);
     queueRead(native,check,0xAC);
@@ -361,7 +425,7 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
         synced=pGX2DrawDone();
         if(synced){
             pDCInvalidateRange(check.image,check.imageSize);
-            postDiff=differences(full);postChecked=true;
+            measurePost();
         }
     }
     bool clean=restore(native);
@@ -373,7 +437,7 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
             !sent?"native-precheck-or-cancel":"native-post-mismatch";
         if(!clean||!synced||restoreRetries)nativeBlocked=true;
         state=visual?summary:ready;
-    }else reason="native-verified";
+    }else {reason="native-verified";state=summary;}
     lock.clear();
 }
 static void releaseImage(){
@@ -470,6 +534,7 @@ static bool begin(unsigned mode,bool want,bool showMap=false){
     bool ok=state.load()==idle;
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
+        delta={};
         preDiff=backups=attempts=restored=restoreRetries=0;
         regMask=postDiff=sourceW=sourceH=0;postChecked=false;
         visual=showMap;haveBackground=false;frameDiff=backgroundDiff=0;recorded=false;shown=different=0;reason="not-started";
@@ -544,7 +609,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.33 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.34 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -586,7 +651,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.33");
+WUPS_PLUGIN_VERSION("v0.0.34");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -628,10 +693,17 @@ static int writer(int,const char**){
                     sourceW,sourceH,regMask,unsigned(postChecked),postDiff);
                 fprintf(f,"NATIVE preDiff=%u backups=%u writes=%u submissions=%u restored=%u retries=%u blocked=%u\n",
                     preDiff,backups,attempts,shown,restored,restoreRetries,unsigned(nativeBlocked));
+                if(postChecked){
+                    fprintf(f,"DELTA inside=%u outside=%u alphaOnlyInside=%u alphaOnlyOutside=%u insideBackToOriginal=%u",
+                        delta.inside,delta.outside,delta.alphaIn,delta.alphaOut,delta.original);
+                    if(postDiff)fprintf(f," boundsInclusive=%u,%u,%u,%u",delta.left,delta.top,delta.right,delta.bottom);
+                    fprintf(f,"\n");
+                }
                 ok=fflush(f)==0&&!ferror(f);
             }
             if(ok)ok=report(f,titleID);
-            bool saved=ok&&exportImage(f);
+            bool saved=ok&&(!visual||!postChecked||exportDelta(f));
+            if(ok)saved=exportImage(f)&&saved;
             if(ok&&visual){
                 if(haveBackground)saved=exportImage(f,1)&&saved;
                 if(recorded)saved=exportImage(f,2)&&saved;
@@ -776,10 +848,12 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(lock.test_and_set())return result;
         if(state!=summary){lock.clear();return result;}
         char info[180];
-        if(!attempts){
-            snprintf(info,sizeof info,"Slate 33: %s | %s | %ux%u",reason,resultText,sourceW,sourceH);
+        if(postChecked){
+            snprintf(info,sizeof info,"Slate 34: map %u | outside %u | restored %u/%u%s",delta.inside,delta.outside,restored,attempts,nativeBlocked?" | BLOCKED":"");
+        }else if(!attempts){
+            snprintf(info,sizeof info,"Slate 34: %s | %s | %ux%u",reason,resultText,sourceW,sourceH);
         }else{
-            snprintf(info,sizeof info,"Slate 33: %s | sent %u | restored %u/%u | pre %u post %s%u | regs %X",
+            snprintf(info,sizeof info,"Slate 34: %s | sent %u | restored %u/%u | pre %u post %s%u | regs %X",
                      reason,shown,restored,attempts,preDiff,postChecked?"":"unchecked ",postDiff,regMask);
         }
         pendingExport=true;
@@ -830,7 +904,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     // Optional explicit export. The visual test never waits on SD.
     if(pendingExport&&(pressed&VPAD_BUTTON_A)){
         started=OSGetTime();warned=false;phase=0;
-        pendingExport=false;state=ready;note("Slate 33: exporting to SD");
+        pendingExport=false;state=ready;note("Slate 34: exporting to SD");
         return result;
     }
     if(pressed&(capture|VPAD_BUTTON_B|VPAD_BUTTON_Y))pendingExport=false;
@@ -838,7 +912,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         started=OSGetTime();warned=false;phase=0;
         if(!image)note("Slate: image buffer unavailable");
         else if(!begin(choice,true,true))note("Slate: capture busy");
-        else note("Slate 33: capture armed");
+        else note("Slate 34: capture armed");
         return result;
     }
     if(pressed&VPAD_BUTTON_Y){
