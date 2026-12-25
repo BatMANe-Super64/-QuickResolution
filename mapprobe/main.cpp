@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.23. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.24. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -113,7 +113,46 @@ static GX2Surface terrain{},under{};
 static std::atomic<unsigned> run{0},statusLog{0},hits{0},pads{0},placed{0},lists{0},mismatch{0};
 static std::atomic_flag gpuLock=ATOMIC_FLAG_INIT;
 static OSTime expires;
-static bool fresh=false;
+static bool fresh=false,retained=false;
+static std::atomic<unsigned> stageID{0},nextID{1},repeats{0},mask{0};
+static unsigned beforeHash,afterHash,variation;
+static void snapshot();
+static void candidate(const GX2Surface&);
+static unsigned keyBit(const void* key){
+    uintptr_t a=reinterpret_cast<uintptr_t>(key);
+    return 1u<<(((a>>6)^(a>>12)^(a>>18))&31);
+}
+static unsigned digest(){
+    unsigned h=2166136261u;
+    for(unsigned i=0;i<imageBytes;i++)h=(h^image[i])*16777619u;
+    return h;
+}
+static bool uploadStill(bool chart){
+    if(chart){
+        linear={};linear.dim=GX2_SURFACE_DIM_TEXTURE_2D;
+        linear.width=linear.height=192;linear.depth=linear.mipLevels=1;
+        linear.format=terrain.format;linear.use=GX2_SURFACE_USE_TEXTURE;
+        linear.tileMode=GX2_TILE_MODE_LINEAR_SPECIAL;
+        pGX2CalcSurfaceSizeAndAlignment(&linear);
+        if(linear.pitch!=192||linear.imageSize!=imageBytes||!linear.alignment||
+           reinterpret_cast<uintptr_t>(image)%linear.alignment)return false;
+        linear.image=image;
+        for(unsigned y=0;y<192;y++)for(unsigned x=0;x<192;x++){
+            unsigned v=(((x/24)^(y/24))&1)?0xffffffffu:0xc0000000u;
+            for(unsigned k=0;k<4;k++)image[4*(y*192+x)+k]=v>>(8*k);
+        }
+    }
+    beforeHash=digest();
+    for(unsigned i=4;i<imageBytes;i+=4)variation+=memcmp(image,image+i,4)!=0;
+    pDCFlushRange(image,imageBytes);
+    pGX2CopySurface(&linear,0,0,&terrain,0,0);
+    if(!pGX2DrawDone())return false;
+    memset(image,0,imageBytes);pDCFlushRange(image,imageBytes);
+    pGX2CopySurface(&terrain,0,0,&linear,0,0);
+    if(!pGX2DrawDone())return false;
+    pDCInvalidateRange(image,imageBytes);afterHash=digest();
+    return beforeHash==afterHash && variation>0;
+}
 static decltype(&GX2GetCurrentDisplayList) currentList;
 struct PendingList {const void* key; unsigned bytes; unsigned epoch; GX2Surface tex;};
 static PendingList pending[12]{};
@@ -121,7 +160,7 @@ static unsigned epoch=0,roundRobin=0;
 static std::atomic<unsigned> tagged{0},closed{0},called{0},direct{0},embedded{0},matched{0},nested{0},bad{0},drcRecording{0},lost{0},unknown{0};
 static void resetLists(){
     for(auto& p:pending)p.key=nullptr;
-    epoch=0;roundRobin=0;tagged=0;closed=0;called=0;direct=0;embedded=0;matched=0;nested=0;bad=0;drcRecording=0;lost=0;unknown=0;
+    epoch=0;roundRobin=0;mask=0;tagged=0;closed=0;called=0;direct=0;embedded=0;matched=0;nested=0;bad=0;drcRecording=0;lost=0;unknown=0;
 }
 static PendingList* lookup(const void* key){
     if(key)for(auto& p:pending)if(p.key==key)return &p;
@@ -132,10 +171,10 @@ static bool tag(const GX2Surface& t){
     if(!currentList(&ptr,&bytes)||!ptr){++unknown;return false;}
     auto* p=lookup(ptr);
     if(!p)p=&pending[roundRobin++%12];
-    *p={ptr,0,epoch,t};++tagged;return true;
+    *p={ptr,0,epoch,t};mask.fetch_or(keyBit(ptr));++tagged;return true;
 }
 static void listEdge(const void* k,unsigned bytes,bool end){
-    if(run!=2)return;
+    if(run!=2||stageID!=3||!(mask.load()&keyBit(k)))return;
     if(gpuLock.test_and_set()){++lost;return;}
     if(auto* p=lookup(k)){
         if(end&&bytes){p->bytes=bytes;++closed;}
@@ -152,7 +191,7 @@ static bool mappedTexture(const GX2Surface& s){
 // An exact completed list is consumed once. Append the copy only after
 // the outermost submission; queue order provides the GPU dependency.
 static void submitted(const void* key,unsigned bytes,unsigned kind){
-    if(run!=2)return;
+    if(run!=2||stageID!=3||!(mask.load()&keyBit(key)))return;
     if(kind==0)++called;else if(kind==1)++direct;else ++embedded;
     if(gpuLock.test_and_set()){++lost;return;}
     auto* p=lookup(key);
@@ -199,12 +238,13 @@ static bool validPad(const GX2ColorBuffer& b){
       b.viewNumSlices==1&&!b.viewMip&&!b.viewFirstSlice;
 }
 static void terrainBind(const GX2Surface& s){
-    if(run!=2||s.width!=192||s.height!=192||unsigned(s.format)!=0x19||
+    if(run!=2||stageID==1||s.width!=192||s.height!=192||unsigned(s.format)!=0x19||
        s.pitch!=192||s.depth!=1||unsigned(s.aa)||!s.image||unsigned(s.tileMode)!=4||
        s.imageSize<147456||s.dim!=GX2_SURFACE_DIM_TEXTURE_2D)return;
     if(gpuLock.test_and_set())return;
     if(run==2&&!fresh&&OSGetTime()<expires){
-        if(writingList()){++lists;tag(s);}
+        if(stageID==2){if(!retained&&!found){src=s;found=true;}}
+        else if(writingList()){++lists;tag(s);}
         else {pGX2CopySurface(&s,0,0,&terrain,0,0);fresh=true;++hits;}
     }
     gpuLock.clear();
@@ -213,11 +253,12 @@ template<typename F> static void present(const GX2ColorBuffer& b,F submit){
     if(run!=2||gpuLock.test_and_set()){submit();return;}
     ++pads;
     bool recording=writingList();if(recording)++drcRecording;
-    if(run!=2||!fresh||OSGetTime()>=expires||!validPad(b)||recording){
+    if(run!=2||(!fresh&&!retained)||OSGetTime()>=expires||!validPad(b)||recording){
         if(!validPad(b))++mismatch;
         fresh=false;gpuLock.clear();submit();return;
     }
-    fresh=false;
+    if(!fresh)++repeats;
+    retained=true;fresh=false;
     GX2Surface dest=b.surface;
     GX2Rect area{328,144,520,336},square{0,0,192,192};
     GX2Point zero{0,0},pos{328,144};
@@ -231,12 +272,24 @@ static void tickTest(){
     if(!run||gpuLock.test_and_set())return;
     ++epoch;
     if(run==1){
-        resetLists();
+        resetLists();stageID=nextID.load();nextID=stageID%3+1;retained=false;repeats=0;
+        beforeHash=afterHash=variation=0;found=done=pixels=false;
         fresh=false;hits=0;pads=0;placed=0;lists=0;mismatch=0;
-        if(prepare()){expires=OSGetTime()+OSMillisecondsToTicks(5000);run=2;}
-        else {run=0;statusLog=2;}
-    }else if(run==3||OSGetTime()>=expires){
-        fresh=false;run=0;statusLog=1;
+        if(prepare()&&!writingList()){
+            bool ok=stageID!=1||uploadStill(true);
+            if(ok){if(stageID==1){fresh=true;++hits;}expires=OSGetTime()+OSMillisecondsToTicks(6000);run=2;}
+            else {run=4;statusLog=3;}
+        }else {run=4;statusLog=2;}
+    }else if(run==4){gpuLock.clear();return;}
+    else if(run==3||OSGetTime()>=expires){
+        fresh=found=pixels=false;run=4;statusLog=1;
+    }else if(stageID==2 && found && !retained && !fresh){
+        if(writingList()){found=false;++lists;}
+        else {
+            pixels=true;done=false;snapshot();pixels=false;
+            if(resultText[0]=='c' && uploadStill(false)){fresh=true;++hits;}
+            else {run=4;statusLog=3;}
+        }
     }
     gpuLock.clear();
 }
@@ -398,7 +451,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.23 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.24 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -442,7 +495,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.23");
+WUPS_PLUGIN_VERSION("v0.0.24");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -485,7 +538,7 @@ static unsigned saveDrawTrace(){
     unsigned draws=0;
     bool header=false,bind=false,finished=false;
     while(fgets(line,sizeof line,f)){
-        if(strstr(line,"BEGIN MapProbe 0.0.23 ")==line)header=true;
+        if(strstr(line,"BEGIN MapProbe 0.0.24 ")==line)header=true;
         if(strstr(line,"BIND ")==line)bind=true;
         if(strstr(line,"DRAW ")==line)++draws;
         finished=strcmp(line,end)==0;
@@ -501,10 +554,12 @@ static int writer(int,const char**){
         if(event){
             FILE* f=fopen("fs:/vol/external01/map-rect.txt","a");
             if(!f)f=fopen("sd:/map-rect.txt","a");
-            bool ok=f && fprintf(f,"RECT v0.0.23 status=%u terrain=%u drc=%u placed=%u listSkip=%u mismatch=%u\n",event,hits.load(),pads.load(),placed.load(),lists.load(),mismatch.load())>0;
+            bool ok=f && fprintf(f,"RECT v0.0.24 status=%u terrain=%u drc=%u placed=%u listSkip=%u mismatch=%u\n",event,hits.load(),pads.load(),placed.load(),lists.load(),mismatch.load())>0;
             if(ok)ok=fprintf(f,"LIST tagged=%u ended=%u calls=%u direct=%u copied=%u matched=%u nested=%u rejected=%u drcRecording=%u lockDrops=%u unknown=%u\n",tagged.load(),closed.load(),called.load(),direct.load(),embedded.load(),matched.load(),nested.load(),bad.load(),drcRecording.load(),lost.load(),unknown.load())>0;
+            if(ok)ok=fprintf(f,"STAGE id=%u reused=%u before=%08X after=%08X varied=%u\n",stageID.load(),repeats.load(),beforeHash,afterHash,variation)>0;
             if(f && fclose(f))ok=false;
-            message=!ok?13u:event==2?12u:placed?10u:11u;
+            message=!ok?13u:event==2?12u:event==3?14u:placed?10u:11u;
+            run=0;
         }
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
@@ -552,7 +607,7 @@ ON_APPLICATION_START(){
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
     setupImage();
-    run=0;statusLog=0;gpuLock.clear();announce=true;
+    run=0;nextID=1;statusLog=0;gpuLock.clear();announce=true;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning){OSResumeThread(&thread);enabled=true;}else finish();
@@ -639,14 +694,14 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
 }
 DECL_FUNCTION(void,GX2SwapScanBuffers){
     if(probe::enabled && (probe::state==probe::armed||probe::state==probe::tracing))probe::boundary();
-    if(probe::enabled && probe::run)probe::tickTest();
+    if(probe::enabled && probe::run && probe::run!=4)probe::tickTest();
     real_GX2SwapScanBuffers();
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error){
     int32_t result=real_VPADRead(chan,buffers,count,error);
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
-    if(announce){announce=false;note("MapProbe 0.0.23 | TV + Y: rectangle");}
+    if(announce){announce=false;note("MapProbe 0.0.24 | TV + Y: rectangle");}
     const auto pad=buffers[0];
     constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
     constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_Y|capture;
@@ -666,9 +721,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         consumed&=pad.hold;
     }
     if((pressed&VPAD_BUTTON_Y)&&state!=idle){note("Slate: capture busy, retry TV + Y");}
-    if(run && (pad.trigger&VPAD_BUTTON_HOME))run=3;
+    if(run==2 && (pad.trigger&VPAD_BUTTON_HOME))run=3;
     unsigned msg=message.exchange(0);
-    if(msg>=10)note(msg==10?"Slate: rectangle submitted":msg==11?"Slate: no matching pass":msg==12?"Slate: GPU setup failed":"Slate: log failed");
+    if(msg>=10)note(msg==14?"Slate: pixel check failed":msg==10?"Slate: rectangle submitted":msg==11?"Slate: no matching pass":msg==12?"Slate: GPU setup failed":"Slate: log failed");
     else if(msg>=5)note(msg==5?"Trace: SD open failed":msg==6?"Trace: readback failed":msg==7?"Trace: zero rows":msg==8?"map-draw: read OK":"map-draw: read OK, sync failed");
     else if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
     if(state==armed||state==tracing){
@@ -690,9 +745,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
-    if(run){if(pressed&VPAD_BUTTON_Y)run=3;return result;}
+    if(run){if(run==2&&(pressed&VPAD_BUTTON_Y))run=3;return result;}
     if((pressed&VPAD_BUTTON_Y)&&!(pad.hold&VPAD_BUTTON_R)){
-        run=1;note("Slate: rectangle 5s");return result;
+        unsigned id=nextID.load();run=1;note(id==1?"1 Checker 6s":id==2?"2 Frozen terrain 6s":"3 Live terrain 6s");return result;
     }
     if((pressed&VPAD_BUTTON_Y)||(choice==9&&(pressed&capture))){
         bool attempt=false;
