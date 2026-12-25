@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.3. GX2 and candidate map metadata, never pixel contents.
+// Super64 MapProbe v0.0.4. GX2 and candidate map metadata, never pixel contents.
 #include <coreinit/memorymap.h>
 #include <atomic>
 #include <cstdint>
@@ -90,7 +90,7 @@ static void observe(Key k){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.3 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.4 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -127,7 +127,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.3");
+WUPS_PLUGIN_VERSION("v0.0.4");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -137,6 +137,8 @@ static std::atomic<bool> enabled{false},stop{false};
 static std::atomic<unsigned> message{0};
 static unsigned choice,titleID,consumed;
 static OSTime started;
+static bool warned;
+static std::atomic<unsigned> phase{0};
 static bool workerRunning,notifyReady;
 alignas(64) static OSThread thread;
 alignas(64) static unsigned char stack[32768];
@@ -151,9 +153,12 @@ static int writer(int,const char**){
     do {
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
+            phase=1;
             FILE *f=fopen("fs:/vol/external01/map-probe.txt","a");
             if(!f)f=fopen("sd:/map-probe.txt","a");
+            phase=2;
             bool ok=report(f,titleID);
+            phase=3;
             if(f && fclose(f)!=0)ok=false;
             message=ok?1u:2u;
             state=idle;
@@ -215,8 +220,17 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     using namespace probe;
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     const auto pad=buffers[0];
-    constexpr unsigned controls=VPAD_BUTTON_R|VPAD_BUTTON_ZR;
-    if(pad.hold&VPAD_BUTTON_TV)consumed|=pad.trigger&controls;
+    constexpr unsigned capture=VPAD_BUTTON_ZR|VPAD_BUTTON_X;
+    constexpr unsigned controls=VPAD_BUTTON_R|capture;
+    unsigned pressed=0;
+    // Inspect every returned sample, newest first. Accept held ZR even if
+    // another reader consumed the trigger edge. Latch until release.
+    for(uint32_t i=0;i<count && i<uint32_t(result);++i){
+        const auto &p=buffers[i];
+        if(p.hold&VPAD_BUTTON_TV)
+            pressed|=((p.trigger&controls)|(p.hold&capture))&~consumed;
+    }
+    consumed|=pressed;
     if(consumed){
         for(uint32_t i=0;i<count && i<uint32_t(result);i++){
             buffers[i].hold&=~consumed;buffers[i].trigger&=~consumed;buffers[i].release&=~consumed;
@@ -227,19 +241,28 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(msg)note(msg==1?"MapProbe: saved":"MapProbe: SD write failed");
     if(state==armed||state==tracing){
         if(OSGetTime()-started>OSMillisecondsToTicks(3000) && !lock.test_and_set()){
-            bool cancel=state==armed||state==tracing;
+            bool waiting=state==armed;
+            bool cancel=waiting||state==tracing;
             if(cancel)state=idle;
             lock.clear();
-            if(cancel)note("MapProbe: no complete GX2 capture");
+            if(cancel)note(waiting?"MapProbe: no GX2 swap":"MapProbe: fewer than 4 frames");
         }
         return result;
     }
-    if(state!=idle)return result;
-
-    if(pad.hold&VPAD_BUTTON_TV){
-        if(pad.trigger&VPAD_BUTTON_R){choice=(choice+1)%9;note(labels[choice]);}
-        else if(pad.trigger&VPAD_BUTTON_ZR){started=OSGetTime();begin(choice);}
+    unsigned stage=state.load();
+    if(stage!=idle){
+        if(!warned && OSGetTime()-started>OSMillisecondsToTicks(3000)){
+            warned=true;
+            unsigned p=phase.load();
+            note(stage==ready?"MapProbe: waiting for worker":p==1?"MapProbe: opening SD file":p==2?"MapProbe: writing log":"MapProbe: closing file");
+        }
+        return result;
     }
+    if(pressed&capture){
+        started=OSGetTime();warned=false;phase=0;
+        if(begin(choice))note(pressed&VPAD_BUTTON_ZR?"MapProbe: ZR armed":"MapProbe: X armed");
+        else note("MapProbe: busy, retry");
+    } else if(pressed&VPAD_BUTTON_R){choice=(choice+1)%9;note(labels[choice]);}
     return result;
 }
 WUPS_MUST_REPLACE(GX2SetColorBuffer,WUPS_LOADER_LIBRARY_GX2,GX2SetColorBuffer);
