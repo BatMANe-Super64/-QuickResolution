@@ -68,10 +68,10 @@ static std::atomic<unsigned> testMode{0},outputHash{0},sourceHash{0};
 static const char* tests[]={"Chart","RGB10 clears","RGBA8 clears","BOTW DRC copy","Frozen terrain","Live terrain"};
 static decltype(&GX2ClearColor) clearColour;
 static GX2ColorBuffer rgba{};
-static std::atomic<unsigned> stepIndex{0},samples[6]{},differences[6]{},mirrorReady{0};
+static std::atomic<unsigned> stepIndex{0},solidPixels[6]{},differences[6]{},mirrorReady{0};
 static void restartTest(){
     stepIndex=0;mirrorReady=0;
-    for(unsigned i=0;i<6;i++){samples[i]=0;differences[i]=0;}
+    for(unsigned i=0;i<6;i++){solidPixels[i]=0;differences[i]=0;}
 }
 static OSTime feedbackAt,deadline;
 static std::atomic<unsigned> checkState{0}; // 1 pending, 2 verified offscreen, 3 approved, 4 failed
@@ -243,7 +243,7 @@ static bool sampleOutput(GX2Surface& d,unsigned index){
     };
     unsigned center=get(427,240),diff=0;
     for(unsigned y=8;y<480;y+=16)for(unsigned x=8;x<854;x+=16)diff+=get(x,y)!=center;
-    samples[index]=center;differences[index]=diff;
+    solidPixels[index]=center;differences[index]=diff;
     readHash=fingerprint(p,linearOut.imageSize);++copies;return true;
 }
 static void refresh(){
@@ -553,7 +553,7 @@ static int writer(int,const char**){
                     swaps.load(),drcCalls.load(),tvCalls.load(),paired.load(),shared.load(),skips.load(),regDiff.load());
                 if(event==5)fprintf(log,"SETUP reason=%s alignment=%u\n",reason,preview.surface.alignment);
                 fprintf(log,"SOLID mode=%u count=%u clear=%u rgba=%u packed=",testMode.load()+1,stepIndex.load(),unsigned(clearColour!=nullptr),unsigned(rgba.surface.image!=nullptr));
-                for(unsigned i=0;i<6;i++)fprintf(log," %08X/%u",samples[i].load(),differences[i].load());
+                for(unsigned i=0;i<6;i++)fprintf(log," %08X/%u",solidPixels[i].load(),differences[i].load());
                 fprintf(log,"\n");
                 trace.log(log);
                 fclose(log);
