@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v.2.0");
+WUPS_PLUGIN_VERSION("v2.0.1-aspect-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -553,6 +553,18 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=10) {
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 AVMTvResolution gCurrentResolution = kDefaultResolution;
 AVMTvResolution gPendingResolution = kDefaultResolution;
+AVMTvAspectRatio gPendingAspect = AVM_TV_ASPECT_RATIO_16_9;
+bool gAspectStaged = false;
+constexpr WUPSConfigItemMultipleValues::ValuePair kAspectOptions[] = {
+    {AVM_TV_ASPECT_RATIO_16_9, "16:9"},
+    {AVM_TV_ASPECT_RATIO_4_3, "4:3 (Experimental)"},
+};
+void OnAspectChanged(ConfigItemMultipleValues*, uint32_t value) {
+    if (value == AVM_TV_ASPECT_RATIO_4_3 || value == AVM_TV_ASPECT_RATIO_16_9) {
+        gPendingAspect = static_cast<AVMTvAspectRatio>(value);
+        gAspectStaged = true;
+    }
+}
 bool gApplyOnMenuClose = false;
 uint64_t gRelaunchTitleId = 0;
 
@@ -714,9 +726,15 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
             std::span<const WUPSConfigItemMultipleValues::ValuePair>(kResolutionOptions),
             OnResolutionChanged));
 
+        if (!gAspectStaged) AVMGetTVAspectRatio(&gPendingAspect);
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+            std::optional<const std::string>("aspect"), "TV Aspect Ratio (experimental, staged)",
+            static_cast<uint32_t>(AVM_TV_ASPECT_RATIO_16_9), static_cast<uint32_t>(gPendingAspect),
+            std::span<const WUPSConfigItemMultipleValues::ValuePair>(kAspectOptions), OnAspectChanged));
+
         root.add(WUPSConfigItemBoolean::Create(
             std::optional<const std::string>("apply_relaunch"),
-            "Apply Resolution & Restart Game",
+            "Apply Display Settings & Restart Game",
             false,
             false,
             OnApplyAndRelaunchToggled));
@@ -774,6 +792,19 @@ void ConfigMenuClosedCallback()
         return;
     }
 
+    if (gAspectStaged) {
+        AVMTvAspectRatio previous = AVM_TV_ASPECT_RATIO_16_9;
+        AVMGetTVAspectRatio(&previous);
+        AVMTvAspectRatio actual = previous;
+        if (!AVMSetTVAspectRatio(gPendingAspect) || !AVMGetTVAspectRatio(&actual) || actual != gPendingAspect || AVMWriteSystemAspectRatioConfig(gPendingAspect) != 0) {
+            AVMSetTVAspectRatio(previous);
+            exitRequested=false;
+            filterStatus="Aspect ratio rejected (AVM); resolution may have changed";
+            return;
+        }
+        gAspectStaged=false;
+    }
+
     if (titleId != 0)
     {
         SYSLaunchTitle(titleId);
@@ -797,7 +828,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v.2.0"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.0.1 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
