@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.50
+# Native Map Probe v0.0.51
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -17,3 +17,7 @@ No GX2CopySurface, GX2DrawDone, buffer writes, game instruction patches, or per-
 - [Cemu screen names](https://github.com/cemu-project/cemu_graphic_packs/blob/master/src/BreathOfTheWild/Graphics/patch_GUIScreens.asm)
 - [WiiXLaunch v208 map pane notes](https://github.com/BladesawStudios/wiixlaunch-botw/blob/main/include/wiixlaunch/botw/gui/map_layer.hpp)
 - [WiiXLaunch v208 symbol records](https://github.com/BladesawStudios/wiixlaunch-botw/blob/main/data/symbols-wiiu-v208.csv)
+
+## v0.0.51
+
+The v0.0.50 log did not distinguish unreadable instructions from a failed effective-to-physical translation. This build logs those separately, tests a known plugin data word, and uses the effective-address readability check on aligned words. It records a bounded histogram of map-candidate, TV, and DRC caller return addresses. The original signatures must still both match before the UI globals are dereferenced. A return address may belong to a shared wrapper/trampoline rather than the game. No native game function is patched or called.

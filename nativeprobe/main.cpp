@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.50. Observational only.
+// Super64 Native Map Probe v0.0.51. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -22,7 +22,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("Read-only BOTW v208 UI and output routing diagnostic");
-WUPS_PLUGIN_VERSION("v0.0.50");
+WUPS_PLUGIN_VERSION("v0.0.51");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -60,6 +60,12 @@ static Row rows[maxRows]{}, current{};
 static Surface lastTarget{};
 static unsigned used=0, switchWord=0, creationWord=0;
 static bool verified=false;
+struct AddressCheck { uintptr_t address; unsigned validStart,validEnd,physical,word,read; };
+static AddressCheck checkSwitch{},checkCreation{},checkMapUpdate{},checkLayout{},checkGlobal{},checkControl{};
+struct Caller { unsigned kind; uintptr_t lr; unsigned count; Surface last; };
+static Caller callers[24]{};
+static unsigned callerUsed=0, callerOverflow=0;
+static volatile uint32_t controlWord=0x4D415031u;
 static OSTime start=0, next=0;
 
 static void note(const char* text, float duration=8.0f) {
@@ -69,12 +75,30 @@ static void note(const char* text, float duration=8.0f) {
         NotificationModule_FinishDynamicNotification(handle,duration);
 }
 static bool mapped(uintptr_t addr) {
-    return addr && OSIsAddressValid(unsigned(addr)) && OSEffectiveToPhysical(unsigned(addr))!=0;
+    // OSIsAddressValid is the effective-address readability check.
+    // The translated physical address is diagnostic, not a prerequisite for a CPU load.
+    // Align byte addresses to their containing word; an aligned 32-bit word cannot span a page.
+    return addr && OSIsAddressValid(unsigned(addr & ~uintptr_t(3)));
 }
 static bool readWord(uintptr_t addr,uint32_t& out) {
-    if((addr&3u)||!mapped(addr)||!mapped(addr+3))return false;
+    if((addr&3u)||!mapped(addr))return false;
     out=*reinterpret_cast<const volatile uint32_t*>(addr);
     return true;
+}
+static AddressCheck checkAddress(uintptr_t addr,bool wantWord) {
+    AddressCheck a{}; a.address=addr;
+    if(!addr)return a;
+    a.validStart=unsigned(OSIsAddressValid(unsigned(addr))!=0);
+    a.validEnd=unsigned(OSIsAddressValid(unsigned(addr+3))!=0);
+    a.physical=OSEffectiveToPhysical(unsigned(addr));
+    if(wantWord&&a.validStart&&!(addr&3u))a.read=unsigned(readWord(addr,a.word));
+    return a;
+}
+static void observeCaller(unsigned kind,uintptr_t lr,const Surface& last) {
+    if(!lr)return;
+    for(unsigned i=0;i<callerUsed;++i)if(callers[i].kind==kind&&callers[i].lr==lr){++callers[i].count;callers[i].last=last;return;}
+    if(callerUsed<sizeof callers/sizeof callers[0])callers[callerUsed++]={kind,lr,1,last};
+    else ++callerOverflow;
 }
 static bool dataPtr(uintptr_t p) { return p>=0x10000000u && p<0xF0000000u && !(p&3u); }
 static uintptr_t readPtr(uintptr_t a) {
@@ -129,10 +153,15 @@ static Surface metadata(const GX2Surface& s) {
 static void begin() {
     if(lock.test_and_set())return;
     if(state==idle) {
-        used=0; drops=0; current={}; lastTarget={};
-        switchWord=creationWord=0;
-        bool a=readWord(switchSite,switchWord), b=readWord(creationSite,creationWord);
-        verified=a&&b&&switchWord==switchExpected&&creationWord==creationExpected;
+        used=0; drops=0; current={}; lastTarget={}; callerUsed=callerOverflow=0;
+        checkSwitch=checkAddress(switchSite,true);
+        checkCreation=checkAddress(creationSite,true);
+        checkMapUpdate=checkAddress(0x02F5F8A4,false);
+        checkLayout=checkAddress(0x0304A898,false);
+        checkGlobal=checkAddress(screenMgrGlobal,false);
+        checkControl=checkAddress(reinterpret_cast<uintptr_t>(&controlWord),true);
+        switchWord=checkSwitch.word;creationWord=checkCreation.word;
+        verified=checkSwitch.read&&checkCreation.read&&switchWord==switchExpected&&creationWord==creationExpected;
         start=OSGetTime(); next=start+OSMillisecondsToTicks(500);
         state=recording;
     }
@@ -144,7 +173,7 @@ static void target(const GX2ColorBuffer* b,GX2RenderTarget slot) {
     if(state==recording)lastTarget=metadata(b->surface);
     lock.clear();
 }
-static void texture(const GX2Texture* t,uint32_t unit) {
+static void texture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
     if(state!=recording||!t||unit)return;
     auto& s=t->surface;
     if(s.width!=192||s.height!=192||unsigned(s.format)!=0x19||
@@ -155,6 +184,7 @@ static void texture(const GX2Texture* t,uint32_t unit) {
         ++current.candidates;
         current.candidate=metadata(s);
         current.target=lastTarget;
+        observeCaller(0,caller,lastTarget);
         if(lastTarget.h==480&&(lastTarget.w==854||lastTarget.w==864))++current.padTargets;
         else if(lastTarget.w>=1000)++current.tvTargets;
         else ++current.otherTargets;
@@ -169,12 +199,12 @@ static void sample(OSTime now) {
     current={}; next=now+OSMillisecondsToTicks(500);
     if(used>=maxRows||now-start>=OSMillisecondsToTicks(10000))state=ready;
 }
-static void scan(const GX2ColorBuffer* b,GX2ScanTarget dst) {
+static void scan(const GX2ColorBuffer* b,GX2ScanTarget dst,uintptr_t caller) {
     if(state!=recording||!b)return;
     if(lock.test_and_set()){++drops;return;}
     if(state==recording) {
-        if(dst==GX2_SCAN_TARGET_DRC){++current.drc;current.drcSurface=metadata(b->surface);}
-        else if(dst==GX2_SCAN_TARGET_TV){++current.tv;current.tvSurface=metadata(b->surface);}
+        if(dst==GX2_SCAN_TARGET_DRC){++current.drc;current.drcSurface=metadata(b->surface);observeCaller(2,caller,current.drcSurface);}
+        else if(dst==GX2_SCAN_TARGET_TV){++current.tv;current.tvSurface=metadata(b->surface);observeCaller(1,caller,current.tvSurface);}
         auto now=OSGetTime();
         if(now>=next)sample(now);
     }
@@ -192,13 +222,26 @@ static void printPane(FILE* f,const char* key,const Pane& p) {
     fprintf(f," %s=%08X named=%u flags=%02X alpha=%02X x=%08X scaleX=%08X",
             key,unsigned(p.ptr),p.nameOK,(p.attrs>>24)&255,(p.attrs>>8)&255,p.xBits,p.scaleBits);
 }
+static void printCheck(FILE* f,const char* name,const AddressCheck& a) {
+    fprintf(f,"ADDR %s ea=%08X valid=%u endValid=%u physical=%08X read=%u word=%08X\n",name,unsigned(a.address),a.validStart,a.validEnd,a.physical,a.read,a.word);
+}
 static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.50 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.51 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
+    printCheck(f,"switch",checkSwitch);printCheck(f,"creation",checkCreation);
+    printCheck(f,"mapUpdate",checkMapUpdate);printCheck(f,"layout",checkLayout);
+    printCheck(f,"screenManager",checkGlobal);printCheck(f,"control",checkControl);
+    fprintf(f,"CALLERS count=%u overflow=%u (LR is observed return address; may be wrapper/trampoline)\n",callerUsed,callerOverflow);
+    for(unsigned i=0;i<callerUsed;++i) {
+        const auto& c=callers[i];
+        const char* kind=c.kind==0?"texture":c.kind==1?"TV":"DRC";
+        fprintf(f,"CALL kind=%s lr=%08X count=%u last=%ux%u@%08X\n",kind,unsigned(c.lr),c.count,c.last.w,c.last.h,unsigned(c.last.image));
+        if(c.lr>=4)printCheck(f,"caller-4",checkAddress(c.lr-4,false));
+    }
     fprintf(f,"NOTE bind target is last observed slot-0 binding, not proof of actual execution target (display lists may defer draws)\n");
     for(unsigned i=0;i<used;++i) {
         const auto& r=rows[i];const auto& u=r.ui;
@@ -211,7 +254,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.50\n");
+    fprintf(f,"END NativeMapProbe v0.0.51\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -272,11 +315,11 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
     real_GX2SetColorBuffer(b,slot);
 }
 DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
-    if(native::enabled)native::texture(t,unit);
+    if(native::enabled)native::texture(t,unit,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2SetPixelTexture(t,unit);
 }
 DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2ScanTarget dst) {
-    if(native::enabled)native::scan(b,dst);
+    if(native::enabled)native::scan(b,dst,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2CopyColorBufferToScanBuffer(b,dst);
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error) {
@@ -291,7 +334,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord&&state==idle) {
         begin();
-        if(state==recording)note("Native Map 50: recording 10s - open map, then close",3.0f);
+        if(state==recording)note("Native Map 51: recording 10s - open map, then close",3.0f);
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~VPAD_BUTTON_Y;buffers[i].trigger&=~VPAD_BUTTON_Y;buffers[i].release&=~VPAD_BUTTON_Y;
