@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: NativeMapProbe-v0.0.58
+          name: NativeMapProbe-v0.0.59
           path: |
             MapProbe.wps
             SHA256SUMS.txt
