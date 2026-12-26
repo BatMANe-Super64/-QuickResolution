@@ -131,3 +131,14 @@ While TV+Y live compass is ON in ordinary gameplay, TV+Up selects native level 0
 ## v0.0.69 — zoom reset chord adjustment
 
 TV+A replaces TV+Right for restoring automatic native minimap scale. The TV+Right chord is no longer captured by this plugin. All v0.0.68 map, marker, zoom-level tests, safety guards and other controls are otherwise unchanged. This remains a scale calibration build, without touchscreen magnifier buttons.
+
+
+## v0.0.70 — exclusive Slate touchscreen and two magnifier buttons
+
+v0.0.69 was hardware-confirmed to zoom both maps, with level 0 widest and level 3 closest. Rollback commit `09c659ab5a57882fc49a143ad6298e25f63154ed` / Actions run 52011911909.
+
+TV+Y ON now consumes the game's VPAD touch data (normal and both filtered samples) for the entire active Slate session; the native touch-to-play screen switch is disabled while Slate owns touch. TV+Y OFF restores stock touch processing after the current contact releases. This includes the stock message fallback when the fullscreen map is open: touch does not switch gameplay while Slate remains ON, and the magnifiers are only active when the live map and controls were drawn recently. Physical gameplay buttons are otherwise unaffected.
+
+The plugin creates a single small original transparent RGBA UI texture (384×216, allocated lazily on map activation) containing two generic magnifier controls at the left edge of the GamePad. The existing suppressed T_Text_00 native UI slot is reused to draw the original verified GamePad background picture with this alternate texture descriptor. This is one UI picture call relative to the live-map-only v0.0.69; no second map draw, new GPU rendering pass, game image copies, readback or shader replacement. The original background geometry/material controls placement/opacity, so actual button visibility and hit alignment need hardware testing. No touch zoom command is dispatched unless that picture returned a verified replacement bind recently. TV+B toggles the experimental button artwork and touch hit actions off/on without unblocking stock touch switching. Use TV+Y OFF to release the touchscreen. If the native material renders transparent pixels incorrectly, TV+B returns to the verified terrain/marker route.
+
+Touch is calibrated to 854×480 using VPADGetTPCalibratedPointEx. New contacts only; dragging or holding does not repeat. Upper magnifier zooms closer (+1), lower magnifier zooms wider (-1), clamped to manual levels 0..3. From AUTO the first directional input chooses the requested extreme (3 closer or 0 wider); the native effective auto level is not yet exposed by the override flag. TV+Up/Down now use the same non-wrapping directional logic; TV+A restores auto. The previously validated native setter and read-back/ownership guards are unchanged. The touch pathway is preparation for pin, stamp and travel selection, not an implementation of those features.
