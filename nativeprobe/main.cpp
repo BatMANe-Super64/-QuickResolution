@@ -1,8 +1,8 @@
-// Super64 Native Map Probe v0.0.54. Observational only.
+// Super64 Native Map Probe v0.0.55. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
-// Version-gated pass-through native layout/pane hooks; no pane, GPU buffer or render state writes.
+// Guarded opt-in replay in the game's own GamePad UI draw context. No manual GPU state or pane writes.
 #include <wups.h>
 #undef DECL_FUNCTION
 #include <function_patcher/function_patching.h>
@@ -24,8 +24,8 @@
 #include <cstring>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
-WUPS_PLUGIN_DESCRIPTION("BOTW v208 native layout and output routing diagnostic");
-WUPS_PLUGIN_VERSION("v0.0.54");
+WUPS_PLUGIN_DESCRIPTION("BOTW v208 native layout and opt-in GamePad map trial");
+WUPS_PLUGIN_VERSION("v0.0.55");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -88,7 +88,7 @@ struct LayoutScope {
     unsigned index=noLayout,epoch=0;
 };
 static LayoutScope scopes[8]{};
-struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; };
+struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; bool previewTV; };
 static bool layoutRegistered=false,layoutActive=false;
 static int layoutPatchResult=0;
 static uint32_t layoutOriginalWord=0;
@@ -114,6 +114,22 @@ static constexpr unsigned maxPaneRows=128,maxDrcSamplesPerPass=32;
 static PaneDrawRecord paneRows[maxPaneRows]{};
 static unsigned paneUsed=0,paneOverflow=0;
 static bool installPane();
+// Preview is explicitly armed for one capture. The source pane tickets are produced by the
+// current TV layout, consumed by the following native DRC root, and never retained across frames.
+static std::atomic<unsigned> previewMode{0};
+static std::atomic<uintptr_t> previewRootCaller{0};
+static unsigned previewRequest=0,previewArmed=0,previewCancelled=0;
+static unsigned previewTVFrames=0,previewPairs=0,previewRoots=0,previewBackgrounds=0;
+static unsigned previewSkipMode=0,previewSkipGuard=0;
+static std::atomic<unsigned> previewAttempts{0},previewMapReturned{0},previewIconReturned{0};
+struct PreviewFrame {
+    uintptr_t owner,map,icon,mapInfo,iconInfo,root,rootInfo;
+    unsigned epoch;
+    OSTime finished;
+    bool complete,normal,bg;
+};
+static PreviewFrame preview{};
+struct PreviewArgs { uintptr_t map,icon; unsigned mode; };
 static volatile uint32_t controlWord=0x4D415031u;
 static constexpr unsigned maxModules=128;
 struct ModuleRecord { char name[96]; uint32_t text,textSize,textOffset,data,dataSize,dataOffset,read,readSize,readOffset; };
@@ -235,7 +251,7 @@ static bool named(uintptr_t pane,const char* expected) {
     if(!readWord(pane+8,vtable)||!dataPtr(vtable))return false;
     for(unsigned i=0;i<24;++i) {
         uintptr_t a=pane+0x80+i;
-        if(!mapped(a))return false;
+        if((i==0||(a&3u)==0)&&!mapped(a))return false;
         unsigned ch=*reinterpret_cast<const volatile unsigned char*>(a);
         if(ch!=static_cast<unsigned char>(expected[i]))return false;
         if(!ch)return true;
@@ -364,7 +380,14 @@ static LayoutToken enterLayout(const int* step) {
     auto& row=layouts[index];
     ++row.count;row.rb=rb;row.color=color;row.target=target;
     slot.index=index;
-    token.probeDrc=paneActive&&drawStep==1&&isPadSize(target)&&row.drcSamples<maxDrcSamplesPerPass;
+    const bool trial=previewMode.load()!=0;
+    token.previewTV=trial&&drawStep==1&&pass==8&&target.w==1280&&target.h==720;
+    if(token.previewTV) {
+        preview={};preview.owner=tid;preview.epoch=generation;
+        ++previewTVFrames;
+    }
+    token.probeDrc=paneActive&&drawStep==1&&isPadSize(target)&&
+        (row.drcSamples<maxDrcSamplesPerPass||(trial&&pass==9));
     lock.clear();
     return token;
 }
@@ -388,6 +411,77 @@ static void associateLayout(const Surface& bindTarget) {
         return;
     }
 }
+static void previewFinishTV(const LayoutToken& token) {
+    if(!token.previewTV||state!=recording||!previewMode.load()||lock.test_and_set())return;
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    if(state==recording&&preview.owner==tid&&preview.epoch==generation&&preview.map&&preview.icon&&
+       preview.mapInfo&&preview.mapInfo==preview.iconInfo) {
+        preview.finished=OSGetTime();preview.complete=true;++previewPairs;
+    }
+    lock.clear();
+}
+static LayoutRecord* currentLayout(uintptr_t tid) {
+    for(auto& slot:scopes) {
+        if(tid&&slot.owner.load()==tid&&slot.epoch==generation&&slot.index<layoutUsed)
+            return &layouts[slot.index];
+    }
+    return nullptr;
+}
+static bool visiblePane(uintptr_t pane) {
+    uint32_t attrs=0;
+    return readWord(pane+0x44,attrs)&&(attrs&0x01000000u)&&(attrs&0x0000FF00u);
+}
+static void previewObserve(unsigned kind,uintptr_t pane,uintptr_t info,uintptr_t caller,
+                           uintptr_t tid,const LayoutRecord& row) {
+    // Caller already holds capture lock. Compare only live callback arguments.
+    if(!previewMode.load()||preview.epoch!=generation||preview.owner!=tid||row.step!=1)return;
+    if(row.pass==8&&row.target.w==1280&&row.target.h==720&&kind&&
+       dataPtr(info)&&mapped(info)&&visiblePane(pane)) {
+        if(kind==1){preview.map=pane;preview.mapInfo=info;}
+        else {preview.icon=pane;preview.iconInfo=info;}
+        return;
+    }
+    if(row.pass!=9||!isPadSize(row.target)||!preview.complete)return;
+    if(!preview.root&&caller==previewRootCaller.load()&&named(pane,"RootPane")&&dataPtr(info)&&mapped(info)) {
+        preview.root=pane;preview.rootInfo=info;preview.normal=preview.bg=false;
+        ++previewRoots;
+        return;
+    }
+    if(preview.root&&info==preview.rootInfo&&visiblePane(pane)) {
+        if(!preview.normal&&named(pane,"N_NormalMode_00"))preview.normal=true;
+        if(!preview.bg&&named(pane,"Nt_GamePadBG_00"))preview.bg=true;
+    }
+}
+static PreviewArgs takePreview(void* p,void* drawInfo,uintptr_t caller) {
+    PreviewArgs args{};
+    if(!previewMode.load()||state!=recording||!drcInterest.load()||
+       caller!=previewRootCaller.load()||lock.test_and_set())return args;
+    const uintptr_t pane=reinterpret_cast<uintptr_t>(p),info=reinterpret_cast<uintptr_t>(drawInfo);
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    if(state!=recording||!preview.complete||preview.root!=pane||preview.rootInfo!=info||
+       tid!=preview.owner||preview.epoch!=generation) {lock.clear();return args;}
+    preview.complete=false;preview.root=0; // one replay at most per fresh TV/DRC pair
+    const auto mode=previewMode.load();
+    auto* layout=currentLayout(tid);
+    if(!preview.normal||!preview.bg||!layout||layout->pass!=9||layout->step!=1||
+       !isPadSize(layout->target)||OSGetTime()-preview.finished>OSMillisecondsToTicks(100)||
+       !mode||!dataPtr(info)||!mapped(info)) {
+        ++previewSkipGuard;lock.clear();return args;
+    }
+    ++previewBackgrounds;
+    // Validate the live U-King screen, name, visibility, version and same-frame source pointers.
+    const auto ui=inspectUI();
+    if(!ui.modeOK||ui.mapMode!=0){++previewSkipMode;lock.clear();return args;}
+    const auto ms=drawSlots(ui.map.ptr),is=drawSlots(ui.icon.ptr);
+    if(!ui.map.nameOK||!ui.icon.nameOK||ui.map.ptr!=preview.map||ui.icon.ptr!=preview.icon||
+       !visiblePane(ui.map.ptr)||!visiblePane(ui.icon.ptr)||!ms.valid||!is.valid||
+       ms.delta||is.delta||ms.draw!=paneEntry.address||is.draw!=paneEntry.address) {
+        ++previewSkipGuard;lock.clear();return args;
+    }
+    args={preview.map,preview.icon,mode};
+    lock.clear();
+    return args;
+}
 static void copyPaneName(char (&out)[25],uintptr_t pane) {
     out[0]=0;
     if(!dataPtr(pane))return;
@@ -406,13 +500,9 @@ static void observePane(void* p,void* drawInfo,uintptr_t caller) {
     if(lock.test_and_set()){++drops;return;}
     if(state!=recording){lock.clear();return;}
     const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
-    LayoutRecord* layout=nullptr;
-    for(auto& slot:scopes) {
-        if(tid&&slot.owner.load()==tid&&slot.epoch==generation&&slot.index<layoutUsed) {
-            layout=&layouts[slot.index];break;
-        }
-    }
+    LayoutRecord* layout=currentLayout(tid);
     if(!layout){lock.clear();return;}
+    previewObserve(kind,pane,reinterpret_cast<uintptr_t>(drawInfo),caller,tid,*layout);
     if(!kind) {
         if(layout->step!=1||!isPadSize(layout->target)||layout->drcSamples>=maxDrcSamplesPerPass) {
             lock.clear();return;
@@ -438,12 +528,15 @@ static void observePane(void* p,void* drawInfo,uintptr_t caller) {
     readWord(pane+0x44,r.attrs);
     lock.clear();
 }
-static void begin() {
+static void begin(unsigned requested=0) {
     if(lock.test_and_set())return;
     if(state==idle) {
         used=0; drops=0; current={}; lastTarget={}; callerUsed=callerOverflow=0;
         layoutUsed=layoutOverflow=layoutReadFailures=scopeMisses=0;
         paneUsed=paneOverflow=0;
+        previewMode=0;preview={};previewRequest=requested;previewArmed=previewCancelled=0;
+        previewTVFrames=previewPairs=previewRoots=previewBackgrounds=previewSkipMode=previewSkipGuard=0;
+        previewAttempts=previewMapReturned=previewIconReturned=0;
         ++generation;
         collectModules();
         checkSwitch=checkAddress(translateText(switchSite),true);
@@ -484,6 +577,13 @@ static void begin() {
                 paneOriginalWord=paneEntry.word;
                 installPane();
             }
+        }
+        previewRootCaller=translateText(0x03C54500u)+4; // verified DRC RootPane caller, 0.0.54
+        if(requested&&layoutActive&&paneActive&&verified&&ui.map.nameOK&&ui.icon.nameOK&&ui.modeOK&&
+           mapSlots.valid&&iconSlots.valid&&mapSlots.delta==0&&iconSlots.delta==0&&
+           mapSlots.draw==paneEntry.address&&iconSlots.draw==paneEntry.address&&
+           previewRootCaller.load()>4) {
+            previewArmed=requested;previewMode=requested;
         }
         start=OSGetTime(); next=start+OSMillisecondsToTicks(500);
         state=recording;
@@ -559,7 +659,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.54 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.55 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -605,6 +705,10 @@ static bool writeReport() {
                 kind,p.step,p.pass,p.w,p.h,p.name,unsigned(p.pane),unsigned(p.info),p.infoValid,unsigned(p.caller),linkPC,p.count,(p.attrs>>24)&255,(p.attrs>>8)&255);
         printSlots(f,"slots",p.slots);fputc('\n',f);
     }
+    fprintf(f,"PREVIEW requested=%u armed=%u cancelled=%u TVframes=%u sourcePairs=%u DRCroots=%u backgroundMatches=%u attempts=%u mapReturned=%u iconReturned=%u skipMode=%u skipGuard=%u\n",
+            previewRequest,previewArmed,previewCancelled,previewTVFrames,previewPairs,previewRoots,previewBackgrounds,
+            previewAttempts.load(),previewMapReturned.load(),previewIconReturned.load(),previewSkipMode,previewSkipGuard);
+    fprintf(f,"NOTE preview calls the original map pane Draw with the live GamePad root DrawInfo, no manual GX2 changes\n");
     fprintf(f,"NOTE DRC pane sampling is bounded to the first 32 calls per layout pass/target; not a count of all DRC draws\n");
     fprintf(f,"NOTE layout association is same-thread callback scope, not GPU execution proof\n");
     fprintf(f,"NOTE bind target is last observed slot-0 binding, not proof of actual execution target (display lists may defer draws)\n");
@@ -622,7 +726,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.54\n");
+    fprintf(f,"END NativeMapProbe v0.0.55\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -650,7 +754,7 @@ static void remove() {
     if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;}
 }
 static void finish() {
-    enabled=false;
+    enabled=false;previewMode=0;
     remove();
     if(!session)return;
     session=false;
@@ -700,14 +804,28 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
     timeout();
     const auto &p=buffers[0];
-    const bool chord=((p.hold|p.trigger)&VPAD_BUTTON_TV)&&((p.hold|p.trigger)&VPAD_BUTTON_Y);
+    const uint32_t held=p.hold|p.trigger;
+    const bool tv=held&VPAD_BUTTON_TV;
+    const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_DOWN|VPAD_BUTTON_RIGHT)):0;
+    const bool chord=action!=0;
     const bool oldChord=latched.exchange(chord);
-    if(chord&&!oldChord&&state==idle) {
-        begin();
-        if(state==recording)note("Native Map 54: recording 10s - open map, then close",3.0f);
+    if(chord&&!oldChord) {
+        if(state==idle) {
+            const unsigned mode=(action&VPAD_BUTTON_Y)?0:(action&VPAD_BUTTON_DOWN)?1:2;
+            begin(mode);
+            if(state==recording) {
+                if(!mode)note("Native Map 55: recording 10s - open map, then close",3.0f);
+                else if(previewArmed)note(mode==1?"Native Map 55: map-only trial 10s":"Native Map 55: map + icons trial 10s",3.0f);
+                else note("Native Map 55: preview refused; diagnostic recording",3.0f);
+            }
+        } else if(state==recording&&previewMode.exchange(0)) {
+            // Cancellation never requires a render-thread lock.
+            if(!lock.test_and_set()){if(state==recording)previewCancelled=1;lock.clear();}
+            note("Native Map 55: preview off",2.0f);
+        }
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
-        buffers[i].hold&=~VPAD_BUTTON_Y;buffers[i].trigger&=~VPAD_BUTTON_Y;buffers[i].release&=~VPAD_BUTTON_Y;
+        buffers[i].hold&=~action;buffers[i].trigger&=~action;buffers[i].release&=~action;
     }
     return result;
 }
@@ -716,13 +834,29 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     if(native::enabled&&native::state==native::recording)token=native::enterLayout(step);
     if(token.probeDrc)++native::drcInterest;
     real_GameSceneLayout(userPtr,step);
+    native::previewFinishTV(token);
     if(token.probeDrc)--native::drcInterest;
     native::leaveLayout(token);
 }
 DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
+    const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if(native::enabled&&native::state==native::recording)
-        native::observePane(pane,drawInfo,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+        native::observePane(pane,drawInfo,caller);
     real_PaneDraw(pane,drawInfo);
+    // Still inside the GamePad layout's root call with its own DrawInfo alive.
+    // Use the original trampoline directly: no texture copies, no GPU waits, no pane writes.
+    if(native::previewMode.load()&&native::state==native::recording&&native::enabled) {
+        const auto args=native::takePreview(pane,drawInfo,caller);
+        if(args.map&&native::state==native::recording&&native::previewMode.load()) {
+            ++native::previewAttempts;
+            real_PaneDraw(reinterpret_cast<void*>(args.map),drawInfo);
+            ++native::previewMapReturned;
+            if(args.mode==2&&native::previewMode.load()) {
+                real_PaneDraw(reinterpret_cast<void*>(args.icon),drawInfo);
+                ++native::previewIconReturned;
+            }
+        }
+    }
 }
 namespace native {
 static bool installPane() {
