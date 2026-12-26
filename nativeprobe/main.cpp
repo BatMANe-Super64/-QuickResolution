@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.51. Observational only.
+// Super64 Native Map Probe v0.0.52. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -7,6 +7,7 @@
 #undef DECL_FUNCTION
 #include <function_patcher/function_patching.h>
 #include <coreinit/memorymap.h>
+#include <coreinit/dynload.h>
 #include <coreinit/title.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
@@ -19,10 +20,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("Read-only BOTW v208 UI and output routing diagnostic");
-WUPS_PLUGIN_VERSION("v0.0.51");
+WUPS_PLUGIN_VERSION("v0.0.52");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -47,7 +49,7 @@ static constexpr unsigned screenIndex=42, maxRows=24;
 struct Surface { unsigned w,h; uintptr_t image; };
 struct Pane { uintptr_t ptr; unsigned nameOK,attrs,xBits,scaleBits; };
 struct UI {
-    uintptr_t manager, screen, mapManager;
+    uintptr_t manager, screen, mapManager, rootEA, mapRootEA;
     unsigned count, mapMode, modeOK;
     Pane icon, map;
 };
@@ -66,6 +68,13 @@ struct Caller { unsigned kind; uintptr_t lr; unsigned count; Surface last; };
 static Caller callers[24]{};
 static unsigned callerUsed=0, callerOverflow=0;
 static volatile uint32_t controlWord=0x4D415031u;
+static constexpr unsigned maxModules=128;
+struct ModuleRecord { char name[96]; uint32_t text,textSize,textOffset,data,dataSize,dataOffset,read,readSize,readOffset; };
+static OSDynLoad_NotifyData loaderInfos[maxModules]{};
+static ModuleRecord modules[maxModules]{};
+static int loaderCount=0, mainModule=-1;
+static unsigned moduleCount=0, loaderOK=0;
+static uintptr_t uiRootEA=0, mapRootEA=0, altUiRootEA=0, altMapRootEA=0;
 static OSTime start=0, next=0;
 
 static void note(const char* text, float duration=8.0f) {
@@ -93,6 +102,74 @@ static AddressCheck checkAddress(uintptr_t addr,bool wantWord) {
     a.physical=OSEffectiveToPhysical(unsigned(addr));
     if(wantWord&&a.validStart&&!(addr&3u))a.read=unsigned(readWord(addr,a.word));
     return a;
+}
+static bool inside(uintptr_t base,uint32_t size,uintptr_t addr,unsigned bytes=1) {
+    return base&&size>=bytes&&addr>=base&&addr-base<=size-bytes;
+}
+static void copyModuleName(char (&out)[96],const char* p) {
+    out[0]=0;
+    uintptr_t a=reinterpret_cast<uintptr_t>(p);
+    if(!a)return;
+    for(unsigned i=0;i<sizeof out-1;++i){
+        if((i==0||((a+i)&3u)==0)&&!mapped(a+i))break;
+        char c=*reinterpret_cast<const volatile char*>(a+i);
+        out[i]=c;out[i+1]=0;
+        if(!c)break;
+    }
+}
+static bool isMainName(const char* s) {
+    const char* base=s;
+    for(const char* p=s;*p;++p)if(*p=='/'||*p=='\\')base=p+1;
+    return !std::strcmp(base,"U-King.rpx")||!std::strcmp(base,"U-King")||
+           !std::strcmp(base,"U-King.RPX")||!std::strcmp(base,"u-king.rpx");
+}
+static void collectModules() {
+    loaderCount=OSDynLoad_GetNumberOfRPLs();mainModule=-1;
+    moduleCount=loaderOK=0;
+    uiRootEA=mapRootEA=altUiRootEA=altMapRootEA=0;
+    if(loaderCount<=0||unsigned(loaderCount)>maxModules)return;
+    loaderOK=unsigned(OSDynLoad_GetRPLInfo(0,unsigned(loaderCount),loaderInfos)!=0);
+    if(!loaderOK)return;
+    moduleCount=unsigned(loaderCount);
+    for(unsigned i=0;i<moduleCount;++i) {
+        const auto& r=loaderInfos[i];auto& m=modules[i];m={};
+        copyModuleName(m.name,r.name);
+        m.text=r.textAddr;m.textSize=r.textSize;m.textOffset=r.textOffset;
+        m.data=r.dataAddr;m.dataSize=r.dataSize;m.dataOffset=r.dataOffset;
+        m.read=r.readAddr;m.readSize=r.readSize;m.readOffset=r.readOffset;
+        if(isMainName(m.name)) {
+            // Ambiguous names are not accepted.
+            if(mainModule==-1)mainModule=int(i);
+            else mainModule=-2;
+        }
+    }
+}
+static uintptr_t translateText(uintptr_t link) {
+    if(mainModule<0||link<0x02000000u)return 0;
+    const auto& m=modules[mainModule];const uintptr_t off=link-0x02000000u;
+    if(!m.text||off>0xFFFFFFFFu-m.text)return 0;
+    uintptr_t ea=m.text+off;
+    return inside(m.text,m.textSize,ea,4)?ea:0;
+}
+static uintptr_t translateData(uintptr_t link) {
+    if(mainModule<0||link<0x10000000u)return 0;
+    const auto& m=modules[mainModule];const uintptr_t off=link-0x10000000u;
+    if(!m.data||off>0xFFFFFFFFu-m.data)return 0;
+    uintptr_t ea=m.data+off;
+    return inside(m.data,m.dataSize,ea,4)?ea:0;
+}
+static void selectDataRoots() {
+    if(!verified||mainModule<0)return;
+    const auto& m=modules[mainModule];
+    uiRootEA=translateData(screenMgrGlobal);mapRootEA=translateData(mapMgrGlobal);
+    if(inside(m.data,m.dataSize,screenMgrGlobal,4)&&inside(m.data,m.dataSize,mapMgrGlobal,4)) {
+        if(!uiRootEA||!mapRootEA) {uiRootEA=screenMgrGlobal;mapRootEA=mapMgrGlobal;}
+        else if(uiRootEA!=screenMgrGlobal) {altUiRootEA=screenMgrGlobal;altMapRootEA=mapMgrGlobal;}
+    }
+}
+static int callerModule(uintptr_t address) {
+    for(unsigned i=0;i<moduleCount;++i)if(inside(modules[i].text,modules[i].textSize,address))return int(i);
+    return -1;
 }
 static void observeCaller(unsigned kind,uintptr_t lr,const Surface& last) {
     if(!lr)return;
@@ -127,10 +204,10 @@ static Pane inspectPane(uintptr_t ptr,const char* name) {
     readWord(ptr+0x34,p.scaleBits);
     return p;
 }
-static UI inspectUI() {
-    UI ui{};
-    if(!verified)return ui;
-    ui.manager=readPtr(screenMgrGlobal);
+static UI inspectUIFrom(uintptr_t uiEA,uintptr_t mapEA) {
+    UI ui{};ui.rootEA=uiEA;ui.mapRootEA=mapEA;
+    if(!verified||!uiEA||!mapEA)return ui;
+    ui.manager=readPtr(uiEA);
     if(ui.manager && readWord(ui.manager+0x14,ui.count) &&
        ui.count>screenIndex && ui.count<=256) {
         uintptr_t array=readPtr(ui.manager+0x18);
@@ -142,9 +219,17 @@ static UI inspectUI() {
                 ui.map=inspectPane(readPtr(ui.screen+0x2170),"Pa_Map_00");
         }
     }
-    ui.mapManager=readPtr(mapMgrGlobal);
+    ui.mapManager=readPtr(mapEA);
     if(ui.mapManager && ui.icon.nameOK)
         ui.modeOK=readWord(ui.mapManager+0x640,ui.mapMode);
+    return ui;
+}
+static UI inspectUI() {
+    UI ui=inspectUIFrom(uiRootEA,mapRootEA);
+    if(!ui.icon.nameOK&&altUiRootEA) {
+        auto alt=inspectUIFrom(altUiRootEA,altMapRootEA);
+        if(alt.icon.nameOK||(!ui.manager&&alt.manager))return alt;
+    }
     return ui;
 }
 static Surface metadata(const GX2Surface& s) {
@@ -154,14 +239,16 @@ static void begin() {
     if(lock.test_and_set())return;
     if(state==idle) {
         used=0; drops=0; current={}; lastTarget={}; callerUsed=callerOverflow=0;
-        checkSwitch=checkAddress(switchSite,true);
-        checkCreation=checkAddress(creationSite,true);
-        checkMapUpdate=checkAddress(0x02F5F8A4,false);
-        checkLayout=checkAddress(0x0304A898,false);
-        checkGlobal=checkAddress(screenMgrGlobal,false);
+        collectModules();
+        checkSwitch=checkAddress(translateText(switchSite),true);
+        checkCreation=checkAddress(translateText(creationSite),true);
+        checkMapUpdate=checkAddress(translateText(0x02F5F8A4),false);
+        checkLayout=checkAddress(translateText(0x0304A898),false);
+        checkGlobal=checkAddress(translateData(screenMgrGlobal),false);
         checkControl=checkAddress(reinterpret_cast<uintptr_t>(&controlWord),true);
         switchWord=checkSwitch.word;creationWord=checkCreation.word;
         verified=checkSwitch.read&&checkCreation.read&&switchWord==switchExpected&&creationWord==creationExpected;
+        selectDataRoots();
         start=OSGetTime(); next=start+OSMillisecondsToTicks(500);
         state=recording;
     }
@@ -229,9 +316,15 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.51 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.52 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
+    fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
+    for(unsigned i=0;i<moduleCount;++i) {
+        const auto& m=modules[i];
+        fprintf(f,"MODULE %u name=%s text=%08X size=%08X offset=%08X data=%08X size=%08X offset=%08X read=%08X size=%08X offset=%08X\n",i,m.name,m.text,m.textSize,m.textOffset,m.data,m.dataSize,m.dataOffset,m.read,m.readSize,m.readOffset);
+    }
+    fprintf(f,"DATA primaryUI=%08X primaryMap=%08X altUI=%08X altMap=%08X\n",unsigned(uiRootEA),unsigned(mapRootEA),unsigned(altUiRootEA),unsigned(altMapRootEA));
     printCheck(f,"switch",checkSwitch);printCheck(f,"creation",checkCreation);
     printCheck(f,"mapUpdate",checkMapUpdate);printCheck(f,"layout",checkLayout);
     printCheck(f,"screenManager",checkGlobal);printCheck(f,"control",checkControl);
@@ -240,7 +333,12 @@ static bool writeReport() {
         const auto& c=callers[i];
         const char* kind=c.kind==0?"texture":c.kind==1?"TV":"DRC";
         fprintf(f,"CALL kind=%s lr=%08X count=%u last=%ux%u@%08X\n",kind,unsigned(c.lr),c.count,c.last.w,c.last.h,unsigned(c.last.image));
-        if(c.lr>=4)printCheck(f,"caller-4",checkAddress(c.lr-4,false));
+        if(c.lr>=4) {
+            uintptr_t pc=c.lr-4;int mod=callerModule(pc);
+            if(mod>=0)fprintf(f,"OWNER module=%s index=%d textOffset=%08X linkPC=%08X\n",modules[mod].name,mod,unsigned(pc-modules[mod].text),mod==mainModule?unsigned(0x02000000u+pc-modules[mod].text):0u);
+            else fprintf(f,"OWNER unknown\n");
+            printCheck(f,"caller-4",checkAddress(pc,false));
+        }
     }
     fprintf(f,"NOTE bind target is last observed slot-0 binding, not proof of actual execution target (display lists may defer draws)\n");
     for(unsigned i=0;i<used;++i) {
@@ -249,12 +347,12 @@ static bool writeReport() {
                 r.ms,r.tv,r.drc,r.candidates,r.padTargets,r.tvTargets,r.otherTargets);
         printSurface(f,"lastBindTarget",r.target); printSurface(f,"source",r.candidate);
         printSurface(f,"TV",r.tvSurface);printSurface(f,"DRC",r.drcSurface);
-        fprintf(f,"\n UI manager=%08X count=%u screen42=%08X mapMgr=%08X mode640=%u modeRead=%u",
-                unsigned(u.manager),u.count,unsigned(u.screen),unsigned(u.mapManager),u.mapMode,u.modeOK);
+        fprintf(f,"\n UI rootEA=%08X mapRootEA=%08X manager=%08X count=%u screen42=%08X mapMgr=%08X mode640=%u modeRead=%u",
+                unsigned(u.rootEA),unsigned(u.mapRootEA),unsigned(u.manager),u.count,unsigned(u.screen),unsigned(u.mapManager),u.mapMode,u.modeOK);
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.51\n");
+    fprintf(f,"END NativeMapProbe v0.0.52\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -334,7 +432,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord&&state==idle) {
         begin();
-        if(state==recording)note("Native Map 51: recording 10s - open map, then close",3.0f);
+        if(state==recording)note("Native Map 52: recording 10s - open map, then close",3.0f);
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~VPAD_BUTTON_Y;buffers[i].trigger&=~VPAD_BUTTON_Y;buffers[i].release&=~VPAD_BUTTON_Y;
