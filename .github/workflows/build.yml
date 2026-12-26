@@ -40,6 +40,11 @@ jobs:
           _,_,fl,_,o,l,*_=struct.unpack_from('>10I',d,t+i*40)
           names=d[o:o+l]
           if fl&0x8000000: names=zlib.decompress(names[4:])
+          for idx in range(int.from_bytes(d[48:50],'big')):
+              sec=struct.unpack_from('>10I',d,t+idx*40)
+              if names[sec[0]:].split(b'\0',1)[0]==b'.bss':
+                  print("BSS size and alignment",sec[5],sec[8])
+                  assert sec[8]<4096, 'Unexpected page-aligned static storage'
           assert b'.wups.hooks' in names and b'.wups.load' not in names
           PY
           sha256sum MapProbe.wps > SHA256SUMS.txt
@@ -47,7 +52,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: MapProbe-v0.0.42
+          name: MapProbe-v0.0.43
           path: |
             MapProbe.wps
             SHA256SUMS.txt
@@ -56,4 +61,4 @@ jobs:
         if: failure() && steps.upload.outcome == 'failure'
         run: |
           sha256sum MapProbe.wps
-          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP042 /'
+          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP043 /'
