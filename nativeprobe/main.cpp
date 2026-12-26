@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.63. Observational only.
+// Super64 Native Map Probe v0.0.64. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -28,7 +28,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 stabilized native GamePad texture-route trial");
-WUPS_PLUGIN_VERSION("v0.0.63");
+WUPS_PLUGIN_VERSION("v0.0.64");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -37,7 +37,7 @@ namespace native {
 enum State : unsigned { idle, recording, ready, saving, stopping };
 static std::atomic<unsigned> state{idle}, message{0}, drops{0};
 static std::atomic<bool> enabled{false}, stop{false}, liveRoute{false};
-static bool diagTried=false,diagReady=false;
+static bool diagTried=false,diagReady=false,targetTried=false,targetReady=false;
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool session=false, workerRunning=false, notifyReady=false;
 static std::atomic<uint32_t> latched{0};
@@ -69,6 +69,19 @@ struct Row {
 };
 static Row rows[maxRows]{}, current{};
 static Surface lastTarget{};
+// Opt-in move, not duplicate: the TV thread owns this state for one native pass.
+struct MarkerCache {uintptr_t map,placeholder,cut,root,child,info;};
+struct MarkerFrame {
+    uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
+    Surface target;
+    bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
+};
+static MarkerCache markerCache{};
+static MarkerFrame markerFrame{};
+static std::atomic<uintptr_t> markerOwner{0};
+static std::atomic<bool> markerTrial{false},markerDone{false};
+static std::atomic<unsigned> markerBudget{0},markerMoved{0},markerSkipped{0},markerGuard{0},markerTargetMiss{0},markerBinds{0},markerFaults{0};
+static uintptr_t markerCutCaller=0;
 // Only populated during a passive, explicitly requested feature capture. No GPU commands added.
 static constexpr unsigned featurePaneMax=1536,featureBindMax=3072,featureNone=0xFFFFFFFFu;
 struct FeaturePane {
@@ -124,7 +137,7 @@ struct LayoutScope {
     unsigned index=noLayout,epoch=0;
 };
 static LayoutScope scopes[8]{};
-struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; bool previewTV; bool traceTV; bool routeDrc; bool featureTV; };
+struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; bool previewTV; bool traceTV; bool routeDrc; bool featureTV; bool markerTV; };
 static bool layoutRegistered=false,layoutActive=false;
 static int layoutPatchResult=0;
 static uint32_t layoutOriginalWord=0;
@@ -416,6 +429,34 @@ static Surface layoutTarget(uintptr_t step,uint32_t drawStep,uintptr_t& rb,uintp
     return {w,h,image};
 }
 static bool isPadSize(const Surface& s){return s.h==480&&(s.w==854||s.w==864);}
+static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
+    if(!tid||!markerTrial.load()||!markerBudget.load()||markerOwner.load())return false;
+    markerFrame={};markerFrame.target=target;
+    const auto ui=inspectUI();
+    markerFrame.eligible=ui.modeOK&&ui.mapMode==0&&ui.map.nameOK&&ui.icon.nameOK;
+    if(markerFrame.eligible) {
+        markerFrame.map=ui.map.ptr;markerFrame.placeholder=ui.icon.ptr;
+        if(markerCache.map!=ui.map.ptr||markerCache.placeholder!=ui.icon.ptr)markerCache={};
+        const auto& src=sourceDesc.surface; // caller holds capture lock; descriptor is from completed prior TV drawing
+        if(src.width==192&&src.height==192&&unsigned(src.format)==0x19)
+            markerFrame.sourceImage=reinterpret_cast<uintptr_t>(src.image);
+    } else markerCache={};
+    markerOwner.store(tid);
+    return true;
+}
+static void finishMarkerFrame() {
+    auto& f=markerFrame;
+    if(f.eligible&&f.rootSeen&&f.childSeen&&f.cut1&&f.sawPlaceholder&&!f.moved)
+        markerCache={f.map,f.placeholder,f.cut1,f.rootSeen,f.childSeen,f.info};
+    if(f.moved&&(!f.suppressed||f.targetChanged)) {
+        ++markerFaults;markerTrial=false; // do not repeat an unexpected relocation
+    }
+    if(f.eligible&&!f.rootSeen)markerCache={};
+    const unsigned remaining=markerBudget.load();
+    if(remaining)markerBudget.fetch_sub(1);
+    if(remaining<=1||!markerTrial.load()){markerTrial=false;markerDone=true;}
+    markerOwner.store(0);
+}
 static bool startFeature(uintptr_t tid,unsigned pass,const Surface& target) {
     if(!tid||liveRoute||!features||featureOwner.load()||(featureDone[0]&&featureDone[1]))return false;
     const UI ui=inspectUI();
@@ -512,6 +553,7 @@ static LayoutToken enterLayout(const int* step) {
     if(token.previewTV) {
         preview={};preview.owner=tid;preview.epoch=generation;
         ++previewTVFrames;
+        if(live&&markerTrial.load())token.markerTV=startMarkerFrame(tid,target);
     }
     token.probeDrc=!live&&paneActive&&drawStep==1&&isPadSize(target)&&
         (row.drcSamples<maxDrcSamplesPerPass||(trial&&previewMode.load()!=textureRouteMode&&pass==9));
@@ -580,6 +622,85 @@ static LayoutRecord* currentLayout(uintptr_t tid) {
 static bool visiblePane(uintptr_t pane) {
     uint32_t attrs=0;
     return readWord(pane+0x44,attrs)&&(attrs&0x01000000u)&&(attrs&0x0000FF00u);
+}
+// v0.0.63 observed N_Cut_00 / N_Cut_01 sharing translation/scale, and Pa_Map_00 /
+// Pa_MapIcon_00 sharing local transforms. Compare the entire known transform region before moving.
+static bool equalTransform(uintptr_t a,uintptr_t b) {
+    if(!a||!b)return false;
+    for(unsigned off=0x1C;off<=0x38;off+=4) {
+        uint32_t x=0,y=0;if(!readWord(a+off,x)||!readWord(b+off,y)||x!=y)return false;
+    }
+    return true;
+}
+struct MarkerVisit {
+    uintptr_t previous=0,pane=0,info=0;
+    bool active=false,mapPoint=false,suppress=false;
+    MarkerVisit(void* p,void* i,uintptr_t caller) {
+        const auto owner=markerOwner.load(std::memory_order_relaxed);
+        if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerFrame.eligible)return;
+        auto& f=markerFrame;
+        previous=f.current;pane=reinterpret_cast<uintptr_t>(p);info=reinterpret_cast<uintptr_t>(i);
+        f.current=pane;active=true;
+        if(f.relocating)return;
+        if(caller==markerCutCaller) {
+            if(named(pane,"N_Cut_00"))f.cut0=pane;
+            else if(named(pane,"N_Cut_01"))f.cut1=pane;
+        }
+        if(caller!=previewTextCaller.load())return;
+        if(pane==f.map&&f.cut0&&named(previous,"N_Capture_00")&&named(pane,"Pa_Map_00"))
+            mapPoint=true;
+        if(f.cut1&&previous==f.cut1) {
+            if(pane==f.placeholder&&named(pane,"N_IconArea_00"))f.sawPlaceholder=true;
+            if(named(pane,"N_MapIcon_00")&&f.sawPlaceholder) {
+                f.rootSeen=pane;f.info=info;
+                if(f.moved&&!f.suppressed&&pane==f.movedRoot&&info==markerCache.info) {
+                    f.suppressed=true;suppress=true;++markerSkipped;
+                }
+            }
+        }
+        if(f.rootSeen&&previous==f.rootSeen&&named(pane,"Pa_MapIcon_00"))f.childSeen=pane;
+    }
+    ~MarkerVisit(){if(active)markerFrame.current=previous;}
+};
+static void* takeMarkerMove(const MarkerVisit& v) {
+    if(!v.mapPoint||!markerTrial.load()||state!=recording||previewMode.load()!=textureRouteMode)return nullptr;
+    auto& f=markerFrame;
+    const auto& c=markerCache;
+    if(f.moved||f.relocating)return nullptr;
+    // Existing target only. Never set a color buffer, clear a target, or change viewport/projection.
+    if(!f.sourceImage||f.target.w!=192||f.target.h!=192||f.target.image!=f.sourceImage) {
+        ++markerTargetMiss;return nullptr;
+    }
+    const auto ui=inspectUI();
+    if(!ui.modeOK||ui.mapMode!=0||ui.map.ptr!=f.map||ui.icon.ptr!=f.placeholder||
+       c.map!=f.map||c.placeholder!=f.placeholder||!c.root||!c.child||!c.cut||
+       c.info!=v.info||!dataPtr(v.info)||!mapped(v.info)||
+       !named(f.cut0,"N_Cut_00")||!named(c.cut,"N_Cut_01")||
+       !named(c.root,"N_MapIcon_00")||!named(c.child,"Pa_MapIcon_00")||
+       !visiblePane(c.root)||!visiblePane(c.child)||
+       !equalTransform(f.cut0,c.cut)||!equalTransform(f.map,c.child)) {
+        ++markerGuard;return nullptr;
+    }
+    const auto slots=drawSlots(c.root);
+    if(!slots.valid||slots.delta||slots.selfDelta||slots.draw!=paneEntry.address||
+       slots.drawSelf!=translateText(0x03C4ABDCu)) {++markerGuard;return nullptr;}
+    f.movedRoot=c.root;f.relocating=true;
+    return reinterpret_cast<void*>(c.root);
+}
+static void completeMarkerMove() {
+    auto& f=markerFrame;f.relocating=false;f.moved=true;++markerMoved;
+}
+static void markerColor(const GX2ColorBuffer* b) {
+    const auto owner=markerOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!b)return;
+    auto& f=markerFrame;
+    const auto t=metadata(b->surface);
+    if(f.relocating&&(t.w!=f.target.w||t.h!=f.target.h||t.image!=f.target.image))f.targetChanged=true;
+    f.target=t;
+}
+static void markerTexture() {
+    const auto owner=markerOwner.load(std::memory_order_relaxed);
+    if(owner&&owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&markerFrame.relocating)++markerBinds;
 }
 static void previewObserve(unsigned kind,uintptr_t pane,uintptr_t info,uintptr_t caller,
                            uintptr_t tid,const LayoutRecord& row) {
@@ -913,6 +1034,7 @@ static void begin(unsigned requested=0) {
         }
         previewRootCaller=translateText(0x03C54500u)+4; // verified DRC RootPane caller, 0.0.54
         previewTextCaller=translateText(0x03C4ABA0u)+4; // verified Pane::Draw child caller, 0.0.54
+        markerCutCaller=translateText(0x03A34D78u)+4; // verified actual native cut-pane caller in 0.0.63
         previewTextSelf=translateText(0x03C4CB34u); // verified DRC text virtual DrawSelf, 0.0.54
         backgroundSelf=translateText(0x03C486A0u); // verified native picture DrawSelf, 0.0.54
         captureTextureCaller=translateText(0x03C5815Cu)+4; // verified P_MapCapture_00 bind, 0.0.57
@@ -933,6 +1055,7 @@ static void begin(unsigned requested=0) {
 static void target(const GX2ColorBuffer* b,GX2RenderTarget slot) {
     if(state!=recording || !b || unsigned(slot)!=0)return;
     if(!liveRoute)featureColor(b);
+    else if(markerOwner.load(std::memory_order_relaxed))markerColor(b);
     // Mode 4 uses the actual layout pass target; the expensive global last-bind heuristic is unnecessary.
     if(previewMode.load()==textureRouteMode)return;
     if(insideReplay())++replayTargets;
@@ -944,6 +1067,7 @@ static void texture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
     if(state!=recording||!t)return;
     const bool live=liveRoute.load();
     if(!live)featureTexture(t,unit,caller);
+    else if(markerOwner.load(std::memory_order_relaxed))markerTexture();
     if(live&&(unit||caller!=captureTextureCaller||(!captureOwner.load()&&!traceOwner.load())))return;
     const bool replay=!live&&insideReplay();
     if(replay){++replayBinds;if(!unit)++replayUnit0;}
@@ -1071,7 +1195,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.63 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.64 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -1155,7 +1279,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.63\n");
+    fprintf(f,"END NativeMapProbe v0.0.64\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -1173,6 +1297,7 @@ static int writer(int,const char**) {
 }
 static bool install();
 static bool installDiagnostics();
+static bool installTargetHook();
 static bool ensureWorker() {
     if(workerRunning)return true;
     stop=false;
@@ -1196,10 +1321,10 @@ static void remove() {
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[n++]=h;
     }
     while(n)handles[hookCount++]=retry[--n];
-    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=false;}
+    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=false;}
 }
 static void finish() {
-    enabled=false;previewMode=0;
+    enabled=false;previewMode=0;markerTrial=false;
     remove();
     if(!session)return;
     session=false;
@@ -1221,10 +1346,11 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
+    markerTrial=false;markerDone=false;markerBudget=0;markerCache={};
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 63: TV+Y map, TV+X probe",3.0f);
+    note("Native Map 64: TV+Y map, TV+X icon trial",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1254,6 +1380,10 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     unsigned msg=message.exchange(0);
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
     timeout();settleLiveStop();
+    if(markerDone.exchange(false)) {
+        char info[160];snprintf(info,sizeof info,"Icon trial: moved %u skipped %u binds %u target miss %u guard %u fault %u",markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load());
+        note(info,8.0f);
+    }
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
@@ -1264,11 +1394,16 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 63: feature probe 10s - open map",3.0f);
-                else note("Native Map 63: probe unavailable - retry",3.0f);
-            } else note("Native Map 63: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 64: feature probe 10s - open map",3.0f);
+                else note("Native Map 64: probe unavailable - retry",3.0f);
+            } else note("Native Map 64: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
-            note("Native Map 63: switch map OFF with TV+Y first",3.0f);
+            if(markerTrial.exchange(false))note("Native Map 64: icon trial stopped",2.0f);
+            else if(!markerOwner.load()&&installTargetHook()) {
+                markerCache={};markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
+                markerBudget=300;markerDone=false;markerTrial=true;
+                note("Native Map 64: native icon relocation trial",3.0f);
+            } else note("Native Map 64: icon target hook unavailable",3.0f);
         }
     } else if((pressed&VPAD_BUTTON_Y)&&!(action&VPAD_BUTTON_X)) {
         if(state==idle) {
@@ -1276,7 +1411,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             if(state==recording)note("Sheikah Slate U: ON",2.0f);
             else note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
         } else if(state==recording&&liveRoute) {
-            previewMode=0;state=stopping;
+            markerTrial=false;previewMode=0;state=stopping;
             note("Sheikah Slate U: OFF",2.0f);
         }
     }
@@ -1291,6 +1426,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     if(token.probeDrc)++native::drcInterest;
     real_GameSceneLayout(userPtr,step);
     native::previewFinishTV(token);
+    if(token.markerTV)native::finishMarkerFrame();
     if(token.featureTV)native::finishFeature();
     if(token.routeDrc) {
         if(native::liveRoute) {
@@ -1308,6 +1444,8 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
 DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     native::FeatureVisit featureVisit(pane,drawInfo,caller);
+    native::MarkerVisit markerVisit(pane,drawInfo,caller);
+    if(markerVisit.suppress)return; // the identical native branch already returned in the map capture this pass
     uintptr_t previous=0;
     const bool traced=native::traceEnter(reinterpret_cast<uintptr_t>(pane),previous);
     const bool sourceScope=native::beginCapturePane(pane);
@@ -1347,6 +1485,10 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
         }
     }
     real_PaneDraw(pane,drawInfo);
+    if(auto* marker=native::takeMarkerMove(markerVisit)) {
+        real_PaneDraw(marker,drawInfo); // active TV capture DrawInfo, no new pass; later call is suppressed exactly once
+        native::completeMarkerMove();
+    }
     if(sourceScope)native::captureOwner=0;
     native::traceLeave(traced,previous);
 }
@@ -1435,22 +1577,22 @@ static bool install() {
     }
     return true;
 }
+static bool installTargetHook() {
+    if(targetTried)return targetReady;
+    targetTried=true;
+    if(hookCount>=sizeof handles/sizeof handles[0])return false;
+    function_replacement_data_t h=REPLACE_FUNCTION_FOR_PROCESS(GX2SetColorBuffer,LIBRARY_GX2,GX2SetColorBuffer,FP_TARGET_PROCESS_GAME);
+    bool active=false;
+    if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
+    ++hookCount;targetReady=active;return active;
+}
 static bool installDiagnostics() {
     if(diagTried)return diagReady;
     diagTried=true;
-    function_replacement_data_t hooks[]={
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetColorBuffer,LIBRARY_GX2,GX2SetColorBuffer,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME),
-    };
-    for(auto& h:hooks) {
-        if(hookCount>=sizeof handles/sizeof handles[0])return false;
-        bool active=false;
-        if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
-        ++hookCount;
-        if(!active)return false;
-    }
-    diagReady=true;
-    return true;
+    if(!installTargetHook()||hookCount>=sizeof handles/sizeof handles[0])return false;
+    function_replacement_data_t h=REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME);
+    bool active=false;
+    if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
+    ++hookCount;diagReady=active;return active;
 }
-
 }
