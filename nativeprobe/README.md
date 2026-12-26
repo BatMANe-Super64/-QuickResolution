@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.55
+# Native Map Probe v0.0.56
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -6,7 +6,7 @@ It validates two Wii U v208 instruction signatures from the Cemu GUI patch befor
 ## One capture
 1. Replace the existing MapProbe.wps with the new test file (do not install both).
 2. Launch BOTW normally and wait until gameplay is active.
-3. Hold TV and press Y. Walk for about two seconds, open the normal map (minus), wait about three seconds, close it and walk until the saved notification.
+3. For passive capture, hold TV and L and press Y. Walk for about two seconds, open the normal map (minus), wait about three seconds, close it and walk until the saved notification.
 4. Retrieve native-map-probe.txt from the SD card. Repeating the chord appends another capture without rebooting.
 5. If the SIGNATURE row shows verified=0, native UI memory inspection is skipped. The native callback hook is enabled only after both signatures and pane names match, the map mode is valid, and the entry instruction is safe to relocate.
 
@@ -49,3 +49,7 @@ The v0.0.54 hardware capture verified both named map panes use the same base Pan
 The original TV layout must have just completed on the same render thread with both visible, verified map panes and a shared DrawInfo. Only the next DRC pass 9 RootPane caller (confirmed link PC 03C54500) is eligible, and the original DRC root must have drawn the visible normal-mode background using that same live DRC DrawInfo. Fresh UI lookup must still confirm map mode 0, exact same source pointers and matching base Draw slots with zero delta. Consume the ticket once, then call the original Pane::Draw trampoline with the current DRC DrawInfo after the DRC root's normal drawing. Map-only first; icons optional. No manual render-state writes, no offscreen copy/readback or GPU synchronization, no game object rewrites. A new draw can still disturb the engine's GPU state or fail due to implicit TV-only context; this is an experimental opt-in trial, not a release. Geometry unchanged; map may appear small, clipped or misplaced. Do not open full-screen map during the first preview; mode 1 is intentionally skipped.
 
 PREVIEW reports sourcePairs, DRCroots, backgroundMatches, attempts, mapReturned and iconReturned. DRC candidate binds, if present, indicate the original game renderer used during the preview, not proof of final display pixels. If the title locks up, restore v0.0.54. Standard TV+Y remains passive, and the hook remains pass-through outside the capture.
+
+## v0.0.56 — hardware-proven trigger
+
+The TV+D-pad test did not visibly arm on hardware. No native render-path changes from v0.0.55. Use TV+Y for map-only, TV+Y+X for map and icons, and TV+Y+L for passive capture. Hold any modifier before pressing Y; L takes priority. Repeat TV+Y to cancel replay during recording. The plugin announces its version and main shortcut at title initialization when the notification module is available, and capture activation reports 56. A missing notice does not itself establish that no log was produced.

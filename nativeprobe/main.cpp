@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.55. Observational only.
+// Super64 Native Map Probe v0.0.56. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 native layout and opt-in GamePad map trial");
-WUPS_PLUGIN_VERSION("v0.0.55");
+WUPS_PLUGIN_VERSION("v0.0.56");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -659,7 +659,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.55 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.56 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -726,7 +726,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.55\n");
+    fprintf(f,"END NativeMapProbe v0.0.56\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -779,6 +779,7 @@ ON_APPLICATION_START() {
     workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(!workerRunning){note("Native Map: worker unavailable");finish();return;}
     OSResumeThread(&worker);enabled=true;
+    note("Native Map 56: TV + Y for map trial",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -806,22 +807,23 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
-    const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_DOWN|VPAD_BUTTON_RIGHT)):0;
-    const bool chord=action!=0;
+    // TV+Y is the hardware-proven chord; D-pad combinations did not visibly arm the trial.
+    const bool chord=tv&&(held&VPAD_BUTTON_Y);
+    const uint32_t action=chord?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X|VPAD_BUTTON_L)):0;
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord) {
         if(state==idle) {
-            const unsigned mode=(action&VPAD_BUTTON_Y)?0:(action&VPAD_BUTTON_DOWN)?1:2;
+            const unsigned mode=(action&VPAD_BUTTON_L)?0:(action&VPAD_BUTTON_X)?2:1;
             begin(mode);
             if(state==recording) {
-                if(!mode)note("Native Map 55: recording 10s - open map, then close",3.0f);
-                else if(previewArmed)note(mode==1?"Native Map 55: map-only trial 10s":"Native Map 55: map + icons trial 10s",3.0f);
-                else note("Native Map 55: preview refused; diagnostic recording",3.0f);
+                if(!mode)note("Native Map 56: recording 10s - open map, then close",3.0f);
+                else if(previewArmed)note(mode==1?"Native Map 56: map-only trial 10s":"Native Map 56: map + icons trial 10s",3.0f);
+                else note("Native Map 56: preview refused; diagnostic recording",3.0f);
             }
         } else if(state==recording&&previewMode.exchange(0)) {
             // Cancellation never requires a render-thread lock.
             if(!lock.test_and_set()){if(state==recording)previewCancelled=1;lock.clear();}
-            note("Native Map 55: preview off",2.0f);
+            note("Native Map 56: preview off",2.0f);
         }
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
