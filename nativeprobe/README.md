@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.53
+# Native Map Probe v0.0.54
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -10,7 +10,7 @@ It validates two Wii U v208 instruction signatures from the Cemu GUI patch befor
 4. Retrieve native-map-probe.txt from the SD card. Repeating the chord appends another capture without rebooting.
 5. If the SIGNATURE row shows verified=0, native UI memory inspection is skipped. The native callback hook is enabled only after both signatures and pane names match, the map mode is valid, and the entry instruction is safe to relocate.
 
-No GX2CopySurface, GX2DrawDone, buffer writes, or per-frame SD writes. v0.0.53 conditionally installs one native pass-through instruction hook, removed with the other hooks at title exit. The SD writer runs once after each capture. This is not a live map display build. The addresses and structure offsets are version-specific hypotheses, not proof of correct GamePad routing.
+No GX2CopySurface, GX2DrawDone, buffer writes, or per-frame SD writes. v0.0.54 conditionally installs two native pass-through instruction hooks, removed with the other hooks at title exit. The SD writer runs once after each capture. This is not a live map display build. The addresses and structure offsets are version-specific hypotheses, not proof of correct GamePad routing.
 
 ## Public research references
 - [Cemu GUI patches](https://github.com/cemu-project/cemu_graphic_packs/blob/master/src/BreathOfTheWild/Graphics/patch_GUIAspectRatio.asm)
@@ -35,3 +35,9 @@ Preserves the 10-second v0.0.52 capture. At the first capture, after verifying b
 Look for LAYOUT status=active, PASS step=1 pass=8, actual passTarget dimensions, and scoped candidate counts in each ROW. If no candidate is scoped, the bind may occur outside layout or through recorded display lists; do not infer absence of a map. The hook is not yet a map display implementation.
 
 Reference: [WiiXLaunch layout callback](https://github.com/BladesawStudios/wiixlaunch-botw/blob/main/include/wiixlaunch/botw/graphics/gx2.hpp#L1117-L1223).
+
+## v0.0.54 — native pane and DRC draw contexts
+
+Hardware v0.0.53 captured 349/349 candidate binds within TV pass 8 and DRC draw passes 9, 13, 25 with no candidate binds. Preserve that layout hook and inspect the native map/icon pane virtual Draw and DrawSelf slots. The additional Pane::Draw hook is enabled only if at least one independently name-verified pane's virtual Draw slot matches the translated executable entry, that entry has a relocatable standard PPC prologue, and the version-scoped layout hook is active. The hook invokes the original exactly once with unchanged arguments. During recording, match only known pane pointers or a small DRC sampling window (first 32 draw calls per DRC pass/target). Log actual drawInfo addresses, pane names, call sites, visibility and vtable slots. No additional draws, pane mutations or render-state changes. Since the base Draw may be called by many panes, this second hook is a diagnostic, not intended for a release build. 
+
+Read PANEHOOK, PANE lines, and per-interval mapDraws, iconDraws, drcPaneSamples. DRC samples are bounded, not exhaustive. A drawInfo pointer is valid only during the original render invocation, not a safe object to cache and reuse later.

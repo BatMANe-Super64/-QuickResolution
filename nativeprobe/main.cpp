@@ -1,8 +1,8 @@
-// Super64 Native Map Probe v0.0.53. Observational only.
+// Super64 Native Map Probe v0.0.54. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
-// Version-gated pass-through native layout hook; no pane, GPU buffer or render state writes.
+// Version-gated pass-through native layout/pane hooks; no pane, GPU buffer or render state writes.
 #include <wups.h>
 #undef DECL_FUNCTION
 #include <function_patcher/function_patching.h>
@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 native layout and output routing diagnostic");
-WUPS_PLUGIN_VERSION("v0.0.53");
+WUPS_PLUGIN_VERSION("v0.0.54");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -38,13 +38,13 @@ static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool session=false, workerRunning=false, notifyReady=false;
 static std::atomic<bool> latched{false};
 static bool patcherReady=false;
-static PatchedFunctionHandle handles[5]{};
+static PatchedFunctionHandle handles[6]{};
 static unsigned hookCount=0, titleID=0;
 alignas(64) static OSThread worker;
 alignas(64) static unsigned char stack[32768];
 
 static constexpr uintptr_t switchSite=0x02F60204, creationSite=0x03A3EDC4;
-static constexpr uintptr_t layoutSite=0x0304A898;
+static constexpr uintptr_t layoutSite=0x0304A898, paneDrawSite=0x03C4AB08;
 static constexpr uintptr_t screenMgrGlobal=0x1047E650, mapMgrGlobal=0x104698F8;
 static constexpr uint32_t switchExpected=0x2C030000, creationExpected=0x817E000C;
 static constexpr unsigned screenIndex=42, maxRows=24;
@@ -59,6 +59,7 @@ struct Row {
     unsigned ms, tv, drc, candidates, padTargets, tvTargets, otherTargets;
     unsigned layoutCalls,layoutHUD,layoutPad,layoutWide,layoutUnknown;
     unsigned scopedCandidates,hudCandidates,padCandidates,wideCandidates;
+    unsigned mapDraws,iconDraws,drcPaneSamples;
     Surface target, candidate, tvSurface, drcSurface;
     UI ui;
 };
@@ -78,6 +79,7 @@ struct LayoutRecord {
     unsigned step,pass,count,candidates;
     uintptr_t rb,color;
     Surface target,lastBind;
+    unsigned drcSamples;
 };
 static LayoutRecord layouts[maxLayouts]{};
 static unsigned layoutUsed=0,layoutOverflow=0,layoutReadFailures=0,scopeMisses=0,generation=0;
@@ -86,12 +88,32 @@ struct LayoutScope {
     unsigned index=noLayout,epoch=0;
 };
 static LayoutScope scopes[8]{};
-struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; };
+struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; };
 static bool layoutRegistered=false,layoutActive=false;
 static int layoutPatchResult=0;
 static uint32_t layoutOriginalWord=0;
 static const char* layoutReason="not-attempted";
 static bool installLayout();
+// One extra observational hook; expensive name/vtable inspection is bounded.
+static std::atomic<uintptr_t> watchedMap{0},watchedIcon{0};
+static std::atomic<unsigned> drcInterest{0};
+static bool paneRegistered=false,paneActive=false;
+static int panePatchResult=0;
+static const char* paneReason="not-attempted";
+static uint32_t paneOriginalWord=0;
+static AddressCheck paneEntry{};
+struct DrawSlots { unsigned valid,vt,delta,draw,selfDelta,drawSelf; };
+static DrawSlots mapSlots{},iconSlots{};
+struct PaneDrawRecord {
+    unsigned kind,step,pass,w,h,count,infoValid,attrs;
+    uintptr_t pane,info,caller;
+    char name[25];
+    DrawSlots slots;
+};
+static constexpr unsigned maxPaneRows=128,maxDrcSamplesPerPass=32;
+static PaneDrawRecord paneRows[maxPaneRows]{};
+static unsigned paneUsed=0,paneOverflow=0;
+static bool installPane();
 static volatile uint32_t controlWord=0x4D415031u;
 static constexpr unsigned maxModules=128;
 struct ModuleRecord { char name[96]; uint32_t text,textSize,textOffset,data,dataSize,dataOffset,read,readSize,readOffset; };
@@ -220,6 +242,16 @@ static bool named(uintptr_t pane,const char* expected) {
     }
     return false;
 }
+static DrawSlots drawSlots(uintptr_t pane) {
+    DrawSlots v{};
+    if(!dataPtr(pane)||!readWord(pane+8,v.vt)||!dataPtr(v.vt))return v;
+    if(readWord(v.vt+0x88,v.delta)&&readWord(v.vt+0x8C,v.draw)&&
+       readWord(v.vt+0x90,v.selfDelta)&&readWord(v.vt+0x94,v.drawSelf))v.valid=1;
+    return v;
+}
+static bool safePrologue(uint32_t word) {
+    return word==0x7C0802A6u||((word&0xFFFF8000u)==0x94218000u&&!(word&3u));
+}
 static Pane inspectPane(uintptr_t ptr,const char* name) {
     Pane p{}; p.ptr=ptr;
     if(!ptr||!named(ptr,name))return p;
@@ -332,6 +364,7 @@ static LayoutToken enterLayout(const int* step) {
     auto& row=layouts[index];
     ++row.count;row.rb=rb;row.color=color;row.target=target;
     slot.index=index;
+    token.probeDrc=paneActive&&drawStep==1&&isPadSize(target)&&row.drcSamples<maxDrcSamplesPerPass;
     lock.clear();
     return token;
 }
@@ -355,11 +388,62 @@ static void associateLayout(const Surface& bindTarget) {
         return;
     }
 }
+static void copyPaneName(char (&out)[25],uintptr_t pane) {
+    out[0]=0;
+    if(!dataPtr(pane))return;
+    for(unsigned i=0;i<24;++i) {
+        auto a=pane+0x80+i;
+        if((i==0||(a&3u)==0)&&!mapped(a))break;
+        unsigned c=*reinterpret_cast<const volatile unsigned char*>(a);
+        if(!c)break;
+        out[i]=c>=32&&c<127?char(c):'?';out[i+1]=0;
+    }
+}
+static void observePane(void* p,void* drawInfo,uintptr_t caller) {
+    const auto pane=reinterpret_cast<uintptr_t>(p);
+    const unsigned kind=(pane==watchedMap.load()&&pane)?1:(pane==watchedIcon.load()&&pane)?2:0;
+    if(!kind&&!drcInterest.load())return;
+    if(lock.test_and_set()){++drops;return;}
+    if(state!=recording){lock.clear();return;}
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    LayoutRecord* layout=nullptr;
+    for(auto& slot:scopes) {
+        if(tid&&slot.owner.load()==tid&&slot.epoch==generation&&slot.index<layoutUsed) {
+            layout=&layouts[slot.index];break;
+        }
+    }
+    if(!layout){lock.clear();return;}
+    if(!kind) {
+        if(layout->step!=1||!isPadSize(layout->target)||layout->drcSamples>=maxDrcSamplesPerPass) {
+            lock.clear();return;
+        }
+        ++layout->drcSamples;++current.drcPaneSamples;
+    } else if(kind==1)++current.mapDraws;
+    else ++current.iconDraws;
+    unsigned i=0;
+    for(;i<paneUsed;++i) {
+        const auto& r=paneRows[i];
+        if(r.kind==kind&&r.step==layout->step&&r.pass==layout->pass&&r.pane==pane&&r.caller==caller)break;
+    }
+    if(i==paneUsed) {
+        if(paneUsed==maxPaneRows){++paneOverflow;lock.clear();return;}
+        auto& r=paneRows[paneUsed++];r={};
+        r.kind=kind;r.step=layout->step;r.pass=layout->pass;r.w=layout->target.w;r.h=layout->target.h;
+        r.pane=pane;r.caller=caller;
+        copyPaneName(r.name,pane);r.slots=drawSlots(pane);
+    }
+    auto& r=paneRows[i];++r.count;
+    r.info=reinterpret_cast<uintptr_t>(drawInfo);
+    r.infoValid=dataPtr(r.info)&&mapped(r.info);
+    readWord(pane+0x44,r.attrs);
+    lock.clear();
+}
 static void begin() {
     if(lock.test_and_set())return;
     if(state==idle) {
         used=0; drops=0; current={}; lastTarget={}; callerUsed=callerOverflow=0;
         layoutUsed=layoutOverflow=layoutReadFailures=scopeMisses=0;
+        paneUsed=paneOverflow=0;
         ++generation;
         collectModules();
         checkSwitch=checkAddress(translateText(switchSite),true);
@@ -377,12 +461,28 @@ static void begin() {
             else if(!ui.icon.nameOK||!ui.map.nameOK||!ui.modeOK||ui.mapMode>1)layoutReason="UI-not-ready";
             else if(!checkLayout.read||!checkLayout.physical)layoutReason="entry-unreadable";
             // Patcher relocates one instruction. Only a known-safe standard PPC prologue is allowed.
-            else if(checkLayout.word!=0x7C0802A6u&&
-                    ((checkLayout.word&0xFFFF8000u)!=0x94218000u||
-                     (checkLayout.word&3u)))layoutReason="unsupported-entry-word";
+            else if(!safePrologue(checkLayout.word))layoutReason="unsupported-entry-word";
             else {
                 layoutOriginalWord=checkLayout.word;
                 installLayout();
+            }
+        }
+        const auto ui=inspectUI();
+        watchedMap=ui.map.nameOK?ui.map.ptr:0;
+        watchedIcon=ui.icon.nameOK?ui.icon.ptr:0;
+        mapSlots=ui.map.nameOK?drawSlots(ui.map.ptr):DrawSlots{};
+        iconSlots=ui.icon.nameOK?drawSlots(ui.icon.ptr):DrawSlots{};
+        paneEntry=checkAddress(translateText(paneDrawSite),true);
+        if(!paneRegistered) {
+            if(!layoutActive) paneReason="layout-inactive";
+            else if(!ui.icon.nameOK||!ui.map.nameOK) paneReason="pane-names-unverified";
+            else if(!paneEntry.read||!paneEntry.physical) paneReason="entry-unreadable";
+            else if((!mapSlots.valid||mapSlots.draw!=paneEntry.address)&&
+                    (!iconSlots.valid||iconSlots.draw!=paneEntry.address)) paneReason="no-matching-vtable-slot";
+            else if(!safePrologue(paneEntry.word)) paneReason="unsupported-entry-word";
+            else {
+                paneOriginalWord=paneEntry.word;
+                installPane();
             }
         }
         start=OSGetTime(); next=start+OSMillisecondsToTicks(500);
@@ -419,6 +519,8 @@ static void sample(OSTime now) {
     if(used>=maxRows){state=ready;return;}
     current.ms=unsigned(OSTicksToMilliseconds(now-start));
     current.ui=inspectUI();
+    watchedMap=current.ui.map.nameOK?current.ui.map.ptr:0;
+    watchedIcon=current.ui.icon.nameOK?current.ui.icon.ptr:0;
     rows[used++]=current;
     current={}; next=now+OSMillisecondsToTicks(500);
     if(used>=maxRows||now-start>=OSMillisecondsToTicks(10000))state=ready;
@@ -449,11 +551,15 @@ static void printPane(FILE* f,const char* key,const Pane& p) {
 static void printCheck(FILE* f,const char* name,const AddressCheck& a) {
     fprintf(f,"ADDR %s ea=%08X valid=%u endValid=%u physical=%08X read=%u word=%08X\n",name,unsigned(a.address),a.validStart,a.validEnd,a.physical,a.read,a.word);
 }
+static void printSlots(FILE* f,const char* name,const DrawSlots& v) {
+    fprintf(f," %s valid=%u vt=%08X delta=%08X draw=%08X selfDelta=%08X drawSelf=%08X",
+            name,v.valid,v.vt,v.delta,v.draw,v.selfDelta,v.drawSelf);
+}
 static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.53 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.54 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -486,6 +592,20 @@ static bool writeReport() {
         printSurface(f,"passTarget",p.target);printSurface(f,"lastBind",p.lastBind);
         fputc('\n',f);
     }
+    printCheck(f,"paneDraw",paneEntry);
+    fprintf(f,"PANEHOOK status=%s active=%u result=%d originalWord=%08X rows=%u overflow=%u",
+            paneReason,unsigned(paneActive),panePatchResult,paneOriginalWord,paneUsed,paneOverflow);
+    printSlots(f,"mapSlots",mapSlots);printSlots(f,"iconSlots",iconSlots);fputc('\n',f);
+    for(unsigned i=0;i<paneUsed;++i) {
+        const auto& p=paneRows[i];
+        const char* kind=p.kind==1?"map":p.kind==2?"icon":"DRC";
+        const int owner=p.caller>=4?callerModule(p.caller-4):-1;
+        const unsigned linkPC=owner>=0&&owner==mainModule?unsigned(0x02000000u+p.caller-4-modules[owner].text):0;
+        fprintf(f,"PANE kind=%s step=%u pass=%u target=%ux%u name=%s pane=%08X info=%08X infoValid=%u caller=%08X linkPC=%08X count=%u flags=%02X alpha=%02X",
+                kind,p.step,p.pass,p.w,p.h,p.name,unsigned(p.pane),unsigned(p.info),p.infoValid,unsigned(p.caller),linkPC,p.count,(p.attrs>>24)&255,(p.attrs>>8)&255);
+        printSlots(f,"slots",p.slots);fputc('\n',f);
+    }
+    fprintf(f,"NOTE DRC pane sampling is bounded to the first 32 calls per layout pass/target; not a count of all DRC draws\n");
     fprintf(f,"NOTE layout association is same-thread callback scope, not GPU execution proof\n");
     fprintf(f,"NOTE bind target is last observed slot-0 binding, not proof of actual execution target (display lists may defer draws)\n");
     for(unsigned i=0;i<used;++i) {
@@ -496,12 +616,13 @@ static bool writeReport() {
         printSurface(f,"TV",r.tvSurface);printSurface(f,"DRC",r.drcSurface);
         fprintf(f," layoutCalls=%u HUD=%u layoutPad=%u layoutWide=%u layoutUnknown=%u scoped=%u hudCandidates=%u padCandidates=%u wideCandidates=%u",
                 r.layoutCalls,r.layoutHUD,r.layoutPad,r.layoutWide,r.layoutUnknown,r.scopedCandidates,r.hudCandidates,r.padCandidates,r.wideCandidates);
+        fprintf(f," mapDraws=%u iconDraws=%u drcPaneSamples=%u",r.mapDraws,r.iconDraws,r.drcPaneSamples);
         fprintf(f,"\n UI rootEA=%08X mapRootEA=%08X manager=%08X count=%u screen42=%08X mapMgr=%08X mode640=%u modeRead=%u",
                 unsigned(u.rootEA),unsigned(u.mapRootEA),unsigned(u.manager),u.count,unsigned(u.screen),unsigned(u.mapManager),u.mapMode,u.modeOK);
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.53\n");
+    fprintf(f,"END NativeMapProbe v0.0.54\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -520,13 +641,13 @@ static bool install();
 static void remove() {
     if(!patcherReady)return;
     unsigned n=0;
-    PatchedFunctionHandle retry[5]{};
+    PatchedFunctionHandle retry[6]{};
     while(hookCount) {
         auto h=handles[--hookCount];
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[n++]=h;
     }
     while(n)handles[hookCount++]=retry[--n];
-    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;}
+    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;}
 }
 static void finish() {
     enabled=false;
@@ -550,6 +671,7 @@ ON_APPLICATION_START() {
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=false;stop=false;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
+    paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(!workerRunning){note("Native Map: worker unavailable");finish();return;}
     OSResumeThread(&worker);enabled=true;
@@ -582,7 +704,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord&&state==idle) {
         begin();
-        if(state==recording)note("Native Map 53: recording 10s - open map, then close",3.0f);
+        if(state==recording)note("Native Map 54: recording 10s - open map, then close",3.0f);
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~VPAD_BUTTON_Y;buffers[i].trigger&=~VPAD_BUTTON_Y;buffers[i].release&=~VPAD_BUTTON_Y;
@@ -592,10 +714,32 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
 DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     native::LayoutToken token{};
     if(native::enabled&&native::state==native::recording)token=native::enterLayout(step);
+    if(token.probeDrc)++native::drcInterest;
     real_GameSceneLayout(userPtr,step);
+    if(token.probeDrc)--native::drcInterest;
     native::leaveLayout(token);
 }
+DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
+    if(native::enabled&&native::state==native::recording)
+        native::observePane(pane,drawInfo,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    real_PaneDraw(pane,drawInfo);
+}
 namespace native {
+static bool installPane() {
+    static constexpr uint64_t ids[]={0x00050000101C9300ULL,0x00050000101C9400ULL,0x00050000101C9500ULL};
+    if(!patcherReady||hookCount>=sizeof handles/sizeof handles[0]) {
+        paneReason="patcher-not-ready";return false;
+    }
+    function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(
+        PaneDraw,ids,3,"U-King.rpx",paneDrawSite-0x02000000u,208,208);
+    bool active=false;
+    auto result=FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active);
+    panePatchResult=int(result);
+    if(result!=FUNCTION_PATCHER_RESULT_SUCCESS){paneReason="patch-rejected";return false;}
+    ++hookCount;paneRegistered=true;paneActive=active;
+    paneReason=active?"active":"registered-inactive";
+    return active;
+}
 static bool installLayout() {
     static constexpr uint64_t ids[]={0x00050000101C9300ULL,0x00050000101C9400ULL,0x00050000101C9500ULL};
     if(!patcherReady||hookCount>=sizeof handles/sizeof handles[0]) {
