@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.65. Observational only.
+// Super64 Native Map Probe v0.0.66. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -27,10 +27,11 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <cmath>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 stabilized native GamePad texture-route trial");
-WUPS_PLUGIN_VERSION("v0.0.65");
+WUPS_PLUGIN_VERSION("v0.0.66");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -80,6 +81,7 @@ struct MarkerFrame {
     Surface target;
     MarkerGpuState gpu;
     unsigned sequence;uintptr_t geoFocus;bool terrainBG,terrainTile;
+    float rebase[3];unsigned corrected,alreadyLocal,rejected;
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
 };
 static MarkerCache markerCache{};
@@ -87,6 +89,7 @@ static MarkerFrame markerFrame{};
 static std::atomic<uintptr_t> markerOwner{0};
 static std::atomic<bool> markerTrial{false},markerDone{false};
 static std::atomic<unsigned> markerBudget{0},markerMoved{0},markerSkipped{0},markerGuard{0},markerTargetMiss{0},markerBinds{0},markerFaults{0};
+static std::atomic<unsigned> markerCorrected{0},markerLocal{0},markerReject{0};
 static uintptr_t markerCutCaller=0;
 static unsigned markerFrameIndex=0;
 // Sample only the first three TV passes; allocate on explicit marker trial, never at boot.
@@ -685,12 +688,14 @@ static void geoContext(const void* p) {
     if(geoActive()){++markerFrame.gpu.contextChanges;markerFrame.gpu.context=reinterpret_cast<uintptr_t>(p);}
 }
 static void geoUniform(bool block,unsigned offset,unsigned count,const void* data) {
+    // Keep only the observed model/projection register uploads, not unrelated uniforms.
+    if(block||!((count==12&&(offset==12||offset==16))||(count==16&&(offset==28||offset==32))))return;
     if(!geoActive()||!markerFrame.geoFocus||markerFrame.geoFocus!=markerFrame.current||!data)return;
     if(geoTrace->uniformCount>=sizeof geoTrace->uniforms/sizeof geoTrace->uniforms[0]){++geoTrace->uniformOverflow;return;}
     auto& r=geoTrace->uniforms[geoTrace->uniformCount++];r={};
     r.frame=markerFrame.sequence;r.moved=markerFrame.relocating;r.pane=markerFrame.current;r.block=block;r.offset=offset;r.requested=count;
     unsigned words=block?count/4:count;if(words>48)words=48;
-    r.copied=readGeoWords(reinterpret_cast<uintptr_t>(data),r.words,words);
+    for(;r.copied<words;++r.copied)if(!readWord(reinterpret_cast<uintptr_t>(data)+r.copied*4,r.words[r.copied]))break;
 }
 static void copyPaneName(char (&out)[25],uintptr_t pane);
 struct MarkerVisit {
@@ -734,6 +739,52 @@ struct MarkerVisit {
     }
     ~MarkerVisit(){if(active){markerFrame.current=previous;markerFrame.geoFocus=previousFocus;}}
 };
+// 0.0.65 confirmed the pane's 3x4 world matrix at +0x48 and native model
+// register uploads (offset 12 or 16, 12 words). Do not change pane memory or projection.
+// Rebase only the forwarded existing native model upload to the live capture origin.
+static bool readAffine(uintptr_t at,float (&m)[12]) {
+    if(!at||(at&3u)||!mapped(at)||!mapped(at+44))return false;
+    memcpy(m,reinterpret_cast<const void*>(at),sizeof m);
+    for(float x:m)if(!std::isfinite(x))return false;
+    return true;
+}
+static bool nearModel(float a,float b) {
+    return std::isfinite(a)&&std::isfinite(b)&&std::fabs(a-b)<=0.004f+0.00002f*std::fabs(b);
+}
+static bool deriveMarkerRebase(uintptr_t terrain,uintptr_t icon) {
+    float a[12]{},b[12]{};
+    if(!dataPtr(terrain)||!dataPtr(icon)||!readAffine(terrain+0x48,a)||!readAffine(icon+0x48,b))return false;
+    // These two verified panes share local transform and world linear basis. Only origin differs.
+    for(unsigned i=0;i<12;++i)if(i%4!=3&&!nearModel(a[i],b[i]))return false;
+    for(unsigned row=0;row<3;++row) {
+        const unsigned i=row*4+3;
+        const float delta=a[i]-b[i];
+        if(!std::isfinite(delta)||std::fabs(delta)>4096.0f)return false;
+        markerFrame.rebase[row]=delta;
+    }
+    return true;
+}
+static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const void* data,float (&out)[12]) {
+    if(count!=12||(offset!=12&&offset!=16)||!data)return data;
+    const auto owner=markerOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerFrame.relocating)return data;
+    auto& f=markerFrame;float world[12]{};
+    if(!dataPtr(f.current)||!readAffine(f.current+0x48,world)||
+       !readAffine(reinterpret_cast<uintptr_t>(data),out)) {
+        ++f.rejected;++markerReject;return data;
+    }
+    bool native=true,local=true;
+    for(unsigned i=0;i<12;++i) {
+        native=native&&nearModel(out[i],world[i]);
+        const float expect=world[i]+(i%4==3?f.rebase[i/4]:0.0f);
+        local=local&&nearModel(out[i],expect);
+    }
+    if(local){++f.alreadyLocal;++markerLocal;return data;}
+    if(!native){++f.rejected;++markerReject;return data;}
+    out[3]+=f.rebase[0];out[7]+=f.rebase[1];out[11]+=f.rebase[2];
+    ++f.corrected;++markerCorrected;
+    return out;
+}
 static void* takeMarkerMove(const MarkerVisit& v) {
     if(!v.mapPoint||!markerTrial.load()||state!=recording||previewMode.load()!=textureRouteMode)return nullptr;
     auto& f=markerFrame;
@@ -757,12 +808,18 @@ static void* takeMarkerMove(const MarkerVisit& v) {
     const auto slots=drawSlots(c.root);
     if(!slots.valid||slots.delta||slots.selfDelta||slots.draw!=paneEntry.address||
        slots.drawSelf!=translateText(0x03C4ABDCu)) {++markerGuard;return nullptr;}
+    if(!(geoHooksMask&(1u<<5))||!deriveMarkerRebase(f.map,c.child)){++markerGuard;return nullptr;}
     f.movedRoot=c.root;f.relocating=true;
     geoSnapshot("RELOCATE_ROOT",c.root,v.info);
     return reinterpret_cast<void*>(c.root);
 }
 static void completeMarkerMove() {
-    auto& f=markerFrame;f.relocating=false;f.moved=true;++markerMoved;
+    auto& f=markerFrame;f.relocating=false;++markerMoved;
+    if(f.targetChanged||f.rejected||(!f.corrected&&!f.alreadyLocal)) {
+        // One guarded attempt may have run. Preserve the original TV icons and stop if it was not validated.
+        f.moved=false;++markerFaults;markerTrial=false;return;
+    }
+    f.moved=true;
 }
 static void markerColor(const GX2ColorBuffer* b) {
     const auto owner=markerOwner.load(std::memory_order_relaxed);
@@ -1269,7 +1326,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.65 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.66 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -1353,7 +1410,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.65\n");
+    fprintf(f,"END NativeMapProbe v0.0.66\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -1362,8 +1419,9 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.65 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.66 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
+    fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
         const auto& r=geoTrace->panes[i];const auto& g=r.gpu;
         fprintf(out,"GEO frame=%u moved=%u name=%s pane=%08X info=%08X",r.frame,r.moved,r.name,unsigned(r.pane),unsigned(r.info));printSurface(out,"target",r.target);
@@ -1377,7 +1435,7 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.65\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.66\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static int writer(int,const char**) {
     while(!stop) {
@@ -1453,7 +1511,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 65: TV+Y map, TV+X icon trial",3.0f);
+    note("Native Map 66: TV+Y map, TV+X icon trial",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1485,7 +1543,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     timeout();settleLiveStop();
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
     if(markerDone.exchange(false)) {
-        char info[160];snprintf(info,sizeof info,"Icon trial: moved %u skipped %u binds %u target miss %u guard %u fault %u",markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load());
+        char info[180];snprintf(info,sizeof info,"Icon trial: moved %u skipped %u rebased %u local %u reject %u miss %u guard %u fault %u",markerMoved.load(),markerSkipped.load(),markerCorrected.load(),markerLocal.load(),markerReject.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load());
         note(info,8.0f);
     }
     const auto &p=buffers[0];
@@ -1498,18 +1556,21 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 65: feature probe 10s - open map",3.0f);
-                else note("Native Map 65: probe unavailable - retry",3.0f);
-            } else note("Native Map 65: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 66: feature probe 10s - open map",3.0f);
+                else note("Native Map 66: probe unavailable - retry",3.0f);
+            } else note("Native Map 66: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 if(!markerOwner.load())publishGeoTrace();
-                note("Native Map 65: icon trial stopped",2.0f);
+                note("Native Map 66: icon trial stopped",2.0f);
             } else if(!markerOwner.load()&&geoState.load()==0&&installTargetHook()&&ensureWorker()&&ensureGeoTrace()) {
                 installGeometryHooks();markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
-                markerBudget=300;markerDone=false;markerTrial=true;
-                note("Native Map 65: early icon relocation + geometry capture",3.0f);
-            } else note("Native Map 65: icon probe unavailable or saving",3.0f);
+                markerCorrected=markerLocal=markerReject=0;
+                if(geoHooksMask&(1u<<5)) {
+                    markerBudget=300;markerDone=false;markerTrial=true;
+                    note("Native Map 66: native icon coordinate rebase",3.0f);
+                } else {releaseGeoTrace();note("Native Map 66: model upload hook unavailable",3.0f);}
+            } else note("Native Map 66: icon probe unavailable or saving",3.0f);
         }
     } else if((pressed&VPAD_BUTTON_Y)&&!(action&VPAD_BUTTON_X)) {
         if(state==idle) {
@@ -1622,7 +1683,9 @@ DECL_FUNCTION(void,GX2SetContextState,GX2ContextState* context) {
     native::geoContext(context);real_GX2SetContextState(context);
 }
 DECL_FUNCTION(void,GX2SetVertexUniformReg,uint32_t offset,uint32_t count,const void* data) {
-    native::geoUniform(false,offset,count,data);real_GX2SetVertexUniformReg(offset,count,data);
+    alignas(16) float rebased[12];
+    const void* actual=native::correctedMarkerUpload(offset,count,data,rebased);
+    native::geoUniform(false,offset,count,actual);real_GX2SetVertexUniformReg(offset,count,actual);
 }
 DECL_FUNCTION(void,GX2SetVertexUniformBlock,uint32_t location,uint32_t size,const void* data) {
     native::geoUniform(true,location,size,data);real_GX2SetVertexUniformBlock(location,size,data);
