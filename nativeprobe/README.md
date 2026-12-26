@@ -84,3 +84,8 @@ No image data reads, copies, new draws, manual GPU state changes, layout mutatio
 ## v0.0.62 — independent probe shortcut
 
 Hardware reported that TV+L+Y activated the live map rather than the passive mode, possibly because TV+L is claimed by another Aroma plugin. Keep the v0.0.61 renderer and feature inventory unchanged. TV+Y toggles the live map, TV+X starts the passive 10-second feature probe (with the live map off). Separate button-edge detection avoids relying on a three-button chord. If TV+X is pressed while the live map is on, prompt to turn it off first. Hold TV and tap X in gameplay; remain in gameplay for two seconds, open fullscreen map for five seconds, then close it and wait for the saved notification.
+
+
+## v0.0.63 — lazy feature inventory allocation
+
+The v0.0.62 build (#301) was reported to prevent Aroma boot. The new feature inventory added approximately 480 KiB of static pane and texture records in v0.0.61; this is a plausible startup memory pressure regression, not a confirmed cause. Move both capture tables to a checked, nothrow allocation performed only on an explicit TV+X passive probe, only while idle. Release the tables after the SD report finishes (before returning to idle) and at quiescent title exit. Decline the probe if allocation is unavailable. The native v0.0.60 texture route, TV+Y toggle, full-map fallback, and breathing/touch behaviour remain unchanged. No new boot-time allocations or renderer changes. If boot still fails, remove this plugin and restore the user-confirmed v0.0.60 artifact rather than modifying the rest of Aroma.

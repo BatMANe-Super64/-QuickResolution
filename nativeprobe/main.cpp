@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.62. Observational only.
+// Super64 Native Map Probe v0.0.63. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -24,10 +24,11 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 stabilized native GamePad texture-route trial");
-WUPS_PLUGIN_VERSION("v0.0.62");
+WUPS_PLUGIN_VERSION("v0.0.63");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -87,7 +88,15 @@ struct FeatureCapture {
     FeaturePane panes[featurePaneMax];
     FeatureBind binds[featureBindMax];
 };
-static FeatureCapture features[2]{};
+// Large feature tables are allocated only for an explicit probe, never at Aroma startup.
+static FeatureCapture* features=nullptr;
+static bool ensureFeatureBuffer() {
+    if(!features)features=new(std::nothrow) FeatureCapture[2]{};
+    return features!=nullptr;
+}
+static void releaseFeatureBuffer() {
+    delete[] features;features=nullptr;
+}
 static std::atomic<bool> featureDone[2]{};
 static std::atomic<uintptr_t> featureOwner{0};
 static unsigned featureMode=0,featureCurrent=featureNone,featureLastMode=featureNone,featureStable=0;
@@ -408,7 +417,7 @@ static Surface layoutTarget(uintptr_t step,uint32_t drawStep,uintptr_t& rb,uintp
 }
 static bool isPadSize(const Surface& s){return s.h==480&&(s.w==854||s.w==864);}
 static bool startFeature(uintptr_t tid,unsigned pass,const Surface& target) {
-    if(!tid||liveRoute||featureOwner.load()||(featureDone[0]&&featureDone[1]))return false;
+    if(!tid||liveRoute||!features||featureOwner.load()||(featureDone[0]&&featureDone[1]))return false;
     const UI ui=inspectUI();
     if(!ui.modeOK||ui.mapMode>1){featureLastMode=featureNone;featureStable=0;return false;}
     const unsigned mode=ui.mapMode;
@@ -838,6 +847,7 @@ static void observePane(void* p,void* drawInfo,uintptr_t caller) {
 static void begin(unsigned requested=0) {
     if(lock.test_and_set())return;
     if(state==idle) {
+        if(requested==0&&!ensureFeatureBuffer()){lock.clear();return;}
         used=0; drops=0; current={}; lastTarget={}; callerUsed=callerOverflow=0;
         layoutUsed=layoutOverflow=layoutReadFailures=scopeMisses=0;
         paneUsed=paneOverflow=0;
@@ -849,8 +859,10 @@ static void begin(unsigned requested=0) {
         featureLastMode=featureNone;featureStable=0;featureCurrent=featureNone;
         for(unsigned i=0;i<2;++i){
             featureDone[i]=false;
-            features[i].paneCount=features[i].bindCount=features[i].paneOverflow=features[i].bindOverflow=features[i].seen=0;
-            features[i].map=features[i].icon=0;features[i].target={};features[i].pass=0;
+            if(features) {
+                features[i].paneCount=features[i].bindCount=features[i].paneOverflow=features[i].bindOverflow=features[i].seen=0;
+                features[i].map=features[i].icon=0;features[i].target={};features[i].pass=0;
+            }
         }
         capturePane=0;sourceDesc={};sourceUpdates=0;swapPrepared=swapGuard=textSuppressed=0;
         publishedCount=publishBusy=routePasses=routeBgCalls=routeNoSource=routeExpired=routeBusy=routeModeSkip=routeIdentitySkip=routeReuse=0;
@@ -1002,6 +1014,7 @@ static void printSlots(FILE* f,const char* name,const DrawSlots& v) {
             name,v.valid,v.vt,v.delta,v.draw,v.selfDelta,v.drawSelf);
 }
 static void printFeatures(FILE* out) {
+    if(!features)return;
     for(unsigned mode=0;mode<2;++mode) {
         const auto& f=features[mode];
         fprintf(out,"FEATURE mode=%u captured=%u stablePasses=%u pass=%u panes=%u binds=%u paneOverflow=%u bindOverflow=%u map=%08X icon=%08X",
@@ -1058,7 +1071,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.62 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.63 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -1142,7 +1155,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.62\n");
+    fprintf(f,"END NativeMapProbe v0.0.63\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -1150,8 +1163,9 @@ static int writer(int,const char**) {
     while(!stop) {
         unsigned expected=ready;
         if(!featureOwner.load()&&state.compare_exchange_strong(expected,saving)) {
-            message=writeReport()?1u:2u;
-            state=idle;
+            const unsigned result=writeReport()?1u:2u;
+            releaseFeatureBuffer();
+            message=result;state=idle;
         }
         OSSleepTicks(OSMillisecondsToTicks(25));
     }
@@ -1190,6 +1204,8 @@ static void finish() {
     if(!session)return;
     session=false;
     if(workerRunning){stop=true;OSJoinThread(&worker,nullptr);workerRunning=false;}
+    // Do not reclaim a table still owned by a native callback during title teardown.
+    if(!featureOwner.load())releaseFeatureBuffer();
     if(notifyReady)NotificationModule_DeInitLibrary();
     notifyReady=false;
 }
@@ -1208,7 +1224,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 62: TV+Y map, TV+X probe",3.0f);
+    note("Native Map 63: TV+Y map, TV+X probe",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1248,10 +1264,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 62: feature probe 10s - open map",3.0f);
-            } else note("Native Map 62: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 63: feature probe 10s - open map",3.0f);
+                else note("Native Map 63: probe unavailable - retry",3.0f);
+            } else note("Native Map 63: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
-            note("Native Map 62: switch map OFF with TV+Y first",3.0f);
+            note("Native Map 63: switch map OFF with TV+Y first",3.0f);
         }
     } else if((pressed&VPAD_BUTTON_Y)&&!(action&VPAD_BUTTON_X)) {
         if(state==idle) {
