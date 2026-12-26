@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.47. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.1.0. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -185,27 +185,30 @@ static bool calibrateTile(OSTime now){
         if(now-calStart>OSMillisecondsToTicks(2000)){trial.why="tile-timeout";finishTrial(true);}
         return false;
     }
-    if(!copyingTiles){
-        if(writingList())return false;
-        OSTime t=OSGetTime();
-        pGX2CopySurface(&canvas[0],0,0,&canvas[1],0,0);
-        copyTicks=unsigned(OSGetTime()-t);
-        copyingTiles=true;trial.base=submittedStamp();trial.stamp=0;
-        return false;
-    }
     calPending=false;
-    for(auto& d:canvas)pDCInvalidateRange(d.image,d.imageSize);
-    mappedTile=indexTiles(static_cast<unsigned*>(canvas[0].image),static_cast<unsigned*>(canvas[1].image),canvas[0].imageSize/4);
-    if(!mappedTile||copyTicks>OSMillisecondsToTicks(35)){
-        trial.why=mappedTile?"tiled-copy-slow":tiles.duplicate?"duplicate-marker":
-            tiles.visible!=854*480?(tiles.swapped>200000?"marker-endian":"linear-upload"):
-            tiles.mapDiff?"map-copy-diff":"visible-copy-diff";
-        mappedTile=false;finishTrial(false);return false;
-    }
-    for(auto& d:canvas)clearCanvas(d);
-    clearCanvas(savedPad);
-    return true;
+    auto& d=canvas[0];
+    pDCInvalidateRange(d.image,d.imageSize);
+    auto* data=static_cast<unsigned*>(d.image);
+    mappedTile=indexTiles(data,data,d.imageSize/4);
+    if(!mappedTile){trial.why="private-index-failed";finishTrial(false);return false;}
+    // Private allocation only: no scanout submission or live framebuffer writes.
+    auto* original=static_cast<unsigned*>(malloc(192*192*4));
+    if(!original){mappedTile=false;trial.why="private-alloc-failed";finishTrial(false);return false;}
+    for(unsigned i=0;i<192*192;i++){original[i]=data[offsets[i]];data[offsets[i]]=original[i]^0x00ffffffu;}
+    pDCFlushRange(d.image,d.imageSize);
+    pDCInvalidateRange(d.image,d.imageSize);
+    for(unsigned i=0;i<192*192;i++)if(data[offsets[i]]!=(original[i]^0x00ffffffu))++tiles.mapDiff;
+    for(unsigned i=0;i<192*192;i++)data[offsets[i]]=original[i];
+    pDCFlushRange(d.image,d.imageSize);
+    pDCInvalidateRange(d.image,d.imageSize);
+    for(unsigned i=0;i<192*192;i++)if(data[offsets[i]]!=original[i])++tiles.copyDiff;
+    free(original);
+    mappedTile=!tiles.mapDiff&&!tiles.copyDiff;
+    trial.why=mappedTile?"private-write-restore-pass":"private-write-restore-fail";
+    finishTrial(false);
+    return false;
 }
+
 static void prepareTile(){
     if(trial.waiting>=0){
         if(!retiredTrial())return;
@@ -340,7 +343,7 @@ static bool saveMotion(){
     phase=2;
     if(!f)return false;
     auto& m=motion;
-    bool ok=fprintf(f,"MOTION v0.0.47 baselineSwaps=%u sampleSwaps=%u spanMs=%u baselineMaxMs=%u sampleMaxMs=%u queued=%u reads=%u changed=%u invalid=%u pending=%u\n",
+    bool ok=fprintf(f,"MOTION v0.1.0 baselineSwaps=%u sampleSwaps=%u spanMs=%u baselineMaxMs=%u sampleMaxMs=%u queued=%u reads=%u changed=%u invalid=%u pending=%u\n",
         m.baseline,m.active,unsigned((m.last-m.start)/OSMillisecondsToTicks(1)),
         unsigned(m.basePeak/OSMillisecondsToTicks(1)),unsigned(m.peak/OSMillisecondsToTicks(1)),
         m.queued,m.reads,m.updates,m.invalid,unsigned(flight))>0;
@@ -354,7 +357,7 @@ static bool saveMotion(){
     if(ok)ok=fprintf(f,"DRAIN intervals=%u observedUs=%u timeout=%u\n",profile.frames,
         profile.drainStart?us(unsigned(profile.drainEnd-profile.drainStart)):0u,unsigned(trial.blocked))>0;
     char tail[80],back[80]={};
-    int n=snprintf(tail,sizeof tail,"COMMIT 0.0.47 tick=%llu\n",(unsigned long long)OSGetTime());
+    int n=snprintf(tail,sizeof tail,"COMMIT 0.1.0 tick=%llu\n",(unsigned long long)OSGetTime());
     ok=ok&&fwrite(tail,1,n,f)==size_t(n)&&fflush(f)==0&&!ferror(f);
     phase=3;
     if(fclose(f)!=0||!ok)return false;
@@ -471,7 +474,7 @@ static bool saveTiming(){
     FILE* f=fopen(path,"a");
     if(!f){path="sd:/map-timing.txt";f=fopen(path,"a");}
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.47 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.1.0 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -1128,7 +1131,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.47 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.1.0 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -1170,7 +1173,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.47");
+WUPS_PLUGIN_VERSION("v0.1.0");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -1245,7 +1248,7 @@ static int writer(int,const char**){
             }
             phase=3;
             char tail[96],back[96]={};
-            int n=snprintf(tail,sizeof tail,"COMMIT 0.0.47 capture=%u tick=%llu\n",serial,(unsigned long long)OSGetTime());
+            int n=snprintf(tail,sizeof tail,"COMMIT 0.1.0 capture=%u tick=%llu\n",serial,(unsigned long long)OSGetTime());
             if(ok)ok=fwrite(tail,1,n,f)==size_t(n)&&fflush(f)==0;
             if(ferror(f))ok=false;
             if(!ok)sdError=errno;
