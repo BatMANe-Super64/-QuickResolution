@@ -1,8 +1,8 @@
-// Super64 Native Map Probe v0.0.52. Observational only.
+// Super64 Native Map Probe v0.0.53. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
-// No game code, pane, GPU buffer, or render state is modified.
+// Version-gated pass-through native layout hook; no pane, GPU buffer or render state writes.
 #include <wups.h>
 #undef DECL_FUNCTION
 #include <function_patcher/function_patching.h>
@@ -19,12 +19,13 @@
 #include <notifications/notifications.h>
 #include <atomic>
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
-WUPS_PLUGIN_DESCRIPTION("Read-only BOTW v208 UI and output routing diagnostic");
-WUPS_PLUGIN_VERSION("v0.0.52");
+WUPS_PLUGIN_DESCRIPTION("BOTW v208 native layout and output routing diagnostic");
+WUPS_PLUGIN_VERSION("v0.0.53");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -37,12 +38,13 @@ static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool session=false, workerRunning=false, notifyReady=false;
 static std::atomic<bool> latched{false};
 static bool patcherReady=false;
-static PatchedFunctionHandle handles[4]{};
+static PatchedFunctionHandle handles[5]{};
 static unsigned hookCount=0, titleID=0;
 alignas(64) static OSThread worker;
 alignas(64) static unsigned char stack[32768];
 
 static constexpr uintptr_t switchSite=0x02F60204, creationSite=0x03A3EDC4;
+static constexpr uintptr_t layoutSite=0x0304A898;
 static constexpr uintptr_t screenMgrGlobal=0x1047E650, mapMgrGlobal=0x104698F8;
 static constexpr uint32_t switchExpected=0x2C030000, creationExpected=0x817E000C;
 static constexpr unsigned screenIndex=42, maxRows=24;
@@ -55,6 +57,8 @@ struct UI {
 };
 struct Row {
     unsigned ms, tv, drc, candidates, padTargets, tvTargets, otherTargets;
+    unsigned layoutCalls,layoutHUD,layoutPad,layoutWide,layoutUnknown;
+    unsigned scopedCandidates,hudCandidates,padCandidates,wideCandidates;
     Surface target, candidate, tvSurface, drcSurface;
     UI ui;
 };
@@ -67,6 +71,27 @@ static AddressCheck checkSwitch{},checkCreation{},checkMapUpdate{},checkLayout{}
 struct Caller { unsigned kind; uintptr_t lr; unsigned count; Surface last; };
 static Caller callers[24]{};
 static unsigned callerUsed=0, callerOverflow=0;
+// Scope rows are keyed by draw step, pass and target dimensions, not a last-GX2-bind heuristic.
+// Per-thread scope is valid only during the original callback. No lock is held across the original.
+static constexpr unsigned maxLayouts=48, noLayout=0xFFFFFFFFu;
+struct LayoutRecord {
+    unsigned step,pass,count,candidates;
+    uintptr_t rb,color;
+    Surface target,lastBind;
+};
+static LayoutRecord layouts[maxLayouts]{};
+static unsigned layoutUsed=0,layoutOverflow=0,layoutReadFailures=0,scopeMisses=0,generation=0;
+struct LayoutScope {
+    std::atomic<uintptr_t> owner{0};
+    unsigned index=noLayout,epoch=0;
+};
+static LayoutScope scopes[8]{};
+struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; };
+static bool layoutRegistered=false,layoutActive=false;
+static int layoutPatchResult=0;
+static uint32_t layoutOriginalWord=0;
+static const char* layoutReason="not-attempted";
+static bool installLayout();
 static volatile uint32_t controlWord=0x4D415031u;
 static constexpr unsigned maxModules=128;
 struct ModuleRecord { char name[96]; uint32_t text,textSize,textOffset,data,dataSize,dataOffset,read,readSize,readOffset; };
@@ -235,20 +260,131 @@ static UI inspectUI() {
 static Surface metadata(const GX2Surface& s) {
     return {s.width,s.height,reinterpret_cast<uintptr_t>(s.image)};
 }
+// Source: WiiXLaunch BOTW v208 GameScene_Layout draw callback and agl render-buffer layout.
+// Descriptor reads are guarded; the image address is metadata only and is never dereferenced.
+static Surface layoutTarget(uintptr_t step,uint32_t drawStep,uintptr_t& rb,uintptr_t& color) {
+    Surface result{};
+    if(drawStep!=1)return result;
+    rb=readPtr(step+12);
+    if(!rb)return result;
+    uintptr_t target=readPtr(rb+0x1C);
+    if(!target||!dataPtr(target+0xBC))return result;
+    color=target+0xBC;
+    const uintptr_t p=color+offsetof(GX2ColorBuffer,surface);
+    uint32_t w=0,h=0,image=0;
+    if(!readWord(p+offsetof(GX2Surface,width),w)||
+       !readWord(p+offsetof(GX2Surface,height),h)||
+       !readWord(p+offsetof(GX2Surface,image),image))return result;
+    if(!w||!h||w>8192||h>8192||!image)return result;
+    return {w,h,image};
+}
+static bool isPadSize(const Surface& s){return s.h==480&&(s.w==854||s.w==864);}
+static LayoutToken enterLayout(const int* step) {
+    LayoutToken token{};
+    if(state!=recording)return token;
+    const uintptr_t tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    if(tid) {
+        for(auto& slot:scopes) {
+            if(slot.owner.load()==tid) {
+                token={&slot,slot.index,slot.epoch,false};
+                break;
+            }
+        }
+        if(!token.scope)for(auto& slot:scopes) {
+            uintptr_t free=0;
+            if(slot.owner.compare_exchange_strong(free,tid)) {
+                token={&slot,noLayout,0,true};
+                break;
+            }
+        }
+    }
+    // Suppress an outer association even when a nested entry loses the sampling lock.
+    if(token.scope){token.scope->index=noLayout;token.scope->epoch=0;}
+    if(lock.test_and_set()){++drops;return token;}
+    if(state!=recording){lock.clear();return token;}
+    if(!token.scope){++scopeMisses;lock.clear();return token;}
+    auto& slot=*token.scope;
+    slot.epoch=generation;
+    ++current.layoutCalls;
+    const uintptr_t ptr=reinterpret_cast<uintptr_t>(step);
+    uint32_t drawStep=0,pass=0;
+    if(!dataPtr(ptr)||!readWord(ptr,drawStep)||!readWord(ptr+20,pass)) {
+        ++layoutReadFailures;lock.clear();return token;
+    }
+    uintptr_t rb=0,color=0;
+    Surface target=layoutTarget(ptr,drawStep,rb,color);
+    if(drawStep==1) {
+        if(!target.image)++layoutReadFailures;
+        if(pass==8)++current.layoutHUD;
+        if(isPadSize(target))++current.layoutPad;
+        else if(target.w>=1000)++current.layoutWide;
+        else ++current.layoutUnknown;
+    }
+    unsigned index=0;
+    for(;index<layoutUsed;++index) {
+        const auto& r=layouts[index];
+        if(r.step==drawStep&&r.pass==pass&&r.target.w==target.w&&r.target.h==target.h)break;
+    }
+    if(index==layoutUsed) {
+        if(layoutUsed>=maxLayouts){++layoutOverflow;lock.clear();return token;}
+        layouts[layoutUsed++]={drawStep,pass,0,0,rb,color,target,{}};
+    }
+    auto& row=layouts[index];
+    ++row.count;row.rb=rb;row.color=color;row.target=target;
+    slot.index=index;
+    lock.clear();
+    return token;
+}
+static void leaveLayout(const LayoutToken& t) {
+    if(!t.scope)return;
+    t.scope->index=t.previous;t.scope->epoch=t.epoch;
+    if(t.root)t.scope->owner.store(0);
+}
+static void associateLayout(const Surface& bindTarget) {
+    // Only candidate binds call this, under the same capture lock as layout row creation.
+    const uintptr_t tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    if(!tid)return;
+    for(auto& slot:scopes) {
+        if(slot.owner.load()!=tid||slot.epoch!=generation||slot.index>=layoutUsed)continue;
+        auto& row=layouts[slot.index];
+        ++row.candidates;row.lastBind=bindTarget;
+        ++current.scopedCandidates;
+        if(row.step==1&&row.pass==8)++current.hudCandidates;
+        if(isPadSize(row.target))++current.padCandidates;
+        else if(row.target.w>=1000)++current.wideCandidates;
+        return;
+    }
+}
 static void begin() {
     if(lock.test_and_set())return;
     if(state==idle) {
         used=0; drops=0; current={}; lastTarget={}; callerUsed=callerOverflow=0;
+        layoutUsed=layoutOverflow=layoutReadFailures=scopeMisses=0;
+        ++generation;
         collectModules();
         checkSwitch=checkAddress(translateText(switchSite),true);
         checkCreation=checkAddress(translateText(creationSite),true);
         checkMapUpdate=checkAddress(translateText(0x02F5F8A4),false);
-        checkLayout=checkAddress(translateText(0x0304A898),false);
+        checkLayout=checkAddress(translateText(layoutSite),true);
         checkGlobal=checkAddress(translateData(screenMgrGlobal),false);
         checkControl=checkAddress(reinterpret_cast<uintptr_t>(&controlWord),true);
         switchWord=checkSwitch.word;creationWord=checkCreation.word;
         verified=checkSwitch.read&&checkCreation.read&&switchWord==switchExpected&&creationWord==creationExpected;
         selectDataRoots();
+        if(!layoutRegistered) {
+            auto ui=inspectUI();
+            if(!verified)layoutReason="signature-mismatch";
+            else if(!ui.icon.nameOK||!ui.map.nameOK||!ui.modeOK||ui.mapMode>1)layoutReason="UI-not-ready";
+            else if(!checkLayout.read||!checkLayout.physical)layoutReason="entry-unreadable";
+            // Patcher relocates one instruction. Only a known-safe standard PPC prologue is allowed.
+            else if(checkLayout.word!=0x7C0802A6u&&
+                    ((checkLayout.word&0xFFFF8000u)!=0x94218000u||
+                     (checkLayout.word&3u)))layoutReason="unsupported-entry-word";
+            else {
+                layoutOriginalWord=checkLayout.word;
+                installLayout();
+            }
+        }
         start=OSGetTime(); next=start+OSMillisecondsToTicks(500);
         state=recording;
     }
@@ -272,6 +408,7 @@ static void texture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
         current.candidate=metadata(s);
         current.target=lastTarget;
         observeCaller(0,caller,lastTarget);
+        associateLayout(lastTarget);
         if(lastTarget.h==480&&(lastTarget.w==854||lastTarget.w==864))++current.padTargets;
         else if(lastTarget.w>=1000)++current.tvTargets;
         else ++current.otherTargets;
@@ -316,7 +453,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.52 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.53 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -340,6 +477,16 @@ static bool writeReport() {
             printCheck(f,"caller-4",checkAddress(pc,false));
         }
     }
+    fprintf(f,"LAYOUT status=%s active=%u result=%d originalWord=%08X rows=%u overflow=%u readFailures=%u scopeMisses=%u\n",
+            layoutReason,unsigned(layoutActive),layoutPatchResult,layoutOriginalWord,layoutUsed,layoutOverflow,layoutReadFailures,scopeMisses);
+    for(unsigned i=0;i<layoutUsed;++i) {
+        const auto& p=layouts[i];
+        fprintf(f,"PASS step=%u pass=%u calls=%u candidates=%u rb=%08X color=%08X",
+                p.step,p.pass,p.count,p.candidates,unsigned(p.rb),unsigned(p.color));
+        printSurface(f,"passTarget",p.target);printSurface(f,"lastBind",p.lastBind);
+        fputc('\n',f);
+    }
+    fprintf(f,"NOTE layout association is same-thread callback scope, not GPU execution proof\n");
     fprintf(f,"NOTE bind target is last observed slot-0 binding, not proof of actual execution target (display lists may defer draws)\n");
     for(unsigned i=0;i<used;++i) {
         const auto& r=rows[i];const auto& u=r.ui;
@@ -347,12 +494,14 @@ static bool writeReport() {
                 r.ms,r.tv,r.drc,r.candidates,r.padTargets,r.tvTargets,r.otherTargets);
         printSurface(f,"lastBindTarget",r.target); printSurface(f,"source",r.candidate);
         printSurface(f,"TV",r.tvSurface);printSurface(f,"DRC",r.drcSurface);
+        fprintf(f," layoutCalls=%u HUD=%u layoutPad=%u layoutWide=%u layoutUnknown=%u scoped=%u hudCandidates=%u padCandidates=%u wideCandidates=%u",
+                r.layoutCalls,r.layoutHUD,r.layoutPad,r.layoutWide,r.layoutUnknown,r.scopedCandidates,r.hudCandidates,r.padCandidates,r.wideCandidates);
         fprintf(f,"\n UI rootEA=%08X mapRootEA=%08X manager=%08X count=%u screen42=%08X mapMgr=%08X mode640=%u modeRead=%u",
                 unsigned(u.rootEA),unsigned(u.mapRootEA),unsigned(u.manager),u.count,unsigned(u.screen),unsigned(u.mapManager),u.mapMode,u.modeOK);
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.52\n");
+    fprintf(f,"END NativeMapProbe v0.0.53\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -371,13 +520,13 @@ static bool install();
 static void remove() {
     if(!patcherReady)return;
     unsigned n=0;
-    PatchedFunctionHandle retry[4]{};
+    PatchedFunctionHandle retry[5]{};
     while(hookCount) {
         auto h=handles[--hookCount];
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[n++]=h;
     }
     while(n)handles[hookCount++]=retry[--n];
-    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;}
+    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;}
 }
 static void finish() {
     enabled=false;
@@ -400,6 +549,7 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=false;stop=false;
+    layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(!workerRunning){note("Native Map: worker unavailable");finish();return;}
     OSResumeThread(&worker);enabled=true;
@@ -432,14 +582,35 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord&&state==idle) {
         begin();
-        if(state==recording)note("Native Map 52: recording 10s - open map, then close",3.0f);
+        if(state==recording)note("Native Map 53: recording 10s - open map, then close",3.0f);
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~VPAD_BUTTON_Y;buffers[i].trigger&=~VPAD_BUTTON_Y;buffers[i].release&=~VPAD_BUTTON_Y;
     }
     return result;
 }
+DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
+    native::LayoutToken token{};
+    if(native::enabled&&native::state==native::recording)token=native::enterLayout(step);
+    real_GameSceneLayout(userPtr,step);
+    native::leaveLayout(token);
+}
 namespace native {
+static bool installLayout() {
+    static constexpr uint64_t ids[]={0x00050000101C9300ULL,0x00050000101C9400ULL,0x00050000101C9500ULL};
+    if(!patcherReady||hookCount>=sizeof handles/sizeof handles[0]) {
+        layoutReason="patcher-not-ready";return false;
+    }
+    function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(
+        GameSceneLayout,ids,3,"U-King.rpx",layoutSite-0x02000000u,208,208);
+    bool active=false;
+    auto result=FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active);
+    layoutPatchResult=int(result);
+    if(result!=FUNCTION_PATCHER_RESULT_SUCCESS){layoutReason="patch-rejected";return false;}
+    ++hookCount;layoutRegistered=true;layoutActive=active;
+    layoutReason=active?"active":"registered-inactive";
+    return active;
+}
 static bool install() {
     if(patcherReady)remove();
     if(patcherReady||FunctionPatcher_InitLibrary()!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
