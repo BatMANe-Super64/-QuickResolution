@@ -52,13 +52,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: MapProbe-v0.0.47
+          name: MapProbe-v0.1.0
           path: |
             MapProbe.wps
             SHA256SUMS.txt
           if-no-files-found: error
-      - name: Recover build if artifact quota is exhausted
-        if: failure() && steps.upload.outcome == 'failure'
-        run: |
-          sha256sum MapProbe.wps
-          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP047 /'
