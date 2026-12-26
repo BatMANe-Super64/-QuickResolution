@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.67. Persistent native terrain and markers.
+// Super64 Native Map Probe v0.0.68. Persistent native map, markers and native scale test.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -30,8 +30,8 @@
 #include <cmath>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
-WUPS_PLUGIN_DESCRIPTION("BOTW v208 live native GamePad map and markers");
-WUPS_PLUGIN_VERSION("v0.0.67");
+WUPS_PLUGIN_DESCRIPTION("BOTW v208 live native GamePad map, markers and scale test");
+WUPS_PLUGIN_VERSION("v0.0.68");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -45,6 +45,13 @@ static unsigned geoHooksMask=0;
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool session=false, workerRunning=false, notifyReady=false;
 static std::atomic<uint32_t> latched{0};
+// Zoom is entirely event-driven. No polling, draw hook, or new startup allocation.
+static std::atomic_flag zoomGate=ATOMIC_FLAG_INIT;
+static std::atomic<uintptr_t> zoomManager{0};
+static std::atomic<int> zoomExpected{-1};
+static constexpr uintptr_t zoomActionSite=0x02136C20u,zoomSetterSite=0x02E17504u;
+static constexpr uintptr_t zoomGetterSite=0x0320FADCu,gdtManagerGlobal=0x1046D5B0u,safeStringVtable=0x10263910u;
+static constexpr char zoomFlagName[]="App_Map_ForceSetScaleLevelWhenMiniMap";
 static bool patcherReady=false;
 static PatchedFunctionHandle handles[24]{};
 static unsigned hookCount=0, titleID=0;
@@ -430,6 +437,114 @@ static UI inspectUI() {
         if(alt.icon.nameOK||(!ui.manager&&alt.manager))return alt;
     }
     return ui;
+}
+// Wii U v208 ChangeMiniMapScale::oneShot_ calls the dedicated native setter
+// with (ScaleLevel, 0). Confirm that exact relative BL and the zero argument
+// in the title's actual code before calling it, not merely an assumed address.
+static uintptr_t verifyZoomSetter() {
+    if(!verified||mainModule<0)return 0;
+    const uintptr_t action=translateText(zoomActionSite),setter=translateText(zoomSetterSite);
+    uint32_t entry=0;
+    if(!action||!setter||!readWord(setter,entry)||!entry||entry==0xFFFFFFFFu)return 0;
+    bool zeroArg=false;
+    for(unsigned i=0;i<16;++i) {
+        const uintptr_t pc=action+i*4;
+        uint32_t w=0;
+        if(!readWord(pc,w))return 0;
+        if(w==0x38800000u)zeroArg=true; // li r4, 0
+        if((w&0xFC000003u)==0x48000001u) {
+            const uint32_t bits=w&0x03FFFFFCu;
+            const int32_t disp=int32_t((bits&0x02000000u)?(bits|0xFC000000u):bits);
+            if(uintptr_t(int64_t(pc)+disp)==setter)return zeroArg?setter:0;
+        }
+    }
+    return 0;
+}
+struct NativeFlagKey { const char* text; const void* vtable; };
+static bool readZoomLevel(const UI& ui,uintptr_t& manager,int& level) {
+    if(!verified||mainModule<0||!ui.modeOK||!ui.map.nameOK||!ui.icon.nameOK)return false;
+    const auto& mod=modules[mainModule];
+    const uintptr_t managerEA=ui.rootEA==screenMgrGlobal?gdtManagerGlobal:translateData(gdtManagerGlobal);
+    const uintptr_t vt=ui.rootEA==screenMgrGlobal?safeStringVtable:translateData(safeStringVtable);
+    const uintptr_t getter=translateText(zoomGetterSite);
+    if(!managerEA||!vt||!getter||!mapped(vt)||!mapped(vt+4)||
+       !(inside(mod.data,mod.dataSize,vt,8)||inside(mod.read,mod.readSize,vt,8)))return false;
+    manager=readPtr(managerEA);
+    if(!manager)return false;
+    const uintptr_t slot=readPtr(manager+0x700),core=slot?readPtr(slot):0;
+    uint32_t count=0,flagsWord=0,entry=0;
+    if(!core||!readWord(core+0x10,count)||!count||count>100000||
+       !readPtr(core+0x18)||!readWord(manager+0x704,flagsWord)||
+       !readWord(getter,entry)||!entry||entry==0xFFFFFFFFu)return false;
+    // WiiXLaunch v208 s32 getter: (core, out, SafeString*, flags, 1).
+    // SafeString on this ABI is {char pointer, vtable pointer}; flags byte is
+    // the most significant byte of the big-endian word at manager+0x704.
+    const NativeFlagKey key{zoomFlagName,reinterpret_cast<const void*>(vt)};
+    using GetS32=int(*)(void*,int*,const NativeFlagKey*,uint8_t,int);
+    int value=-99;
+    if(!reinterpret_cast<GetS32>(getter)(reinterpret_cast<void*>(core),&value,&key,uint8_t(flagsWord>>24),1)||
+       value < -1||value > 3)return false;
+    level=value;return true;
+}
+static bool freshZoomMap(const UI& ui) {
+    if(!liveRoute||state!=recording||previewMode.load()!=textureRouteMode||!ui.modeOK||ui.mapMode!=0)return false;
+    if(routeSourceLock.test_and_set())return false;
+    const auto now=OSGetTime();
+    const bool fresh=published.serial&&published.epoch==generation&&published.desc.surface.image&&
+        published.map==ui.map.ptr&&published.icon==ui.icon.ptr&&now>=published.tick&&
+        now-published.tick<=OSMillisecondsToTicks(120);
+    routeSourceLock.clear();
+    return fresh;
+}
+static bool nativeZoomCommand(int direction,bool quiet=false) {
+    // direction +1/-1 steps the game's documented level values; 0 restores
+    // automatic scale only if this plugin owns the current non-default value.
+    if(zoomGate.test_and_set())return false;
+    struct Unlock { ~Unlock(){zoomGate.clear();} } unlock;
+    const auto ui=inspectUI();
+    if(direction&&!freshZoomMap(ui)) {
+        if(!quiet)note("Native zoom: return to live gameplay first",2.0f);
+        return false;
+    }
+    if(!direction&&!zoomManager) {
+        if(!quiet)note("Native zoom: no plugin override owned",2.0f);
+        return true;
+    }
+    const uintptr_t setter=verifyZoomSetter();
+    uintptr_t manager=0;int current=-99;
+    if(!setter||!readZoomLevel(ui,manager,current)) {
+        if(!quiet)note("Native zoom: signature or flag guard failed",3.0f);
+        return false;
+    }
+    // Never replace a game-driven forced level (e.g. a mission) that we did not own.
+    if(zoomManager!=manager||current!=zoomExpected) {
+        zoomManager=0;zoomExpected=-1;
+    }
+    if(current!=-1&&!zoomManager) {
+        if(!quiet)note("Native zoom: game owns this scale; left unchanged",3.0f);
+        return false;
+    }
+    int wanted=-1;
+    if(direction>0)wanted=current<3?current+1:3;
+    else if(direction<0)wanted=current==-1?3:current-1;
+    if(wanted==current) {
+        if(!quiet)note(wanted==-1?"Native zoom: automatic":"Native zoom: reached level 3",2.0f);
+        return true;
+    }
+    // The original action passes precisely (s32 level, false). The flag's
+    // game-data declaration allows -1..3, is non-save and defaults to -1.
+    using SetScale=void(*)(int,uint32_t);
+    reinterpret_cast<SetScale>(setter)(wanted,0);
+    zoomManager=wanted==-1?0:manager;zoomExpected=wanted;
+    if(!quiet) {
+        int observed=-99;uintptr_t observedMgr=0;
+        const bool confirmed=readZoomLevel(ui,observedMgr,observed)&&observedMgr==manager&&observed==wanted;
+        char msg[112];
+        if(wanted==-1)snprintf(msg,sizeof msg,"Native zoom: auto (-1)%s",confirmed?" confirmed":" requested");
+        else snprintf(msg,sizeof msg,"Native zoom: level %d%s",wanted,confirmed?" confirmed":" requested");
+        note(msg,2.0f);
+    }
+    return true;
 }
 static Surface metadata(const GX2Surface& s) {
     return {s.width,s.height,reinterpret_cast<uintptr_t>(s.image)};
@@ -1494,11 +1609,11 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
-    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;
+    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 67: TV+Y map & markers; TV+X markers",3.0f);
+    note("Native Map 68: TV+Y map, TV+X markers, TV+Up/Down scale",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1536,15 +1651,17 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
     // Independent two-button chords avoid the TV+L shortcut used by other plugins.
-    const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X)):0;
+    const uint32_t zoomButtons=state==recording&&liveRoute?
+        (VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_RIGHT):0;
+    const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X|zoomButtons)):0;
     const uint32_t pressed=action&~latched.exchange(action);
     if(pressed&VPAD_BUTTON_X) {
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 67: feature probe 10s - open map",3.0f);
-                else note("Native Map 67: probe unavailable - retry",3.0f);
-            } else note("Native Map 67: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 68: feature probe 10s - open map",3.0f);
+                else note("Native Map 68: probe unavailable - retry",3.0f);
+            } else note("Native Map 68: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 note("Sheikah Slate U: markers OFF",2.0f);
@@ -1565,9 +1682,17 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
                 note(markers?"Sheikah Slate U: map & markers ON":"Sheikah Slate U: compass ON (markers unavailable)",2.0f);
             } else note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
         } else if(state==recording&&liveRoute) {
+            // Restore auto only if we still own a native level, before
+            // shutting off the live route. The flag itself is non-save.
+            if(zoomManager&&!nativeZoomCommand(0,true))
+                note("Native scale could not be restored; game owns it or flag unavailable",3.0f);
             markerTrial=false;previewMode=0;state=stopping;
             note("Sheikah Slate U: OFF",2.0f);
         }
+    } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
+        if(pressed&VPAD_BUTTON_RIGHT)nativeZoomCommand(0);
+        else if((pressed&VPAD_BUTTON_UP)&&!(pressed&VPAD_BUTTON_DOWN))nativeZoomCommand(1);
+        else if((pressed&VPAD_BUTTON_DOWN)&&!(pressed&VPAD_BUTTON_UP))nativeZoomCommand(-1);
     }
     if(action)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~action;buffers[i].trigger&=~action;buffers[i].release&=~action;
