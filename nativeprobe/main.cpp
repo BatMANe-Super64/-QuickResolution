@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.73. Bounded +/- control quad in native DRC picture draw.
+// Super64 Native Map Probe v0.0.74. Plain +/- glyphs using native quad geometry and constant texture selectors.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.73");
+WUPS_PLUGIN_VERSION("v0.0.74");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -64,13 +64,15 @@ static std::atomic<bool> touchZoomEnabled{false};
 static std::atomic<uint32_t> touchMapTick{0};
 static constexpr unsigned buttonLeft=14,buttonRight=92;
 static constexpr unsigned upperTop=156,upperBottom=228,lowerTop=242,lowerBottom=314;
-// A single small, original opaque +/- strip. No game image data is read or copied.
-static std::atomic<bool> visualControls{false},controlsReady{false},controlsInvalidate{false};
+// Three tiny strokes, using the known native quad. No generated texture, pixel allocation or upload.
+static std::atomic<bool> visualControls{false};
 static std::atomic<unsigned> controlsDrawn{0};
 static bool controlDrawHookTried=false;
-static constexpr unsigned controlsW=64,controlsH=128;
-alignas(64) static GX2Texture controlsTexture{};
-static void* controlsPixels=nullptr;
+// Latte SQ_TEX_RESOURCE_WORD4 selectors X,Y,Z,W at 16,19,22,25.
+// The hardware capture identified RGB with constant-one alpha (5).
+static constexpr uint32_t selectorMask=0x0FFF0000u;
+static constexpr uint32_t mapSelectors=(0u<<16)|(1u<<19)|(2u<<22)|(5u<<25);
+static constexpr uint32_t whiteSelectors=(5u<<16)|(5u<<19)|(5u<<22)|(5u<<25);
 // Hardware v0.0.69: level 0 is widest, level 3 closest.
 static constexpr int zoomInDirection=1,zoomOutDirection=-1;
 static bool patcherReady=false;
@@ -589,42 +591,6 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     }
     return true;
 }
-static bool ensureControlTexture() {
-    if(controlsReady)return true;
-    if(controlsPixels)return false;
-    auto& t=controlsTexture;t={};auto& surf=t.surface;
-    surf.dim=GX2_SURFACE_DIM_TEXTURE_2D;surf.width=controlsW;surf.height=controlsH;
-    surf.depth=1;surf.mipLevels=1;surf.format=GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
-    surf.aa=GX2_AA_MODE1X;surf.use=GX2_SURFACE_USE_TEXTURE;surf.tileMode=GX2_TILE_MODE_LINEAR_ALIGNED;
-    GX2CalcSurfaceSizeAndAlignment(&surf);
-    if(surf.pitch<controlsW||surf.pitch>4096||!surf.alignment||
-       (surf.alignment&(surf.alignment-1))||surf.alignment>0x10000||
-       surf.imageSize<surf.pitch*controlsH*4u||surf.imageSize>64*1024)return false;
-    controlsPixels=memalign(surf.alignment<64?64:surf.alignment,surf.imageSize);
-    if(!controlsPixels)return false;
-    surf.image=controlsPixels;
-    auto* pixels=static_cast<uint8_t*>(controlsPixels);
-    memset(pixels,0,surf.imageSize);
-    // Opaque dark, narrow panel with two plain light symbols, centered in the
-    // existing two touch hit zones. No dependency on the native alpha blend mode.
-    for(unsigned y=0;y<controlsH;++y)for(unsigned x=0;x<controlsW;++x) {
-        const int dx=int(x)-32,dy1=int(y)-29,dy2=int(y)-99;
-        const bool plus=(std::abs(dx)<=12&&std::abs(dy1)<=2)||(std::abs(dx)<=2&&std::abs(dy1)<=12);
-        const bool minus=std::abs(dx)<=12&&std::abs(dy2)<=2;
-        const bool edge=x<2||x>=controlsW-2||y<2||y>=controlsH-2||y==63||y==64;
-        auto* rgba=pixels+(y*surf.pitch+x)*4;
-        rgba[0]=plus||minus?244:edge?75:20;
-        rgba[1]=plus||minus?249:edge?105:34;
-        rgba[2]=plus||minus?252:edge?117:43;
-        rgba[3]=255;
-    }
-    t.viewFirstMip=0;t.viewNumMips=1;t.viewFirstSlice=0;t.viewNumSlices=1;
-    t.compMap=0x00010205u; // RGB with constant-one alpha, as in the hardware-proven map descriptor.
-    GX2InitTextureRegs(&t);
-    DCFlushRange(controlsPixels,surf.imageSize);
-    controlsInvalidate=true;controlsReady=true;
-    return true;
-}
 static void clearTouchSamples(VPADStatus* data,uint32_t count) {
     for(uint32_t i=0;i<count;++i) {
         data[i].tpNormal={};data[i].tpFiltered1={};data[i].tpFiltered2={};
@@ -1008,29 +974,36 @@ static void recordControlUniform(uint32_t offset,uint32_t count,const void* data
             nearModel(q.rectangle[2],-640.0f)&&nearModel(q.rectangle[3],360.0f);
     }
 }
-static bool makeControlModel(GX2PrimitiveMode mode,uint32_t count,const void* indices,uint32_t offset,
-                             uint32_t instances,float (&out)[12]) {
-    if(!controlScope()||!controlsReady||!liveRoute||state!=recording||previewMode.load()!=textureRouteMode||
+static bool makeControlModels(GX2PrimitiveMode mode,uint32_t count,const void* indices,uint32_t offset,
+                              uint32_t instances,float (&out)[3][12]) {
+    if(!controlScope()||!liveRoute||state!=recording||previewMode.load()!=textureRouteMode||
        !didBind||!routeTextPane.load())return false;
     auto& q=controlQuad;
     if(q.attempted)return false;
     q.attempted=true;
     if(q.binds!=1||!q.bound||!q.projectionOK||!q.rectangleOK||!q.modelOK||unsigned(mode)!=19||
-       count!=4||offset!=0||instances!=1||!indices)return false;
+       count!=4||offset!=0||instances!=1||!indices||
+       (swapDesc.regs[2]&selectorMask)!=mapSelectors)return false;
     const float w=q.rectangle[0],h=q.rectangle[1],depth=-q.model[11];
     // Confirm that the original model and projection cover the known 854x480
     // viewport before deriving the smaller local rectangle.
     if(std::fabs(q.projection[0]*w*0.5f/depth-1.0f)>0.01f||
        std::fabs(q.projection[5]*h*0.5f/depth-1.0f)>0.01f)return false;
-    const float sx=float(buttonRight-buttonLeft)/854.0f,sy=float(lowerBottom-upperTop)/480.0f;
-    const float dx=q.rectangle[2]+w*(float(buttonLeft+buttonRight)*0.5f/854.0f);
-    const float dy=q.rectangle[3]-h*(float(upperTop+lowerBottom)*0.5f/480.0f);
-    // Preserve the live model's Z and original projection. Scale its two
-    // local axes and translate the centered native quad into the left strip.
-    for(unsigned row=0;row<3;++row) {
-        unsigned i=row*4;
-        out[i]=q.model[i]*sx;out[i+1]=q.model[i+1]*sy;out[i+2]=q.model[i+2];
-        out[i+3]=q.model[i+3]+q.model[i]*dx+q.model[i+1]*dy;
+    // The actual glyphs are 34x34 and 34x6 pixels, centered within the
+    // same larger touch hit zones; all other map pixels remain unobscured.
+    const float cx=float(buttonLeft+buttonRight)*0.5f;
+    const float cyPlus=float(upperTop+upperBottom)*0.5f;
+    const float cyMinus=float(lowerTop+lowerBottom)*0.5f;
+    const float strokes[3][4]={{cx,cyPlus,34.0f,6.0f},{cx,cyPlus,6.0f,34.0f},{cx,cyMinus,34.0f,6.0f}};
+    for(unsigned stroke=0;stroke<3;++stroke) {
+        const float sx=strokes[stroke][2]/854.0f,sy=strokes[stroke][3]/480.0f;
+        const float dx=q.rectangle[2]+w*strokes[stroke][0]/854.0f;
+        const float dy=q.rectangle[3]-h*strokes[stroke][1]/480.0f;
+        for(unsigned row=0;row<3;++row) {
+            unsigned i=row*4;
+            out[stroke][i]=q.model[i]*sx;out[stroke][i+1]=q.model[i+1]*sy;out[stroke][i+2]=q.model[i+2];
+            out[stroke][i+3]=q.model[i+3]+q.model[i]*dx+q.model[i+1]*dy;
+        }
     }
     return true;
 }
@@ -1242,7 +1215,7 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     lastUsedSerial=serial;
     pad.info=info;pad.used=true;pad.swapped=false;
     controlQuad={};
-    if(liveRoute&&visualControls&&controlsReady) {
+    if(liveRoute&&visualControls) {
         const auto* layout=currentLayout(owner);
         controlQuad.active=layout&&layout->step==1&&layout->pass==9&&
             layout->target.w==854&&layout->target.h==480&&layout->target.image;
@@ -1795,10 +1768,6 @@ static void finish() {
     // Do not reclaim a table still owned by a native callback during title teardown.
     if(!featureOwner.load())releaseFeatureBuffer();
     if(!markerOwner.load())releaseGeoTrace();
-    controlsReady=false;
-    if(!swapOwner.load()&&!routeDrcOwner.load()&&controlsPixels) {
-        free(controlsPixels);controlsPixels=nullptr;controlsTexture={};controlsInvalidate=false;
-    }
     if(notifyReady)NotificationModule_DeInitLibrary();
     notifyReady=false;
 }
@@ -1820,7 +1789,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 73: TV+Y Slate, TV+X markers, TV+B +/- artwork",3.0f);
+    note("Native Map 74: TV+Y Slate, TV+X markers, TV+B +/- artwork",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1867,9 +1836,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 73: feature probe 10s - open map",3.0f);
-                else note("Native Map 73: probe unavailable - retry",3.0f);
-            } else note("Native Map 73: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 74: feature probe 10s - open map",3.0f);
+                else note("Native Map 74: probe unavailable - retry",3.0f);
+            } else note("Native Map 74: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 note("Sheikah Slate U: markers OFF",2.0f);
@@ -1885,7 +1854,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
             markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
             touchZoomEnabled=true;touchMapTick=0;controlsDrawn=0;
-            visualControls=installMarkerModelHook()&&installControlDrawHook()&&ensureControlTexture();
+            visualControls=installMarkerModelHook()&&installControlDrawHook();
             begin(textureRouteMode);
             if(state==recording) {
                 markerTrial=markers;
@@ -1903,11 +1872,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
         if(pressed&VPAD_BUTTON_B) {
             if(visualControls.exchange(false)) {
-                char msg[80];snprintf(msg,sizeof msg,"Slate +/- artwork OFF (%u draws); touch zoom remains ON",controlsDrawn.load());
+                char msg[80];snprintf(msg,sizeof msg,"Slate +/- artwork OFF (%u frames); touch zoom remains ON",controlsDrawn.load());
                 note(msg,2.0f);
             } else {
                 controlsDrawn=0;
-                visualControls=installMarkerModelHook()&&installControlDrawHook()&&ensureControlTexture();
+                visualControls=installMarkerModelHook()&&installControlDrawHook();
                 note(visualControls?"Slate +/- artwork ON":"Slate artwork unavailable; touch zoom remains ON",2.0f);
             }
         } else if(pressed&VPAD_BUTTON_A)nativeZoomCommand(0);
@@ -2032,18 +2001,21 @@ DECL_FUNCTION(void,GX2DrawEx,GX2PrimitiveMode mode,uint32_t count,uint32_t offse
 DECL_FUNCTION(void,GX2DrawIndexedEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
     if(native::insideReplay())++native::replayIndexed;
     real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
-    // Reuse the exact native quad, index buffer, shader, sampler and current
-    // render target immediately after the original map draw. Do not replay
-    // Pane::Draw or its display list. Only the model and unit-0 texture vary.
-    alignas(16) float model[12];
-    if(native::makeControlModel(mode,count,indices,offset,instances,model)) {
+    // Keep the known, GPU-visible native source. Change only the four
+    // component selectors in a temporary CPU descriptor: every output
+    // component is hardware constant one. No pixel data or allocation.
+    alignas(16) float models[3][12];
+    if(native::makeControlModels(mode,count,indices,offset,instances,models)) {
         alignas(16) float original[12];
         memcpy(original,native::controlQuad.model,sizeof original);
-        if(native::controlsInvalidate.exchange(false))
-            GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE,native::controlsPixels,native::controlsTexture.surface.imageSize);
-        real_GX2SetVertexUniformReg(12,12,model);
-        real_GX2SetPixelTexture(&native::controlsTexture,0);
-        real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
+        alignas(64) GX2Texture white=native::swapDesc;
+        white.compMap=0x05050505u;
+        white.regs[2]=(white.regs[2]&~native::selectorMask)|native::whiteSelectors;
+        real_GX2SetPixelTexture(&white,0);
+        for(unsigned stroke=0;stroke<3;++stroke) {
+            real_GX2SetVertexUniformReg(12,12,models[stroke]);
+            real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
+        }
         real_GX2SetPixelTexture(&native::swapDesc,0);
         real_GX2SetVertexUniformReg(12,12,original);
         ++native::controlsDrawn;
