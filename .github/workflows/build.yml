@@ -2,7 +2,7 @@ name: Build Wii U Aroma Plugin
 
 on:
   push:
-    branches: [experiment/sheikah-slate-map-probe]
+    branches: [experiment/map-probe-v039-recovery]
   workflow_dispatch:
 
 permissions:
@@ -52,8 +52,3 @@ jobs:
             MapProbe.wps
             SHA256SUMS.txt
           if-no-files-found: error
-      - name: Recover build if artifact quota is exhausted
-        if: failure() && steps.upload.outcome == 'failure'
-        run: |
-          sha256sum MapProbe.wps
-          gzip -cn MapProbe.wps | base64 -w 2048 | sed 's/^/MAP039 /'
