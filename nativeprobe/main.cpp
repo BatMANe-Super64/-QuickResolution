@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.68. Persistent native map, markers and native scale test.
+// Super64 Native Map Probe v0.0.69. Persistent native map, markers and native scale test.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -31,7 +31,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live native GamePad map, markers and scale test");
-WUPS_PLUGIN_VERSION("v0.0.68");
+WUPS_PLUGIN_VERSION("v0.0.69");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -1613,7 +1613,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 68: TV+Y map, TV+X markers, TV+Up/Down scale",3.0f);
+    note("Native Map 69: TV+Y map, TV+X markers, TV+Up/Down scale; TV+A auto",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1652,16 +1652,16 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool tv=held&VPAD_BUTTON_TV;
     // Independent two-button chords avoid the TV+L shortcut used by other plugins.
     const uint32_t zoomButtons=state==recording&&liveRoute?
-        (VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_RIGHT):0;
+        (VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_A):0;
     const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X|zoomButtons)):0;
     const uint32_t pressed=action&~latched.exchange(action);
     if(pressed&VPAD_BUTTON_X) {
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 68: feature probe 10s - open map",3.0f);
-                else note("Native Map 68: probe unavailable - retry",3.0f);
-            } else note("Native Map 68: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 69: feature probe 10s - open map",3.0f);
+                else note("Native Map 69: probe unavailable - retry",3.0f);
+            } else note("Native Map 69: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 note("Sheikah Slate U: markers OFF",2.0f);
@@ -1690,7 +1690,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             note("Sheikah Slate U: OFF",2.0f);
         }
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
-        if(pressed&VPAD_BUTTON_RIGHT)nativeZoomCommand(0);
+        if(pressed&VPAD_BUTTON_A)nativeZoomCommand(0);
         else if((pressed&VPAD_BUTTON_UP)&&!(pressed&VPAD_BUTTON_DOWN))nativeZoomCommand(1);
         else if((pressed&VPAD_BUTTON_DOWN)&&!(pressed&VPAD_BUTTON_UP))nativeZoomCommand(-1);
     }
