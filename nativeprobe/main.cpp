@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.61. Observational only.
+// Super64 Native Map Probe v0.0.62. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -27,7 +27,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 stabilized native GamePad texture-route trial");
-WUPS_PLUGIN_VERSION("v0.0.61");
+WUPS_PLUGIN_VERSION("v0.0.62");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -39,7 +39,7 @@ static std::atomic<bool> enabled{false}, stop{false}, liveRoute{false};
 static bool diagTried=false,diagReady=false;
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool session=false, workerRunning=false, notifyReady=false;
-static std::atomic<bool> latched{false};
+static std::atomic<uint32_t> latched{0};
 static bool patcherReady=false;
 static PatchedFunctionHandle handles[11]{};
 static unsigned hookCount=0, titleID=0;
@@ -1058,7 +1058,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.61 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.62 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -1142,7 +1142,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.61\n");
+    fprintf(f,"END NativeMapProbe v0.0.62\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -1204,11 +1204,11 @@ ON_APPLICATION_START() {
     titleID=unsigned(id);
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
-    state=idle;message=0;latched=false;stop=false;liveRoute=false;
+    state=idle;message=0;latched=0;stop=false;liveRoute=false;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 61: TV + Y toggles live map",3.0f);
+    note("Native Map 62: TV+Y map, TV+X probe",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1241,28 +1241,29 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
-    // TV+Y is the hardware-proven chord; D-pad combinations did not visibly arm the trial.
-    const bool chord=tv&&(held&VPAD_BUTTON_Y);
-    const uint32_t action=chord?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X|VPAD_BUTTON_L|VPAD_BUTTON_ZR)):0;
-    const bool oldChord=latched.exchange(chord);
-    if(chord&&!oldChord) {
+    // Independent two-button chords avoid the TV+L shortcut used by other plugins.
+    const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X)):0;
+    const uint32_t pressed=action&~latched.exchange(action);
+    if(pressed&VPAD_BUTTON_X) {
         if(state==idle) {
-            if(action&VPAD_BUTTON_L) {
-                if(installDiagnostics()&&ensureWorker()) {
-                    begin(0);
-                    if(state==recording)note("Native Map 61: feature probe 10s - open map",3.0f);
-                } else note("Native Map 61: diagnostic unavailable",3.0f);
-            } else {
-                begin(textureRouteMode);
-                if(state==recording)note("Sheikah Slate U: ON",2.0f);
-                else note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
-            }
+            if(installDiagnostics()&&ensureWorker()) {
+                begin(0);
+                if(state==recording)note("Native Map 62: feature probe 10s - open map",3.0f);
+            } else note("Native Map 62: diagnostic unavailable",3.0f);
+        } else if(state==recording&&liveRoute) {
+            note("Native Map 62: switch map OFF with TV+Y first",3.0f);
+        }
+    } else if((pressed&VPAD_BUTTON_Y)&&!(action&VPAD_BUTTON_X)) {
+        if(state==idle) {
+            begin(textureRouteMode);
+            if(state==recording)note("Sheikah Slate U: ON",2.0f);
+            else note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
         } else if(state==recording&&liveRoute) {
             previewMode=0;state=stopping;
             note("Sheikah Slate U: OFF",2.0f);
         }
     }
-    if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
+    if(action)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~action;buffers[i].trigger&=~action;buffers[i].release&=~action;
     }
     return result;
