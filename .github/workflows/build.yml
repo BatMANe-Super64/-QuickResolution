@@ -2,7 +2,7 @@ name: Build Wii U Aroma Plugin
 
 on:
   push:
-    branches: [experiment/sheikah-slate-map-probe]
+    branches: [experiment/sheikah-slate-map-probe, experiment/direct-tiled-insertion]
   workflow_dispatch:
 
 permissions:
