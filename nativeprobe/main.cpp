@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.70. Native Slate touch controls.
+// Super64 Native Map Probe v0.0.71. Isolated Slate touch zoom, no overlay draw.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.70");
+WUPS_PLUGIN_VERSION("v0.0.71");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -60,14 +60,8 @@ static constexpr char zoomFlagName[]="App_Map_ForceSetScaleLevelWhenMiniMap";
 static std::atomic_flag touchGate=ATOMIC_FLAG_INIT;
 static bool touchDown=false;
 static std::atomic<bool> touchDrain{false};
-static std::atomic<bool> controlsEnabled{false},controlsReady{false};
-static std::atomic<uint32_t> controlsTick{0};
-static std::atomic<uintptr_t> controlsOwner{0};
-static std::atomic<bool> controlsInvalidate{false};
-static GX2Texture controlsTexture{};
-static void* controlsPixels=nullptr;
-static bool controlsBound=false; // owned by controlsOwner in one DRC draw
-static constexpr unsigned controlsW=384,controlsH=216;
+static std::atomic<bool> touchZoomEnabled{false};
+static std::atomic<uint32_t> touchMapTick{0};
 static constexpr unsigned buttonLeft=14,buttonRight=92;
 static constexpr unsigned upperTop=156,upperBottom=228,lowerTop=242,lowerBottom=314;
 // Hardware v0.0.69: level 0 is widest, level 3 closest.
@@ -254,7 +248,7 @@ static std::atomic<unsigned> publishedCount{0},publishBusy{0},routePasses{0},rou
 static std::atomic<uintptr_t> routeDrcOwner{0},routeTvOwner{0},routeBgPane{0},routeTextPane{0};
 static unsigned sourceMisses=0,bgMisses=0;
 // PadFrame is owned exclusively by the thread that owns routeDrcOwner, within its native DRC pass.
-struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,controlsDrawn; };
+struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady; };
 static PadFrame pad{};
 static unsigned lastUsedSerial=0;
 static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
@@ -553,7 +547,12 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     } else if(direction>0)wanted=current<3?current+1:3;
     else if(direction<0)wanted=current==-1?3:current-1;
     if(wanted==current) {
-        if(!quiet)note(wanted==-1?"Native zoom: automatic":"Native zoom: reached level 3",2.0f);
+        if(!quiet) {
+            char msg[64];
+            if(wanted==-1)snprintf(msg,sizeof msg,"Native zoom: automatic");
+            else snprintf(msg,sizeof msg,"Native zoom: level %d (limit)",wanted);
+            note(msg,2.0f);
+        }
         return true;
     }
     // The original action passes precisely (s32 level, false). The flag's
@@ -571,79 +570,6 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     }
     return true;
 }
-// Two original generic magnifier glyphs. The static texture is generated
-// only on explicit map enable; it never copies or samples game image memory.
-static float segmentDistance(float x,float y,float x0,float y0,float x1,float y1) {
-    const float dx=x1-x0,dy=y1-y0;
-    const float p=((x-x0)*dx+(y-y0)*dy)/(dx*dx+dy*dy);
-    const float t=p<0?0:p>1?1:p;
-    return std::sqrt((x-x0-t*dx)*(x-x0-t*dx)+(y-y0-t*dy)*(y-y0-t*dy));
-}
-static float edgeCoverage(float d) {
-    const float a=0.5f-d/2.2f;
-    return a<0?0:a>1?1:a;
-}
-static void drawMagnifierPixel(float x,float y,unsigned top,unsigned bottom,bool plus,uint8_t* rgba) {
-    const float cx=(buttonLeft+buttonRight)*0.5f,cy=(top+bottom)*0.5f;
-    const float dx=std::fabs(x-cx)-((buttonRight-buttonLeft)*0.5f-12.0f);
-    const float dy=std::fabs(y-cy)-((bottom-top)*0.5f-12.0f);
-    const float qx=dx>0?dx:0,qy=dy>0?dy:0;
-    const float mx=dx>dy?dx:dy;
-    const float rounded=std::sqrt(qx*qx+qy*qy)+(mx<0?mx:0)-12.0f;
-    const float coverage=edgeCoverage(rounded);
-    if(coverage<=0)return;
-    const float lensX=cx-5,lensY=cy-5;
-    const float radius=std::sqrt((x-lensX)*(x-lensX)+(y-lensY)*(y-lensY));
-    const float ring=edgeCoverage(std::fabs(radius-13.0f)-2.1f);
-    const float handle=edgeCoverage(segmentDistance(x,y,lensX+9,lensY+9,lensX+23,lensY+23)-2.7f);
-    const float minus=edgeCoverage(segmentDistance(x,y,lensX-6,lensY,lensX+6,lensY)-1.9f);
-    const float vertical=plus?edgeCoverage(segmentDistance(x,y,lensX,lensY-6,lensX,lensY+6)-1.9f):0;
-    float glyph=ring>handle?ring:handle;if(minus>glyph)glyph=minus;if(vertical>glyph)glyph=vertical;
-    const float border=edgeCoverage(std::fabs(rounded+2.0f)-1.8f);
-    // Distinct dark rounded controls with a cyan outline and white glyph.
-    const float r=20.0f+(70.0f-20.0f)*border,g=36.0f+(163.0f-36.0f)*border,b=47.0f+(186.0f-47.0f)*border;
-    rgba[0]=uint8_t(r+(240.0f-r)*glyph);rgba[1]=uint8_t(g+(250.0f-g)*glyph);rgba[2]=uint8_t(b+(255.0f-b)*glyph);
-    rgba[3]=uint8_t(coverage*(205.0f+50.0f*glyph));
-}
-static bool ensureControlTexture() {
-    if(controlsReady)return true;
-    if(controlsPixels)return false; // do not replace an in-use allocation
-    auto& t=controlsTexture;t={};
-    auto& surf=t.surface;
-    surf.dim=GX2_SURFACE_DIM_TEXTURE_2D;surf.width=controlsW;surf.height=controlsH;
-    surf.depth=1;surf.mipLevels=1;surf.format=GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
-    surf.aa=GX2_AA_MODE1X;surf.use=GX2_SURFACE_USE_TEXTURE;
-    surf.tileMode=GX2_TILE_MODE_LINEAR_ALIGNED;
-    GX2CalcSurfaceSizeAndAlignment(&surf);
-    if(surf.pitch<controlsW||surf.pitch>4096||!surf.alignment||
-       (surf.alignment&(surf.alignment-1))||surf.alignment>0x10000||
-       surf.imageSize<surf.pitch*controlsH*4u||surf.imageSize>2*1024*1024)return false;
-    const unsigned allocationAlignment=surf.alignment<64?64:surf.alignment;
-    controlsPixels=memalign(allocationAlignment,surf.imageSize);
-    if(!controlsPixels)return false;
-    surf.image=controlsPixels;
-    auto* pixels=static_cast<uint8_t*>(controlsPixels);
-    memset(pixels,0,surf.imageSize);
-    // Evaluate only the two button rectangles, with transparent padding.
-    for(unsigned y=0;y<controlsH;++y) {
-        const float py=(float(y)+0.5f)*(480.0f/controlsH);
-        if(py<upperTop-3||py>lowerBottom+3)continue;
-        if(py>upperBottom+3&&py<lowerTop-3)continue;
-        for(unsigned x=0;x<controlsW;++x) {
-            const float px=(float(x)+0.5f)*(854.0f/controlsW);
-            if(px<buttonLeft-3||px>buttonRight+3)continue;
-            auto* rgba=pixels+(y*surf.pitch+x)*4;
-            if(py<upperBottom+3)drawMagnifierPixel(px,py,upperTop,upperBottom,true,rgba);
-            else drawMagnifierPixel(px,py,lowerTop,lowerBottom,false,rgba);
-        }
-    }
-    t.viewFirstMip=0;t.viewNumMips=1;t.viewFirstSlice=0;t.viewNumSlices=1;
-    t.compMap=0x00010203u; // RGBA selector
-    GX2InitTextureRegs(&t);
-    DCFlushRange(controlsPixels,surf.imageSize);
-    controlsInvalidate=true;controlsReady=true;
-    return true;
-}
 static void clearTouchSamples(VPADStatus* data,uint32_t count) {
     for(uint32_t i=0;i<count;++i) {
         data[i].tpNormal={};data[i].tpFiltered1={};data[i].tpFiltered2={};
@@ -659,16 +585,16 @@ static void routeSlateTouch(VPADStatus* data,uint32_t count,bool wasSlate) {
     const auto raw=data[0].tpNormal;
     const bool down=raw.touched||data[0].tpFiltered1.touched||data[0].tpFiltered2.touched;
     const bool consume=slate||wasSlate||touchDrain;
-    // Only a fresh contact on a recently drawn button can dispatch zoom.
+    // Only a fresh contact on a recently drawn live map can dispatch zoom.
     // A drag or long press cannot issue repeated commands or switch screens.
-    if(slate&&!touchDown&&raw.touched&&raw.validity==VPAD_VALID&&controlsEnabled&&controlsReady) {
-        const uint32_t last=controlsTick.load();
+    if(slate&&!touchDown&&raw.touched&&raw.validity==VPAD_VALID&&touchZoomEnabled) {
+        const uint32_t last=touchMapTick.load();
         if(last&&uint32_t(OSGetTime())-last<uint32_t(OSMillisecondsToTicks(150))) {
             VPADTouchData position{};
             VPADGetTPCalibratedPointEx(VPAD_CHAN_0,VPAD_TP_854X480,&position,&raw);
             if(position.touched&&position.validity==VPAD_VALID&&position.x>=buttonLeft&&position.x<=buttonRight) {
-                if(position.y>=upperTop&&position.y<=upperBottom)nativeZoomCommand(zoomInDirection,true,true);
-                else if(position.y>=lowerTop&&position.y<=lowerBottom)nativeZoomCommand(zoomOutDirection,true,true);
+                if(position.y>=upperTop&&position.y<=upperBottom)nativeZoomCommand(zoomInDirection,false,true);
+                else if(position.y>=lowerTop&&position.y<=lowerBottom)nativeZoomCommand(zoomOutDirection,false,true);
             }
         }
     }
@@ -1196,13 +1122,6 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     return true;
 }
 static const GX2Texture* chooseBackgroundTexture(const GX2Texture* tex,uint32_t unit,uintptr_t caller) {
-    const auto overlayOwner=controlsOwner.load(std::memory_order_relaxed);
-    if(overlayOwner&&overlayOwner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&tex&&!unit&&!controlsBound&&
-       caller==originalCaller.load()&&reinterpret_cast<uintptr_t>(tex->surface.image)==originalImage.load()&&
-       tex->surface.width==originalW.load()&&tex->surface.height==originalH.load()) {
-        controlsBound=true;
-        return &controlsTexture;
-    }
     const auto owner=swapOwner.load(std::memory_order_relaxed);
     if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!tex||
        state!=recording||previewMode.load()!=textureRouteMode)return tex;
@@ -1238,34 +1157,13 @@ static bool suppressText(void* p,void* drawInfo,uintptr_t caller) {
        !named(pane,"T_Text_00")||!visiblePane(pane))return false;
     const auto v=drawSlots(pane);
     const bool hide=v.valid&&!v.delta&&!v.selfDelta&&v.draw==paneEntry.address&&v.drawSelf==previewTextSelf;
-    if(hide){routeTextPane=pane;pad.swapped=false;++textSuppressed;}
-    return hide;
-}
-// Replace the original suppressed text's native UI slot with one picture
-// draw using the same verified GamePad background pane and DrawInfo.
-// No second map, no new render target or pass, no shader replacement.
-static void* prepareControls(void* drawInfo) {
-    if(!controlsEnabled||!controlsReady||!liveRoute||state!=recording||previewMode.load()!=textureRouteMode||
-       controlsOwner.load())return nullptr;
-    const auto owner=routeDrcOwner.load(std::memory_order_relaxed);
-    const uintptr_t bg=routeBgPane.load(),info=reinterpret_cast<uintptr_t>(drawInfo);
-    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||
-       !pad.used||pad.info!=info||pad.controlsDrawn||!bg||!named(bg,"Nt_GamePadBG_00")||!visiblePane(bg)||
-       !originalCaller.load()||!originalImage.load())return nullptr;
-    const auto slots=drawSlots(bg);
-    if(!slots.valid||slots.delta||slots.selfDelta||slots.draw!=paneEntry.address||slots.drawSelf!=backgroundSelf)return nullptr;
-    controlsBound=false;
-    if(controlsInvalidate.exchange(false))
-        GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE,controlsPixels,controlsTexture.surface.imageSize);
-    controlsOwner=owner;
-    return reinterpret_cast<void*>(bg);
-}
-static void finishControls() {
-    if(controlsBound) {
-        pad.controlsDrawn=true;
-        controlsTick=uint32_t(OSGetTime());
+    if(hide){
+        routeTextPane=pane;pad.swapped=false;++textSuppressed;
+        // This frame already sampled the live map and suppressed stock text.
+        // Touch permission follows the proven draw; there is no additional UI draw.
+        if(liveRoute&&touchZoomEnabled) {pad.touchMapReady=true;touchMapTick=uint32_t(OSGetTime());}
     }
-    controlsOwner=0;
+    return hide;
 }
 static void copyPaneName(char (&out)[25],uintptr_t pane) {
     out[0]=0;
@@ -1732,7 +1630,7 @@ static bool ensureWorker() {
 }
 static void settleLiveStop() {
     if(state!=stopping||lock.test_and_set())return;
-    bool busy=routeTvOwner.load()||routeDrcOwner.load()||traceOwner.load()||captureOwner.load()||swapOwner.load()||replayOwner.load()||controlsOwner.load();
+    bool busy=routeTvOwner.load()||routeDrcOwner.load()||traceOwner.load()||captureOwner.load()||swapOwner.load()||replayOwner.load();
     for(auto& slot:scopes)if(slot.owner.load())busy=true;
     if(!busy){liveRoute=false;state=idle;}
     lock.clear();
@@ -1749,7 +1647,7 @@ static void remove() {
     if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;}
 }
 static void finish() {
-    enabled=false;previewMode=0;markerTrial=false;controlsEnabled=false;controlsTick=0;
+    enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;
     remove();
     if(!session)return;
     session=false;
@@ -1757,9 +1655,6 @@ static void finish() {
     // Do not reclaim a table still owned by a native callback during title teardown.
     if(!featureOwner.load())releaseFeatureBuffer();
     if(!markerOwner.load())releaseGeoTrace();
-    // The title has ended; retain the allocation if a callback still owns it.
-    controlsReady=false;
-    if(!controlsOwner.load()&&!routeDrcOwner.load()&&controlsPixels){free(controlsPixels);controlsPixels=nullptr;controlsTexture={};}
     if(notifyReady)NotificationModule_DeInitLibrary();
     notifyReady=false;
 }
@@ -1776,11 +1671,11 @@ ON_APPLICATION_START() {
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
-    touchGate.clear();touchDown=false;touchDrain=false;controlsEnabled=false;controlsTick=0;
+    touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 70: TV+Y Slate, TV+X markers, TV+B button overlay",3.0f);
+    note("Native Map 71: TV+Y Slate, TV+X markers, TV+B touch zoom",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1827,9 +1722,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 70: feature probe 10s - open map",3.0f);
-                else note("Native Map 70: probe unavailable - retry",3.0f);
-            } else note("Native Map 70: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 71: feature probe 10s - open map",3.0f);
+                else note("Native Map 71: probe unavailable - retry",3.0f);
+            } else note("Native Map 71: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 note("Sheikah Slate U: markers OFF",2.0f);
@@ -1844,8 +1739,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             const bool markers=installTargetHook()&&installMarkerModelHook();
             markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
             markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
-            const bool controls=ensureControlTexture();
-            controlsEnabled=controls;controlsTick=0;
+            touchZoomEnabled=true;touchMapTick=0;
             begin(textureRouteMode);
             if(state==recording) {
                 markerTrial=markers;
@@ -1856,15 +1750,15 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             // shutting off the live route. The flag itself is non-save.
             if(zoomManager&&!nativeZoomCommand(0,true))
                 note("Native scale could not be restored; game owns it or flag unavailable",3.0f);
-            controlsEnabled=false;controlsTick=0;
+            touchZoomEnabled=false;touchMapTick=0;
             markerTrial=false;previewMode=0;state=stopping;
             note("Sheikah Slate U: OFF",2.0f);
         }
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
         if(pressed&VPAD_BUTTON_B) {
-            const bool enable=!controlsEnabled.load();
-            controlsEnabled=enable&&ensureControlTexture();controlsTick=0;
-            note(controlsEnabled?"Slate buttons ON":"Slate buttons OFF (touch capture remains ON)",2.0f);
+            const bool enable=!touchZoomEnabled.load();
+            touchZoomEnabled=enable;touchMapTick=0;
+            note(touchZoomEnabled?"Slate touch zoom ON (test zones)":"Slate touch zoom OFF (touch capture remains ON)",2.0f);
         } else if(pressed&VPAD_BUTTON_A)nativeZoomCommand(0);
         else if((pressed&VPAD_BUTTON_UP)&&!(pressed&VPAD_BUTTON_DOWN))nativeZoomCommand(zoomInDirection,false,true);
         else if((pressed&VPAD_BUTTON_DOWN)&&!(pressed&VPAD_BUTTON_UP))nativeZoomCommand(zoomOutDirection,false,true);
@@ -1888,7 +1782,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
             if(native::pad.seenBg)native::bgMisses=0;
             else if(++native::bgMisses>=4){native::routeBgPane=0;native::routeTextPane=0;native::bgMisses=0;}
             if(native::pad.swapped)native::routeTextPane=0;
-            if(!native::pad.controlsDrawn)native::controlsTick=0;
+            if(!native::pad.touchMapReady)native::touchMapTick=0;
         }
         native::routeDrcOwner=0;
     }
@@ -1916,10 +1810,6 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
             return;
         }
         if(native::suppressText(pane,drawInfo,caller)) {
-            if(auto* background=native::prepareControls(drawInfo)) {
-                real_PaneDraw(background,drawInfo);
-                native::finishControls();
-            }
             if(sourceScope)native::captureOwner=0;
             native::traceLeave(traced,previous);
             return;
