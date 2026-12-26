@@ -2,7 +2,7 @@ name: Build Wii U Aroma Plugin
 
 on:
   push:
-    branches: [experiment/map-probe-v039-recovery]
+    branches: [experiment/native-map-route]
   workflow_dispatch:
 
 permissions:
@@ -24,8 +24,8 @@ jobs:
       - name: Compile plugin
         run: |
           docker run --rm -v "$PWD:/project" quickresolution-builder sh -lc '
-            make TARGET=MapProbe SOURCES=mapprobe clean
-            make TARGET=MapProbe SOURCES=mapprobe
+            make TARGET=MapProbe SOURCES=nativeprobe clean
+            make TARGET=MapProbe SOURCES=nativeprobe
             test -s MapProbe.wps
           '
 
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: MapProbe-v0.0.39
+          name: NativeMapProbe-v0.0.50
           path: |
             MapProbe.wps
             SHA256SUMS.txt
