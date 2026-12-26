@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.60. Observational only.
+// Super64 Native Map Probe v0.0.61. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -27,7 +27,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 stabilized native GamePad texture-route trial");
-WUPS_PLUGIN_VERSION("v0.0.60");
+WUPS_PLUGIN_VERSION("v0.0.61");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -68,6 +68,30 @@ struct Row {
 };
 static Row rows[maxRows]{}, current{};
 static Surface lastTarget{};
+// Only populated during a passive, explicitly requested feature capture. No GPU commands added.
+static constexpr unsigned featurePaneMax=1536,featureBindMax=3072,featureNone=0xFFFFFFFFu;
+struct FeaturePane {
+    uintptr_t pane,info,caller;
+    unsigned parent,attrs,x,y,sx,sy;
+    char name[25];
+};
+struct FeatureBind {
+    unsigned pane,unit,format,tile,pitch;
+    uintptr_t caller;
+    Surface src,dst;
+};
+struct FeatureCapture {
+    unsigned paneCount,bindCount,paneOverflow,bindOverflow,seen,pass;
+    uintptr_t map,icon;
+    Surface target;
+    FeaturePane panes[featurePaneMax];
+    FeatureBind binds[featureBindMax];
+};
+static FeatureCapture features[2]{};
+static std::atomic<bool> featureDone[2]{};
+static std::atomic<uintptr_t> featureOwner{0};
+static unsigned featureMode=0,featureCurrent=featureNone,featureLastMode=featureNone,featureStable=0;
+static Surface featureTarget{};
 static unsigned used=0, switchWord=0, creationWord=0;
 static bool verified=false;
 struct AddressCheck { uintptr_t address; unsigned validStart,validEnd,physical,word,read; };
@@ -91,7 +115,7 @@ struct LayoutScope {
     unsigned index=noLayout,epoch=0;
 };
 static LayoutScope scopes[8]{};
-struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; bool previewTV; bool traceTV; bool routeDrc; };
+struct LayoutToken { LayoutScope* scope; unsigned previous,epoch; bool root; bool probeDrc; bool previewTV; bool traceTV; bool routeDrc; bool featureTV; };
 static bool layoutRegistered=false,layoutActive=false;
 static int layoutPatchResult=0;
 static uint32_t layoutOriginalWord=0;
@@ -383,6 +407,26 @@ static Surface layoutTarget(uintptr_t step,uint32_t drawStep,uintptr_t& rb,uintp
     return {w,h,image};
 }
 static bool isPadSize(const Surface& s){return s.h==480&&(s.w==854||s.w==864);}
+static bool startFeature(uintptr_t tid,unsigned pass,const Surface& target) {
+    if(!tid||liveRoute||featureOwner.load()||(featureDone[0]&&featureDone[1]))return false;
+    const UI ui=inspectUI();
+    if(!ui.modeOK||ui.mapMode>1){featureLastMode=featureNone;featureStable=0;return false;}
+    const unsigned mode=ui.mapMode;
+    if(featureLastMode!=mode){featureLastMode=mode;featureStable=0;}
+    if(featureDone[mode])return false;
+    ++features[mode].seen;
+    // Wait for several native callbacks so the UI can settle after opening/closing the map.
+    if(++featureStable<8)return false;
+    auto& f=features[mode];
+    f.map=ui.map.ptr;f.icon=ui.icon.ptr;f.target=target;f.pass=pass;
+    featureMode=mode;featureTarget=target;featureCurrent=featureNone;
+    featureOwner.store(tid);
+    return true;
+}
+static void finishFeature() {
+    featureDone[featureMode].store(true);
+    featureCurrent=featureNone;featureOwner.store(0);
+}
 static LayoutToken enterLayout(const int* step) {
     LayoutToken token{};
     if(state!=recording)return token;
@@ -445,6 +489,7 @@ static LayoutToken enterLayout(const int* step) {
     const bool tvDraw=drawStep==1&&pass==8&&target.w==1280&&target.h==720;
     token.previewTV=trial&&tvDraw;
     const bool live=liveRoute.load();
+    if(!live&&previewRequest==0&&paneActive&&tvDraw)token.featureTV=startFeature(tid,pass,target);
     if(live&&token.previewTV) {
         uintptr_t free=0;
         token.previewTV=routeTvOwner.compare_exchange_strong(free,tid);
@@ -707,6 +752,43 @@ static void copyPaneName(char (&out)[25],uintptr_t pane) {
         out[i]=c>=32&&c<127?char(c):'?';out[i+1]=0;
     }
 }
+// One native callback tree per map mode. Parent IDs are the live call ancestry, not guessed offsets.
+struct FeatureVisit {
+    bool active=false;
+    unsigned previous=featureNone;
+    FeatureVisit(void* p,void* info,uintptr_t caller) {
+        const auto owner=featureOwner.load(std::memory_order_relaxed);
+        if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+        auto& f=features[featureMode];
+        previous=featureCurrent;active=true;
+        if(f.paneCount>=featurePaneMax){++f.paneOverflow;featureCurrent=featureNone;return;}
+        featureCurrent=f.paneCount++;
+        auto& row=f.panes[featureCurrent];row={};
+        row.pane=reinterpret_cast<uintptr_t>(p);row.info=reinterpret_cast<uintptr_t>(info);
+        row.caller=caller;row.parent=previous;
+        copyPaneName(row.name,row.pane);
+        if(dataPtr(row.pane)) {
+            readWord(row.pane+0x44,row.attrs);
+            readWord(row.pane+0x1C,row.x);readWord(row.pane+0x20,row.y);
+            readWord(row.pane+0x34,row.sx);readWord(row.pane+0x38,row.sy);
+        }
+    }
+    ~FeatureVisit(){if(active)featureCurrent=previous;}
+};
+static void featureTexture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
+    const auto owner=featureOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||
+       featureCurrent==featureNone||!t)return;
+    auto& f=features[featureMode];
+    if(f.bindCount>=featureBindMax){++f.bindOverflow;return;}
+    const auto& x=t->surface;
+    f.binds[f.bindCount++]={featureCurrent,unit,unsigned(x.format),unsigned(x.tileMode),x.pitch,
+                           caller,metadata(x),featureTarget};
+}
+static void featureColor(const GX2ColorBuffer* b) {
+    const auto owner=featureOwner.load(std::memory_order_relaxed);
+    if(owner&&owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&b)featureTarget=metadata(b->surface);
+}
 static void traceCandidate(const GX2Surface& surf,uintptr_t caller) {
     const auto tid=traceOwner.load(std::memory_order_relaxed);
     if(!tid||tid!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
@@ -764,6 +846,12 @@ static void begin(unsigned requested=0) {
         previewAttempts=previewMapReturned=previewIconReturned=0;
         replayBinds=replayUnit0=replayCandidates=replayTargets=replayDraws=replayIndexed=replayImmediate=replayLists=replayDirectLists=0;
         traceFrames=traceUsed=traceOverflow=0;
+        featureLastMode=featureNone;featureStable=0;featureCurrent=featureNone;
+        for(unsigned i=0;i<2;++i){
+            featureDone[i]=false;
+            features[i].paneCount=features[i].bindCount=features[i].paneOverflow=features[i].bindOverflow=features[i].seen=0;
+            features[i].map=features[i].icon=0;features[i].target={};features[i].pass=0;
+        }
         capturePane=0;sourceDesc={};sourceUpdates=0;swapPrepared=swapGuard=textSuppressed=0;
         publishedCount=publishBusy=routePasses=routeBgCalls=routeNoSource=routeExpired=routeBusy=routeModeSkip=routeIdentitySkip=routeReuse=0;
         routeBgPane=routeTextPane=0;lastUsedSerial=0;sourceMisses=bgMisses=0;
@@ -832,6 +920,7 @@ static void begin(unsigned requested=0) {
 }
 static void target(const GX2ColorBuffer* b,GX2RenderTarget slot) {
     if(state!=recording || !b || unsigned(slot)!=0)return;
+    if(!liveRoute)featureColor(b);
     // Mode 4 uses the actual layout pass target; the expensive global last-bind heuristic is unnecessary.
     if(previewMode.load()==textureRouteMode)return;
     if(insideReplay())++replayTargets;
@@ -842,6 +931,7 @@ static void target(const GX2ColorBuffer* b,GX2RenderTarget slot) {
 static void texture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
     if(state!=recording||!t)return;
     const bool live=liveRoute.load();
+    if(!live)featureTexture(t,unit,caller);
     if(live&&(unit||caller!=captureTextureCaller||(!captureOwner.load()&&!traceOwner.load())))return;
     const bool replay=!live&&insideReplay();
     if(replay){++replayBinds;if(!unit)++replayUnit0;}
@@ -911,11 +1001,64 @@ static void printSlots(FILE* f,const char* name,const DrawSlots& v) {
     fprintf(f," %s valid=%u vt=%08X delta=%08X draw=%08X selfDelta=%08X drawSelf=%08X",
             name,v.valid,v.vt,v.delta,v.draw,v.selfDelta,v.drawSelf);
 }
+static void printFeatures(FILE* out) {
+    for(unsigned mode=0;mode<2;++mode) {
+        const auto& f=features[mode];
+        fprintf(out,"FEATURE mode=%u captured=%u stablePasses=%u pass=%u panes=%u binds=%u paneOverflow=%u bindOverflow=%u map=%08X icon=%08X",
+                mode,unsigned(featureDone[mode].load()),f.seen,f.pass,f.paneCount,f.bindCount,f.paneOverflow,f.bindOverflow,unsigned(f.map),unsigned(f.icon));
+        printSurface(out,"layoutTarget",f.target);fputc('\n',out);
+        if(!featureDone[mode])continue;
+        // Keep the full nearby layout branch plus the ancestors of map-related panes.
+        // This includes sibling markers/cursor/labels when they are children of that branch.
+        bool roots[featurePaneMax]{},tree[featurePaneMax]{},keep[featurePaneMax]{};
+        unsigned seeds=0;
+        for(unsigned i=0;i<f.paneCount;++i) {
+            const auto& p=f.panes[i];
+            const bool match=(p.pane&&(p.pane==f.map||p.pane==f.icon))||
+                strstr(p.name,"MapCapture")||strstr(p.name,"IconArea")||strstr(p.name,"Pa_Map");
+            if(!match)continue;
+            ++seeds;
+            unsigned root=p.parent<i?p.parent:i;
+            roots[root]=true;
+            for(unsigned n=i;n<f.paneCount;) {
+                keep[n]=true;unsigned parent=f.panes[n].parent;
+                if(parent>=n)break;n=parent;
+            }
+        }
+        // If no expected pane was observed, report all names to locate the correct pass.
+        fprintf(out,"FEATURE_SELECTION mode=%u seeds=%u fallbackAll=%u\n",mode,seeds,unsigned(!seeds));
+        for(unsigned i=0;i<f.paneCount;++i) {
+            const auto& p=f.panes[i];
+            tree[i]=roots[i]||(p.parent<i&&tree[p.parent]);
+            keep[i]=keep[i]||tree[i]||!seeds;
+        }
+        unsigned printed=0,printedBinds=0;
+        for(unsigned i=0;i<f.paneCount;++i) {
+            if(!keep[i])continue;
+            const auto& p=f.panes[i];
+            const int owner=p.caller>=4?callerModule(p.caller-4):-1;
+            const unsigned pc=owner>=0&&owner==mainModule?unsigned(0x02000000u+p.caller-4-modules[owner].text):0;
+            fprintf(out,"FPANE mode=%u id=%u parent=%u name=%s ptr=%08X info=%08X linkPC=%08X attrs=%08X rawXY=%08X,%08X rawScale=%08X,%08X\n",
+                mode,i,p.parent,p.name,unsigned(p.pane),unsigned(p.info),pc,p.attrs,p.x,p.y,p.sx,p.sy);
+            ++printed;
+        }
+        for(unsigned i=0;i<f.bindCount;++i) {
+            const auto& b=f.binds[i];if(b.pane>=f.paneCount||!keep[b.pane])continue;
+            const int owner=b.caller>=4?callerModule(b.caller-4):-1;
+            const unsigned pc=owner>=0&&owner==mainModule?unsigned(0x02000000u+b.caller-4-modules[owner].text):0;
+            fprintf(out,"FTEX mode=%u pane=%u unit=%u fmt=%02X tile=%u pitch=%u linkPC=%08X",
+                    mode,b.pane,b.unit,b.format,b.tile,b.pitch,pc);
+            printSurface(out,"src",b.src);printSurface(out,"dst",b.dst);fputc('\n',out);
+            ++printedBinds;
+        }
+        fprintf(out,"FEATURE_END mode=%u selectedPanes=%u selectedBinds=%u\n",mode,printed,printedBinds);
+    }
+}
 static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.60 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.61 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -980,6 +1123,7 @@ static bool writeReport() {
         fprintf(f,"BIND pane=%08X name=%s caller=%08X count=%u",unsigned(r.pane),r.name,unsigned(r.caller),r.count);
         printSurface(f,"source",r.source);fputc('\n',f);
     }
+    printFeatures(f);
     fprintf(f,"NOTE mode 4 uses freshest completed source (120ms max, same UI identity/capture) in native GamePad background; no last-bind heuristic or GPU draw diagnostics\n");
     fprintf(f,"NOTE DRC pane sampling is bounded to the first 32 calls per layout pass/target; not a count of all DRC draws\n");
     fprintf(f,"NOTE layout association is same-thread callback scope, not GPU execution proof\n");
@@ -998,14 +1142,14 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.60\n");
+    fprintf(f,"END NativeMapProbe v0.0.61\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
     while(!stop) {
         unsigned expected=ready;
-        if(state.compare_exchange_strong(expected,saving)) {
+        if(!featureOwner.load()&&state.compare_exchange_strong(expected,saving)) {
             message=writeReport()?1u:2u;
             state=idle;
         }
@@ -1064,7 +1208,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 60: TV + Y toggles live map",3.0f);
+    note("Native Map 61: TV + Y toggles live map",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1106,8 +1250,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             if(action&VPAD_BUTTON_L) {
                 if(installDiagnostics()&&ensureWorker()) {
                     begin(0);
-                    if(state==recording)note("Native Map 60: passive diagnostic 10s",3.0f);
-                } else note("Native Map 60: diagnostic unavailable",3.0f);
+                    if(state==recording)note("Native Map 61: feature probe 10s - open map",3.0f);
+                } else note("Native Map 61: diagnostic unavailable",3.0f);
             } else {
                 begin(textureRouteMode);
                 if(state==recording)note("Sheikah Slate U: ON",2.0f);
@@ -1129,6 +1273,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     if(token.probeDrc)++native::drcInterest;
     real_GameSceneLayout(userPtr,step);
     native::previewFinishTV(token);
+    if(token.featureTV)native::finishFeature();
     if(token.routeDrc) {
         if(native::liveRoute) {
             if(native::pad.seenBg)native::bgMisses=0;
@@ -1144,6 +1289,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
 }
 DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    native::FeatureVisit featureVisit(pane,drawInfo,caller);
     uintptr_t previous=0;
     const bool traced=native::traceEnter(reinterpret_cast<uintptr_t>(pane),previous);
     const bool sourceScope=native::beginCapturePane(pane);
