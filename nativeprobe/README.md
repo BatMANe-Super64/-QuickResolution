@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.56
+# Native Map Probe v0.0.57
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -53,3 +53,7 @@ PREVIEW reports sourcePairs, DRCroots, backgroundMatches, attempts, mapReturned 
 ## v0.0.56 — hardware-proven trigger
 
 The TV+D-pad test did not visibly arm on hardware. No native render-path changes from v0.0.55. Use TV+Y for map-only, TV+Y+X for map and icons, and TV+Y+L for passive capture. Hold any modifier before pressing Y; L takes priority. Repeat TV+Y to cancel replay during recording. The plugin announces its version and main shortcut at title initialization when the notification module is available, and capture activation reports 56. A missing notice does not itself establish that no log was produced.
+
+## v0.0.57 — substitute verified GamePad text draw
+
+v0.0.56 completed 129 native map replays inside DRC pass 9 but no visible map was reported. Replace only the visible T_Text_00 drawing call (verified caller and virtual DrawSelf) within the already-verified normal-mode GamePad background root, instead of appending after the root returns. The TV map and icons remain unchanged. If replay guards fail, draw the original text as normal. If the native call returns but the map is invisible, the text should disappear for the successful substitution frames, providing a visual control. TV+Y uses the live DRC DrawInfo; TV+X+Y additionally draws icons. Optional TV+ZR+Y uses the same-frame AppMap TV DrawInfo with the DRC text draw substituted, which may have hidden dependencies on the TV renderer and is a separate, higher-risk trial. TV+L+Y remains passive. No persistent mode or manual GPU state changes. The first 8 TV pass-8 invocations trace the innermost active native Pane::Draw for candidate 192x192 texture binds. Optional pass-through GX2 draw/display-list hooks count calls only during replay; metricsMask documents successfully installed hooks. Numeric zero means no calls observed through these hooks, not proof no GPU work executed. No image readbacks, copies or fences. The preview still ends automatically after the 10-second capture.
