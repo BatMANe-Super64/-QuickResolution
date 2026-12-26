@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.72. One-shot native DRC control geometry capture.
+// Super64 Native Map Probe v0.0.73. Bounded +/- control quad in native DRC picture draw.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.72");
+WUPS_PLUGIN_VERSION("v0.0.73");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -64,6 +64,13 @@ static std::atomic<bool> touchZoomEnabled{false};
 static std::atomic<uint32_t> touchMapTick{0};
 static constexpr unsigned buttonLeft=14,buttonRight=92;
 static constexpr unsigned upperTop=156,upperBottom=228,lowerTop=242,lowerBottom=314;
+// A single small, original opaque +/- strip. No game image data is read or copied.
+static std::atomic<bool> visualControls{false},controlsReady{false},controlsInvalidate{false};
+static std::atomic<unsigned> controlsDrawn{0};
+static bool controlDrawHookTried=false;
+static constexpr unsigned controlsW=64,controlsH=128;
+alignas(64) static GX2Texture controlsTexture{};
+static void* controlsPixels=nullptr;
 // Hardware v0.0.69: level 0 is widest, level 3 closest.
 static constexpr int zoomInDirection=1,zoomOutDirection=-1;
 static bool patcherReady=false;
@@ -255,67 +262,17 @@ static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
 static std::atomic<unsigned> originalW{0},originalH{0};
 static std::atomic<uintptr_t> originalImage{0},originalCaller{0};
 static std::atomic<bool> didBind{false};
-// One-shot, opt-in sample of the existing DRC picture. No new draw or texture mutation.
-enum DrcProbeStage : unsigned { drcIdle,drcArmed,drcCollect,drcReady,drcWriting };
-static std::atomic<unsigned> drcProbeState{drcIdle},drcProbeMessage{0};
-static std::atomic<uint32_t> drcProbeArmedTick{0};
-static std::atomic<uintptr_t> drcProbeOwner{0};
-static bool drcProbeHooksTried=false;
-static unsigned drcProbeHooksMask=0;
-struct DrcUniform { unsigned offset,count,copied; uint32_t words[32]; };
-struct DrcBind { unsigned unit; uintptr_t caller; GX2Texture desc; };
-struct DrcDraw { unsigned kind,mode,count,offset,instances;uintptr_t data;MarkerGpuState gpu; };
-struct DrcProbe {
-    uintptr_t pane,info,caller;
-    Surface target;
-    MarkerGpuState gpu,before;
-    unsigned paneRead,infoRead;
-    uint32_t paneWords[64],infoWords[64];
-    GX2Texture source;
-    unsigned bindCount,uniformCount,drawCount,bindOverflow,uniformOverflow,drawOverflow;
-    bool picture,bound,textHidden;
-    DrcBind binds[12];
-    DrcUniform uniforms[24];
-    DrcDraw draws[24];
+// Written only by the thread owning swapOwner, for the verified DRC picture.
+struct ControlQuad {
+    bool active,bound,projectionOK,rectangleOK,modelOK,attempted;
+    unsigned binds;
+    float model[12],projection[16],rectangle[4];
 };
-static DrcProbe drcSample{};
-static bool drcCollecting() {
-    return drcProbeState.load(std::memory_order_relaxed)==drcCollect&&
-        drcProbeOwner.load(std::memory_order_relaxed)==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
-}
-static bool drcPictureActive() {
-    return drcCollecting()&&drcSample.picture&&swapOwner.load(std::memory_order_relaxed)==drcProbeOwner.load(std::memory_order_relaxed);
-}
-static void beginDrcProbe(uintptr_t owner,Surface target) {
-    unsigned expected=drcArmed;
-    if(!liveRoute||!drcProbeState.compare_exchange_strong(expected,drcCollect))return;
-    memset(&drcSample,0,sizeof drcSample);drcSample.target=target;drcProbeOwner=owner;
-}
-static void finishDrcProbe() {
-    if(!drcCollecting())return;
-    drcProbeOwner=0;
-    drcProbeState=drcSample.bound&&drcSample.textHidden?drcReady:drcArmed;
-}
-static void drcViewport(float x,float y,float w,float h,float n,float z) {
-    if(!drcCollecting())return;
-    auto& g=drcSample.gpu;
-    g.viewport[0]=x;g.viewport[1]=y;g.viewport[2]=w;g.viewport[3]=h;g.viewport[4]=n;g.viewport[5]=z;++g.vpSeen;
-}
-static void drcScissor(uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
-    if(!drcCollecting())return;
-    auto& g=drcSample.gpu;g.scissor[0]=x;g.scissor[1]=y;g.scissor[2]=w;g.scissor[3]=h;++g.scSeen;
-}
-static void drcContext(const void* p) {
-    if(!drcCollecting())return;
-    auto& g=drcSample.gpu;++g.contextChanges;g.context=reinterpret_cast<uintptr_t>(p);
-    // A new context may replace the hardware viewport/scissor. Do not attribute previous state to it.
-    g.vpSeen=0;g.scSeen=0;
-}
-static void drcDraw(unsigned kind,unsigned mode,unsigned count,unsigned offset,unsigned instances,const void* data) {
-    if(!drcPictureActive())return;
-    auto& p=drcSample;
-    if(p.drawCount>=sizeof p.draws/sizeof p.draws[0]){++p.drawOverflow;return;}
-    p.draws[p.drawCount++]={kind,mode,count,offset,instances,reinterpret_cast<uintptr_t>(data),p.gpu};
+static ControlQuad controlQuad{};
+static bool controlScope() {
+    const auto owner=swapOwner.load(std::memory_order_relaxed);
+    return owner&&owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&
+        controlQuad.active&&visualControls.load(std::memory_order_relaxed);
 }
 struct PreviewArgs { uintptr_t map,icon,info; unsigned mode; };
 static std::atomic<uintptr_t> replayOwner{0},traceOwner{0},tracePane{0};
@@ -632,6 +589,42 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     }
     return true;
 }
+static bool ensureControlTexture() {
+    if(controlsReady)return true;
+    if(controlsPixels)return false;
+    auto& t=controlsTexture;t={};auto& surf=t.surface;
+    surf.dim=GX2_SURFACE_DIM_TEXTURE_2D;surf.width=controlsW;surf.height=controlsH;
+    surf.depth=1;surf.mipLevels=1;surf.format=GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    surf.aa=GX2_AA_MODE1X;surf.use=GX2_SURFACE_USE_TEXTURE;surf.tileMode=GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&surf);
+    if(surf.pitch<controlsW||surf.pitch>4096||!surf.alignment||
+       (surf.alignment&(surf.alignment-1))||surf.alignment>0x10000||
+       surf.imageSize<surf.pitch*controlsH*4u||surf.imageSize>64*1024)return false;
+    controlsPixels=memalign(surf.alignment<64?64:surf.alignment,surf.imageSize);
+    if(!controlsPixels)return false;
+    surf.image=controlsPixels;
+    auto* pixels=static_cast<uint8_t*>(controlsPixels);
+    memset(pixels,0,surf.imageSize);
+    // Opaque dark, narrow panel with two plain light symbols, centered in the
+    // existing two touch hit zones. No dependency on the native alpha blend mode.
+    for(unsigned y=0;y<controlsH;++y)for(unsigned x=0;x<controlsW;++x) {
+        const int dx=int(x)-32,dy1=int(y)-29,dy2=int(y)-99;
+        const bool plus=(std::abs(dx)<=12&&std::abs(dy1)<=2)||(std::abs(dx)<=2&&std::abs(dy1)<=12);
+        const bool minus=std::abs(dx)<=12&&std::abs(dy2)<=2;
+        const bool edge=x<2||x>=controlsW-2||y<2||y>=controlsH-2||y==63||y==64;
+        auto* rgba=pixels+(y*surf.pitch+x)*4;
+        rgba[0]=plus||minus?244:edge?75:20;
+        rgba[1]=plus||minus?249:edge?105:34;
+        rgba[2]=plus||minus?252:edge?117:43;
+        rgba[3]=255;
+    }
+    t.viewFirstMip=0;t.viewNumMips=1;t.viewFirstSlice=0;t.viewNumSlices=1;
+    t.compMap=0x00010205u; // RGB with constant-one alpha, as in the hardware-proven map descriptor.
+    GX2InitTextureRegs(&t);
+    DCFlushRange(controlsPixels,surf.imageSize);
+    controlsInvalidate=true;controlsReady=true;
+    return true;
+}
 static void clearTouchSamples(VPADStatus* data,uint32_t count) {
     for(uint32_t i=0;i<count;++i) {
         data[i].tpNormal={};data[i].tpFiltered1={};data[i].tpFiltered2={};
@@ -819,7 +812,6 @@ static LayoutToken enterLayout(const int* step) {
         if(routeDrcOwner.compare_exchange_strong(free,tid)) {
             pad={0,generation,false,false,false,false};
             token.routeDrc=true;++routePasses;
-            beginDrcProbe(tid,target);
         }
     }
     lock.clear();
@@ -900,13 +892,6 @@ static unsigned readGeoWords(uintptr_t p,uint32_t* out,unsigned cap) {
     unsigned i=0;for(;i<cap;++i)if(!readWord(p+i*4,out[i]))break;
     return i;
 }
-static void drcUniform(uint32_t offset,uint32_t count,const void* data) {
-    if(!drcPictureActive()||!data)return;
-    auto& p=drcSample;
-    if(p.uniformCount>=sizeof p.uniforms/sizeof p.uniforms[0]){++p.uniformOverflow;return;}
-    auto& r=p.uniforms[p.uniformCount++];r.offset=offset;r.count=count;
-    r.copied=readGeoWords(reinterpret_cast<uintptr_t>(data),r.words,count<32?count:32);
-}
 static void geoSnapshot(const char* name,uintptr_t pane,uintptr_t info) {
     if(!geoActive())return;
     if(geoTrace->paneCount>=sizeof geoTrace->panes/sizeof geoTrace->panes[0]){++geoTrace->paneOverflow;return;}
@@ -980,6 +965,74 @@ static bool readAffine(uintptr_t at,float (&m)[12]) {
 }
 static bool nearModel(float a,float b) {
     return std::isfinite(a)&&std::isfinite(b)&&std::fabs(a-b)<=0.004f+0.00002f*std::fabs(b);
+}
+static bool readControlFloats(const void* data,float* dest,unsigned count) {
+    uintptr_t p=reinterpret_cast<uintptr_t>(data);
+    if(!p||(p&3u)||!mapped(p)||!mapped(p+(count-1)*4))return false;
+    memcpy(dest,data,count*4);
+    for(unsigned i=0;i<count;++i)if(!std::isfinite(dest[i]))return false;
+    return true;
+}
+static void recordControlUniform(uint32_t offset,uint32_t count,const void* data) {
+    // The exact v0.0.72 picture shader uploaded projection (28,16), model
+    // (12,12), and local rectangle (56,4). Revalidate all three every draw.
+    if(!controlScope())return;
+    auto& q=controlQuad;
+    if(offset<24&&offset+count>12) {
+        q.modelOK=offset==12&&count==12&&readControlFloats(data,q.model,12);
+        if(q.modelOK) {
+            float paneModel[12]{};
+            q.modelOK=readAffine(routeBgPane.load()+0x48,paneModel);
+            for(unsigned i=0;i<12&&q.modelOK;++i)q.modelOK=nearModel(q.model[i],paneModel[i]);
+            // The observed native pane has unit axis-aligned basis, zero XY
+            // translation and Z depth near -989.09. Refuse other transforms.
+            for(unsigned i=0;i<12&&q.modelOK;++i) {
+                if(i==11)q.modelOK=q.model[i]<-980.0f&&q.model[i]>-1000.0f;
+                else q.modelOK=nearModel(q.model[i],(i==0||i==5||i==10)?1.0f:0.0f);
+            }
+        }
+    }
+    if(offset<44&&offset+count>28) {
+        q.projectionOK=offset==28&&count==16&&readControlFloats(data,q.projection,16);
+        if(q.projectionOK) {
+            const auto* p=q.projection;
+            q.projectionOK=p[0]>1.5f&&p[0]<1.6f&&p[5]>2.7f&&p[5]<2.8f&&
+                nearModel(p[10],-1.0002f)&&nearModel(p[11],-2.0002f)&&nearModel(p[14],-1.0f);
+            for(unsigned i=0;i<16&&q.projectionOK;++i)
+                if(i!=0&&i!=5&&i!=10&&i!=11&&i!=14)q.projectionOK=nearModel(p[i],0.0f);
+        }
+    }
+    if(offset<60&&offset+count>56) {
+        q.rectangleOK=offset==56&&count==4&&readControlFloats(data,q.rectangle,4)&&
+            nearModel(q.rectangle[0],1280.0f)&&nearModel(q.rectangle[1],720.0f)&&
+            nearModel(q.rectangle[2],-640.0f)&&nearModel(q.rectangle[3],360.0f);
+    }
+}
+static bool makeControlModel(GX2PrimitiveMode mode,uint32_t count,const void* indices,uint32_t offset,
+                             uint32_t instances,float (&out)[12]) {
+    if(!controlScope()||!controlsReady||!liveRoute||state!=recording||previewMode.load()!=textureRouteMode||
+       !didBind||!routeTextPane.load())return false;
+    auto& q=controlQuad;
+    if(q.attempted)return false;
+    q.attempted=true;
+    if(q.binds!=1||!q.bound||!q.projectionOK||!q.rectangleOK||!q.modelOK||unsigned(mode)!=19||
+       count!=4||offset!=0||instances!=1||!indices)return false;
+    const float w=q.rectangle[0],h=q.rectangle[1],depth=-q.model[11];
+    // Confirm that the original model and projection cover the known 854x480
+    // viewport before deriving the smaller local rectangle.
+    if(std::fabs(q.projection[0]*w*0.5f/depth-1.0f)>0.01f||
+       std::fabs(q.projection[5]*h*0.5f/depth-1.0f)>0.01f)return false;
+    const float sx=float(buttonRight-buttonLeft)/854.0f,sy=float(lowerBottom-upperTop)/480.0f;
+    const float dx=q.rectangle[2]+w*(float(buttonLeft+buttonRight)*0.5f/854.0f);
+    const float dy=q.rectangle[3]-h*(float(upperTop+lowerBottom)*0.5f/480.0f);
+    // Preserve the live model's Z and original projection. Scale its two
+    // local axes and translate the centered native quad into the left strip.
+    for(unsigned row=0;row<3;++row) {
+        unsigned i=row*4;
+        out[i]=q.model[i]*sx;out[i+1]=q.model[i+1]*sy;out[i+2]=q.model[i+2];
+        out[i+3]=q.model[i+3]+q.model[i]*dx+q.model[i+1]*dy;
+    }
+    return true;
 }
 static bool deriveMarkerRebase(uintptr_t terrain,uintptr_t icon) {
     float a[12]{},b[12]{};
@@ -1188,13 +1241,13 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     if(serial==lastUsedSerial)++routeReuse;
     lastUsedSerial=serial;
     pad.info=info;pad.used=true;pad.swapped=false;
-    didBind=false;++swapPrepared;swapOwner=owner;replayOwner=owner;
-    if(drcCollecting()) {
-        auto& r=drcSample;r.picture=true;r.pane=pane;r.info=info;r.caller=caller;r.before=r.gpu;
-        r.paneRead=readGeoWords(pane,r.paneWords,sizeof r.paneWords/sizeof r.paneWords[0]);
-        r.infoRead=readGeoWords(info,r.infoWords,sizeof r.infoWords/sizeof r.infoWords[0]);
-        r.source=swapDesc;
+    controlQuad={};
+    if(liveRoute&&visualControls&&controlsReady) {
+        const auto* layout=currentLayout(owner);
+        controlQuad.active=layout&&layout->step==1&&layout->pass==9&&
+            layout->target.w==854&&layout->target.h==480&&layout->target.image;
     }
+    didBind=false;++swapPrepared;swapOwner=owner;replayOwner=owner;
     return true;
 }
 static const GX2Texture* chooseBackgroundTexture(const GX2Texture* tex,uint32_t unit,uintptr_t caller) {
@@ -1202,10 +1255,11 @@ static const GX2Texture* chooseBackgroundTexture(const GX2Texture* tex,uint32_t 
     if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!tex||
        state!=recording||previewMode.load()!=textureRouteMode)return tex;
     ++bgBinds;
-    if(drcPictureActive()) {
-        auto& r=drcSample;
-        if(r.bindCount<sizeof r.binds/sizeof r.binds[0])r.binds[r.bindCount++]={unit,caller,*tex};
-        else ++r.bindOverflow;
+    // The capture contained exactly one native unit-0 bind. Any subsequent
+    // binding in this picture invalidates the optional extra quad.
+    if(controlScope()) {
+        ++controlQuad.binds;
+        if(unit||didBind.load())controlQuad.bound=false;
     }
     if(unit)return tex;
     ++bgUnit0;
@@ -1213,13 +1267,16 @@ static const GX2Texture* chooseBackgroundTexture(const GX2Texture* tex,uint32_t 
        tex->surface.width>8192||tex->surface.height>8192)return tex;
     originalW=tex->surface.width;originalH=tex->surface.height;
     originalImage=reinterpret_cast<uintptr_t>(tex->surface.image);originalCaller=caller;
+    if(controlScope())controlQuad.bound=tex->surface.width==854&&tex->surface.height==480&&
+        unsigned(tex->surface.format)==52&&tex->compMap==0x00000005u&&
+        swapDesc.surface.width==192&&swapDesc.surface.height==192&&
+        swapDesc.compMap==0x00010205u;
     didBind=true;++swapBinds;
     return &swapDesc;
 }
 static void finishSwap(void* drawInfo) {
     const auto owner=routeDrcOwner.load(std::memory_order_relaxed);
     const bool bound=didBind.load();
-    if(drcPictureActive())drcSample.bound=bound;
     replayOwner=0;swapOwner=0;
     if(bound) {
         ++swapReturned;
@@ -1241,9 +1298,8 @@ static bool suppressText(void* p,void* drawInfo,uintptr_t caller) {
     const bool hide=v.valid&&!v.delta&&!v.selfDelta&&v.draw==paneEntry.address&&v.drawSelf==previewTextSelf;
     if(hide){
         routeTextPane=pane;pad.swapped=false;++textSuppressed;
-        if(drcCollecting())drcSample.textHidden=true;
         // This frame already sampled the live map and suppressed stock text.
-        // Touch permission follows the proven draw; there is no additional UI draw.
+        // Touch permission follows the proven map draw, independent of artwork.
         if(liveRoute&&touchZoomEnabled) {pad.touchMapReady=true;touchMapTick=uint32_t(OSGetTime());}
     }
     return hide;
@@ -1683,51 +1739,8 @@ static bool writeGeoReport() {
     }
     fprintf(out,"END NativeMapGeometry v0.0.66\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
-static void printDrcGpu(FILE* f,const MarkerGpuState& g) {
-    fprintf(f," vpSeen=%u viewport=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f scSeen=%u scissor=%u,%u,%u,%u contextChanges=%u context=%08X",
-            g.vpSeen,double(g.viewport[0]),double(g.viewport[1]),double(g.viewport[2]),double(g.viewport[3]),double(g.viewport[4]),double(g.viewport[5]),
-            g.scSeen,g.scissor[0],g.scissor[1],g.scissor[2],g.scissor[3],g.contextChanges,unsigned(g.context));
-}
-static void printDrcTexture(FILE* f,const GX2Texture& t) {
-    const auto& s=t.surface;
-    fprintf(f," size=%ux%u image=%08X pitch=%u format=%u tile=%u alignment=%u swizzle=%08X bytes=%u compMap=%08X",
-            s.width,s.height,unsigned(reinterpret_cast<uintptr_t>(s.image)),s.pitch,unsigned(s.format),unsigned(s.tileMode),s.alignment,s.swizzle,s.imageSize,t.compMap);
-    fprintf(f," desc");
-    for(unsigned i=0;i<sizeof t/4;++i){uint32_t w=0;memcpy(&w,reinterpret_cast<const uint8_t*>(&t)+i*4,4);fprintf(f," %08X",w);}
-    fputc('\n',f);
-}
-static bool writeDrcReport() {
-    FILE* f=fopen("fs:/vol/external01/native-drc-controls.txt","a");
-    if(!f)f=fopen("sd:/native-drc-controls.txt","a");
-    if(!f)return false;
-    const auto& r=drcSample;
-    fprintf(f,"\nBEGIN DrcControls v0.0.72 title=%08X hooks=%02X metrics=%02X pane=%08X info=%08X caller=%08X bound=%u hidden=%u",
-            titleID,drcProbeHooksMask,metricsMask,unsigned(r.pane),unsigned(r.info),unsigned(r.caller),unsigned(r.bound),unsigned(r.textHidden));
-    printSurface(f,"target",r.target);fputc('\n',f);
-    fprintf(f,"BEFORE");printDrcGpu(f,r.before);fputc('\n',f);
-    fprintf(f,"ENDSTATE");printDrcGpu(f,r.gpu);fputc('\n',f);
-    fprintf(f,"PANEWORDS");for(unsigned i=0;i<r.paneRead;++i)fprintf(f," %02X:%08X",i*4,r.paneWords[i]);fputc('\n',f);
-    fprintf(f,"INFOWORDS");for(unsigned i=0;i<r.infoRead;++i)fprintf(f," %02X:%08X",i*4,r.infoWords[i]);fputc('\n',f);
-    fprintf(f,"SOURCE");printDrcTexture(f,r.source);
-    for(unsigned i=0;i<r.bindCount;++i){const auto& b=r.binds[i];fprintf(f,"BIND unit=%u caller=%08X",b.unit,unsigned(b.caller));printDrcTexture(f,b.desc);}
-    for(unsigned i=0;i<r.uniformCount;++i){
-        const auto& u=r.uniforms[i];fprintf(f,"UNIFORM offset=%u count=%u copied=%u",u.offset,u.count,u.copied);
-        for(unsigned j=0;j<u.copied;++j)fprintf(f," %08X",u.words[j]);fputc('\n',f);
-    }
-    for(unsigned i=0;i<r.drawCount;++i){
-        const auto& d=r.draws[i];fprintf(f,"DRAW kind=%u mode=%u count=%u offset=%u instances=%u data=%08X",d.kind,d.mode,d.count,d.offset,d.instances,unsigned(d.data));
-        printDrcGpu(f,d.gpu);fputc('\n',f);
-    }
-    fprintf(f,"END DrcControls bindOverflow=%u uniformOverflow=%u drawOverflow=%u\n",r.bindOverflow,r.uniformOverflow,r.drawOverflow);
-    bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
-}
 static int writer(int,const char**) {
     while(!stop) {
-        unsigned drcExpected=drcReady;
-        if(drcProbeState.compare_exchange_strong(drcExpected,drcWriting)) {
-            const unsigned result=writeDrcReport()?1u:2u;
-            drcProbeMessage=result;drcProbeState=drcIdle;
-        }
         unsigned geoExpected=2;
         if(geoState.compare_exchange_strong(geoExpected,3)) {
             const unsigned result=writeGeoReport()?1u:2u;
@@ -1747,7 +1760,7 @@ static bool install();
 static bool installDiagnostics();
 static bool installTargetHook();
 static bool installMarkerModelHook();
-static bool installDrcProbeHooks();
+static bool installControlDrawHook();
 static bool ensureWorker() {
     if(workerRunning)return true;
     stop=false;
@@ -1771,10 +1784,10 @@ static void remove() {
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[n++]=h;
     }
     while(n)handles[hookCount++]=retry[--n];
-    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;drcProbeHooksTried=false;drcProbeHooksMask=0;}
+    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;controlDrawHookTried=false;}
 }
 static void finish() {
-    enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;
+    enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;visualControls=false;
     remove();
     if(!session)return;
     session=false;
@@ -1782,6 +1795,10 @@ static void finish() {
     // Do not reclaim a table still owned by a native callback during title teardown.
     if(!featureOwner.load())releaseFeatureBuffer();
     if(!markerOwner.load())releaseGeoTrace();
+    controlsReady=false;
+    if(!swapOwner.load()&&!routeDrcOwner.load()&&controlsPixels) {
+        free(controlsPixels);controlsPixels=nullptr;controlsTexture={};controlsInvalidate=false;
+    }
     if(notifyReady)NotificationModule_DeInitLibrary();
     notifyReady=false;
 }
@@ -1799,11 +1816,11 @@ ON_APPLICATION_START() {
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;
-    drcProbeState=drcIdle;drcProbeMessage=0;drcProbeArmedTick=0;drcProbeOwner=0;
+    visualControls=false;controlsDrawn=0;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 72: TV+Y Slate, TV+ZR controls probe",3.0f);
+    note("Native Map 73: TV+Y Slate, TV+X markers, TV+B +/- artwork",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1834,11 +1851,6 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
     timeout();settleLiveStop();
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
-    const unsigned dm=drcProbeMessage.exchange(0);if(dm)note(dm==1?"native-drc-controls.txt saved":"DRC control probe SD write failed",4.0f);
-    if(drcProbeState==drcArmed&&uint32_t(OSGetTime())-drcProbeArmedTick.load()>uint32_t(OSMillisecondsToTicks(5000))) {
-        unsigned expected=drcArmed;
-        if(drcProbeState.compare_exchange_strong(expected,drcIdle))note("DRC control probe timed out; retry in gameplay",3.0f);
-    }
     if(markerDone.exchange(false)) {
         note("Native markers stopped by safety guard; live compass remains. TV+X to retry.",5.0f);
     }
@@ -1848,16 +1860,16 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool tv=held&VPAD_BUTTON_TV;
     // Independent two-button chords avoid the TV+L shortcut used by other plugins.
     const uint32_t zoomButtons=state==recording&&liveRoute?
-        (VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_A|VPAD_BUTTON_B|VPAD_BUTTON_ZR):0;
+        (VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_A|VPAD_BUTTON_B):0;
     const uint32_t action=tv?(held&(VPAD_BUTTON_Y|VPAD_BUTTON_X|zoomButtons)):0;
     const uint32_t pressed=action&~latched.exchange(action);
     if(pressed&VPAD_BUTTON_X) {
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 72: feature probe 10s - open map",3.0f);
-                else note("Native Map 72: probe unavailable - retry",3.0f);
-            } else note("Native Map 72: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 73: feature probe 10s - open map",3.0f);
+                else note("Native Map 73: probe unavailable - retry",3.0f);
+            } else note("Native Map 73: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 note("Sheikah Slate U: markers OFF",2.0f);
@@ -1872,7 +1884,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             const bool markers=installTargetHook()&&installMarkerModelHook();
             markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
             markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
-            touchZoomEnabled=true;touchMapTick=0;
+            touchZoomEnabled=true;touchMapTick=0;controlsDrawn=0;
+            visualControls=installMarkerModelHook()&&installControlDrawHook()&&ensureControlTexture();
             begin(textureRouteMode);
             if(state==recording) {
                 markerTrial=markers;
@@ -1883,21 +1896,20 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             // shutting off the live route. The flag itself is non-save.
             if(zoomManager&&!nativeZoomCommand(0,true))
                 note("Native scale could not be restored; game owns it or flag unavailable",3.0f);
-            touchZoomEnabled=false;touchMapTick=0;
+            touchZoomEnabled=false;touchMapTick=0;visualControls=false;
             markerTrial=false;previewMode=0;state=stopping;
             note("Sheikah Slate U: OFF",2.0f);
         }
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
-        if(pressed&VPAD_BUTTON_ZR) {
-            if(drcProbeState!=drcIdle)note("DRC control probe already running",2.0f);
-            else if(installDrcProbeHooks()&&ensureWorker()) {
-                drcProbeArmedTick=uint32_t(OSGetTime());drcProbeState=drcArmed;
-                note("DRC control geometry: capturing one live map frame",2.0f);
-            } else note("DRC control probe unavailable",3.0f);
-        } else if(pressed&VPAD_BUTTON_B) {
-            const bool enable=!touchZoomEnabled.load();
-            touchZoomEnabled=enable;touchMapTick=0;
-            note(touchZoomEnabled?"Slate touch zoom ON (test zones)":"Slate touch zoom OFF (touch capture remains ON)",2.0f);
+        if(pressed&VPAD_BUTTON_B) {
+            if(visualControls.exchange(false)) {
+                char msg[80];snprintf(msg,sizeof msg,"Slate +/- artwork OFF (%u draws); touch zoom remains ON",controlsDrawn.load());
+                note(msg,2.0f);
+            } else {
+                controlsDrawn=0;
+                visualControls=installMarkerModelHook()&&installControlDrawHook()&&ensureControlTexture();
+                note(visualControls?"Slate +/- artwork ON":"Slate artwork unavailable; touch zoom remains ON",2.0f);
+            }
         } else if(pressed&VPAD_BUTTON_A)nativeZoomCommand(0);
         else if((pressed&VPAD_BUTTON_UP)&&!(pressed&VPAD_BUTTON_DOWN))nativeZoomCommand(zoomInDirection,false,true);
         else if((pressed&VPAD_BUTTON_DOWN)&&!(pressed&VPAD_BUTTON_UP))nativeZoomCommand(zoomOutDirection,false,true);
@@ -1923,7 +1935,6 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
             if(native::pad.swapped)native::routeTextPane=0;
             if(!native::pad.touchMapReady)native::touchMapTick=0;
         }
-        native::finishDrcProbe();
         native::routeDrcOwner=0;
     }
     if(token.previewTV&&native::liveRoute)native::routeTvOwner=0;
@@ -1983,30 +1994,30 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::traceLeave(traced,previous);
 }
 DECL_FUNCTION(void,GX2SetViewport,float x,float y,float w,float h,float n,float z) {
-    native::drcViewport(x,y,w,h,n,z);native::geoViewport(x,y,w,h,n,z);real_GX2SetViewport(x,y,w,h,n,z);
+    native::geoViewport(x,y,w,h,n,z);real_GX2SetViewport(x,y,w,h,n,z);
 }
 DECL_FUNCTION(void,GX2SetViewportReg,const GX2ViewportReg* reg) {
-    if(reg&&(native::geoActive()||native::drcCollecting())) {
+    if(reg&&native::geoActive()) {
         GX2ViewportReg copy=*reg;float x=0,y=0,w=0,h=0,n=0,z=0;
-        GX2GetViewportReg(&copy,&x,&y,&w,&h,&n,&z);native::drcViewport(x,y,w,h,n,z);native::geoViewport(x,y,w,h,n,z);
+        GX2GetViewportReg(&copy,&x,&y,&w,&h,&n,&z);native::geoViewport(x,y,w,h,n,z);
     }
     real_GX2SetViewportReg(reg);
 }
 DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
-    native::drcScissor(x,y,w,h);native::geoScissor(x,y,w,h);real_GX2SetScissor(x,y,w,h);
+    native::geoScissor(x,y,w,h);real_GX2SetScissor(x,y,w,h);
 }
 DECL_FUNCTION(void,GX2SetScissorReg,const GX2ScissorReg* reg) {
-    if(reg&&(native::geoActive()||native::drcCollecting())) {
+    if(reg&&native::geoActive()) {
         GX2ScissorReg copy=*reg;uint32_t x=0,y=0,w=0,h=0;
-        GX2GetScissorReg(&copy,&x,&y,&w,&h);native::drcScissor(x,y,w,h);native::geoScissor(x,y,w,h);
+        GX2GetScissorReg(&copy,&x,&y,&w,&h);native::geoScissor(x,y,w,h);
     }
     real_GX2SetScissorReg(reg);
 }
 DECL_FUNCTION(void,GX2SetContextState,GX2ContextState* context) {
-    native::drcContext(context);native::geoContext(context);real_GX2SetContextState(context);
+    native::geoContext(context);real_GX2SetContextState(context);
 }
 DECL_FUNCTION(void,GX2SetVertexUniformReg,uint32_t offset,uint32_t count,const void* data) {
-    native::drcUniform(offset,count,data);
+    native::recordControlUniform(offset,count,data);
     alignas(16) float rebased[12];
     const void* actual=native::correctedMarkerUpload(offset,count,data,rebased);
     real_GX2SetVertexUniformReg(offset,count,actual);
@@ -2015,27 +2026,38 @@ DECL_FUNCTION(void,GX2SetVertexUniformBlock,uint32_t location,uint32_t size,cons
     native::geoUniform(true,location,size,data);real_GX2SetVertexUniformBlock(location,size,data);
 }
 DECL_FUNCTION(void,GX2DrawEx,GX2PrimitiveMode mode,uint32_t count,uint32_t offset,uint32_t instances) {
-    native::drcDraw(0,unsigned(mode),count,offset,instances,nullptr);
     if(native::insideReplay())++native::replayDraws;
     real_GX2DrawEx(mode,count,offset,instances);
 }
 DECL_FUNCTION(void,GX2DrawIndexedEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
-    native::drcDraw(1,unsigned(mode),count,offset,instances,indices);
     if(native::insideReplay())++native::replayIndexed;
     real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
+    // Reuse the exact native quad, index buffer, shader, sampler and current
+    // render target immediately after the original map draw. Do not replay
+    // Pane::Draw or its display list. Only the model and unit-0 texture vary.
+    alignas(16) float model[12];
+    if(native::makeControlModel(mode,count,indices,offset,instances,model)) {
+        alignas(16) float original[12];
+        memcpy(original,native::controlQuad.model,sizeof original);
+        if(native::controlsInvalidate.exchange(false))
+            GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE,native::controlsPixels,native::controlsTexture.surface.imageSize);
+        real_GX2SetVertexUniformReg(12,12,model);
+        real_GX2SetPixelTexture(&native::controlsTexture,0);
+        real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
+        real_GX2SetPixelTexture(&native::swapDesc,0);
+        real_GX2SetVertexUniformReg(12,12,original);
+        ++native::controlsDrawn;
+    }
 }
 DECL_FUNCTION(void,GX2DrawIndexedImmediateEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
-    native::drcDraw(2,unsigned(mode),count,offset,instances,indices);
     if(native::insideReplay())++native::replayImmediate;
     real_GX2DrawIndexedImmediateEx(mode,count,type,indices,offset,instances);
 }
 DECL_FUNCTION(void,GX2CallDisplayList,const void* list,uint32_t bytes) {
-    native::drcDraw(3,0,bytes,0,0,list);
     if(native::insideReplay())++native::replayLists;
     real_GX2CallDisplayList(list,bytes);
 }
 DECL_FUNCTION(void,GX2DirectCallDisplayList,const void* list,uint32_t bytes) {
-    native::drcDraw(4,0,bytes,0,0,list);
     if(native::insideReplay())++native::replayDirectLists;
     real_GX2DirectCallDisplayList(list,bytes);
 }
@@ -2051,6 +2073,7 @@ static void installMetrics() {
         REPLACE_FUNCTION_FOR_PROCESS(GX2DirectCallDisplayList,LIBRARY_GX2,GX2DirectCallDisplayList,FP_TARGET_PROCESS_GAME)
     };
     for(unsigned i=0;i<sizeof hooks/sizeof hooks[0]&&hookCount<sizeof handles/sizeof handles[0];++i) {
+        if(metricsMask&(1u<<i))continue;
         bool active=false;
         if(FunctionPatcher_AddFunctionPatch(&hooks[i],&handles[hookCount],&active)==FUNCTION_PATCHER_RESULT_SUCCESS) {
             ++hookCount;
@@ -2132,26 +2155,15 @@ static bool installMarkerModelHook() {
     ++hookCount;if(active)geoHooksMask|=1u<<5;
     return active;
 }
-static bool installDrcProbeHooks() {
-    if(drcProbeHooksTried)return (geoHooksMask&(1u<<5))!=0;
-    drcProbeHooksTried=true;
-    if(!installMarkerModelHook())return false;
-    installMetrics();
-    function_replacement_data_t hooks[]={
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetViewport,LIBRARY_GX2,GX2SetViewport,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetViewportReg,LIBRARY_GX2,GX2SetViewportReg,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetScissor,LIBRARY_GX2,GX2SetScissor,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetScissorReg,LIBRARY_GX2,GX2SetScissorReg,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetContextState,LIBRARY_GX2,GX2SetContextState,FP_TARGET_PROCESS_GAME)
-    };
-    for(unsigned i=0;i<sizeof hooks/sizeof hooks[0]&&hookCount<sizeof handles/sizeof handles[0];++i) {
-        bool active=false;
-        if(FunctionPatcher_AddFunctionPatch(&hooks[i],&handles[hookCount],&active)==FUNCTION_PATCHER_RESULT_SUCCESS) {
-            ++hookCount;
-            if(active)drcProbeHooksMask|=1u<<i;
-        }
-    }
-    return true;
+static bool installControlDrawHook() {
+    if(metricsMask&(1u<<1))return true;
+    if(controlDrawHookTried||metricsTried||hookCount>=sizeof handles/sizeof handles[0])return false;
+    controlDrawHookTried=true;
+    function_replacement_data_t h=REPLACE_FUNCTION_FOR_PROCESS(GX2DrawIndexedEx,LIBRARY_GX2,GX2DrawIndexedEx,FP_TARGET_PROCESS_GAME);
+    bool active=false;
+    if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
+    ++hookCount;if(active)metricsMask|=1u<<1;
+    return active;
 }
 
 }
