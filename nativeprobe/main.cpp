@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.57. Observational only.
+// Super64 Native Map Probe v0.0.58. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -26,8 +26,8 @@
 #include <cstring>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
-WUPS_PLUGIN_DESCRIPTION("BOTW v208 native layout and opt-in GamePad map trial");
-WUPS_PLUGIN_VERSION("v0.0.57");
+WUPS_PLUGIN_DESCRIPTION("BOTW v208 native map picture / GamePad texture-route trial");
+WUPS_PLUGIN_VERSION("v0.0.58");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -129,9 +129,20 @@ struct PreviewFrame {
     uintptr_t owner,map,icon,mapInfo,iconInfo,root,rootInfo;
     unsigned epoch;
     OSTime finished;
-    bool complete,normal,bg;
+    bool complete,normal,bg,captured,swapped;
 };
 static PreviewFrame preview{};
+// Pure descriptor substitution into the existing native picture draw. No surface allocation,
+// pixel access, GPU copies or extra draws. The live source is refreshed in TV pass 8 every frame.
+static constexpr unsigned textureRouteMode=4;
+static std::atomic<uintptr_t> capturePane{0},captureOwner{0},swapOwner{0};
+static uintptr_t captureTextureCaller=0,backgroundSelf=0;
+alignas(64) static GX2Texture sourceDesc{},swapDesc{};
+static unsigned sourceUpdates=0,swapPrepared=0,swapGuard=0,textSuppressed=0;
+static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
+static std::atomic<unsigned> originalW{0},originalH{0};
+static std::atomic<uintptr_t> originalImage{0},originalCaller{0};
+static std::atomic<bool> didBind{false};
 struct PreviewArgs { uintptr_t map,icon,info; unsigned mode; };
 static std::atomic<uintptr_t> replayOwner{0},traceOwner{0},tracePane{0};
 static std::atomic<unsigned> replayBinds{0},replayUnit0{0},replayCandidates{0},replayTargets{0},
@@ -445,8 +456,9 @@ static void associateLayout(const Surface& bindTarget) {
 static void previewFinishTV(const LayoutToken& token) {
     if(!token.previewTV||state!=recording||!previewMode.load()||lock.test_and_set())return;
     const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
-    if(state==recording&&preview.owner==tid&&preview.epoch==generation&&preview.map&&preview.icon&&
-       preview.mapInfo&&preview.mapInfo==preview.iconInfo) {
+    const bool sourceReady=previewMode.load()==textureRouteMode?preview.captured:
+                           preview.map&&preview.icon&&preview.mapInfo&&preview.mapInfo==preview.iconInfo;
+    if(state==recording&&preview.owner==tid&&preview.epoch==generation&&sourceReady) {
         preview.finished=OSGetTime();preview.complete=true;++previewPairs;
     }
     lock.clear();
@@ -485,7 +497,7 @@ static void previewObserve(unsigned kind,uintptr_t pane,uintptr_t info,uintptr_t
 }
 static PreviewArgs takePreview(void* p,void* drawInfo,uintptr_t caller) {
     PreviewArgs args{};
-    if(!previewMode.load()||state!=recording||!drcInterest.load()||replayOwner.load()||
+    if(!previewMode.load()||previewMode.load()==textureRouteMode||state!=recording||!drcInterest.load()||replayOwner.load()||
        caller!=previewTextCaller.load()||lock.test_and_set())return args;
     const uintptr_t pane=reinterpret_cast<uintptr_t>(p),info=reinterpret_cast<uintptr_t>(drawInfo);
     const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
@@ -519,6 +531,96 @@ static PreviewArgs takePreview(void* p,void* drawInfo,uintptr_t caller) {
     args={preview.map,preview.icon,replayInfo,mode};
     lock.clear();
     return args;
+}
+static bool beginCapturePane(void* pane) {
+    const auto p=reinterpret_cast<uintptr_t>(pane);
+    if(previewMode.load()!=textureRouteMode||state!=recording||!p||p!=capturePane.load())return false;
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    uintptr_t free=0;
+    return tid&&captureOwner.compare_exchange_strong(free,tid);
+}
+static void captureSource(const GX2Texture* tex,uintptr_t caller) {
+    // Called under capture lock, after exact 192x192 candidate filter and while native texture is live.
+    if(previewMode.load()!=textureRouteMode||caller!=captureTextureCaller||!tex)return;
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    auto* row=currentLayout(tid);
+    if(!row||row->step!=1||row->pass!=8||preview.owner!=tid||preview.epoch!=generation)return;
+    uintptr_t pane=0;
+    if(traceOwner.load()==tid)pane=tracePane.load();
+    else if(captureOwner.load()==tid)pane=capturePane.load();
+    if(!pane||!named(pane,"P_MapCapture_00")||!visiblePane(pane))return;
+    const auto slots=drawSlots(pane);
+    if(!slots.valid||slots.delta||slots.draw!=paneEntry.address)return;
+    capturePane=pane;
+    sourceDesc=*tex; // copy the small CPU descriptor only; texture image remains owned by the game
+    preview.captured=true;++sourceUpdates;
+}
+static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
+    if(previewMode.load()!=textureRouteMode||state!=recording||!drcInterest.load()||
+       swapOwner.load()||caller!=previewTextCaller.load()||lock.test_and_set())return false;
+    const auto pane=reinterpret_cast<uintptr_t>(p),info=reinterpret_cast<uintptr_t>(drawInfo);
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    auto* row=currentLayout(tid);
+    if(state!=recording||!preview.complete||!preview.captured||!preview.root||
+       preview.rootInfo!=info||preview.owner!=tid||preview.epoch!=generation||!preview.normal||!preview.bg||
+       !row||row->step!=1||row->pass!=9||!isPadSize(row->target)||
+       !named(pane,"Nt_GamePadBG_00")||!visiblePane(pane)) {lock.clear();return false;}
+    const auto v=drawSlots(pane);
+    const auto ui=inspectUI();
+    if(!v.valid||v.delta||v.selfDelta||v.draw!=paneEntry.address||v.drawSelf!=backgroundSelf||
+       !ui.modeOK||ui.mapMode!=0||!ui.map.nameOK||!ui.icon.nameOK||
+       OSGetTime()-preview.finished>OSMillisecondsToTicks(100)||!sourceDesc.surface.image||
+       previewMode.load()!=textureRouteMode) {
+        ++swapGuard;lock.clear();return false;
+    }
+    // Claim the frame before releasing the lock. Only the owning render thread may bind this descriptor.
+    preview.complete=false;preview.swapped=false;
+    swapDesc=sourceDesc;didBind=false;++swapPrepared;swapOwner=tid;
+    replayOwner=tid;
+    lock.clear();
+    return true;
+}
+static const GX2Texture* chooseBackgroundTexture(const GX2Texture* tex,uint32_t unit,uintptr_t caller) {
+    const auto owner=swapOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!tex||
+       state!=recording||previewMode.load()!=textureRouteMode)return tex;
+    ++bgBinds;
+    if(unit)return tex;
+    ++bgUnit0;
+    if(didBind.load()||!tex->surface.image||!tex->surface.width||!tex->surface.height||
+       tex->surface.width>8192||tex->surface.height>8192)return tex;
+    originalW=tex->surface.width;originalH=tex->surface.height;
+    originalImage=reinterpret_cast<uintptr_t>(tex->surface.image);originalCaller=caller;
+    didBind=true;++swapBinds;
+    return &swapDesc;
+}
+static void finishSwap(void* drawInfo) {
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    const bool bound=didBind.load();
+    replayOwner=0;swapOwner=0;
+    if(bound)++swapReturned;
+    if(!bound||lock.test_and_set())return;
+    if(state==recording&&preview.owner==tid&&preview.epoch==generation&&
+       preview.rootInfo==reinterpret_cast<uintptr_t>(drawInfo))
+        preview.swapped=true;
+    lock.clear();
+}
+static bool suppressText(void* p,void* drawInfo,uintptr_t caller) {
+    if(previewMode.load()!=textureRouteMode||state!=recording||!drcInterest.load()||
+       caller!=previewTextCaller.load()||lock.test_and_set())return false;
+    const auto pane=reinterpret_cast<uintptr_t>(p),info=reinterpret_cast<uintptr_t>(drawInfo);
+    const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    auto* row=currentLayout(tid);
+    bool hide=state==recording&&preview.swapped&&preview.owner==tid&&preview.rootInfo==info&&
+        preview.epoch==generation&&row&&row->step==1&&row->pass==9&&isPadSize(row->target)&&
+        named(pane,"T_Text_00")&&visiblePane(pane);
+    if(hide) {
+        const auto v=drawSlots(pane);
+        hide=v.valid&&!v.delta&&!v.selfDelta&&v.draw==paneEntry.address&&v.drawSelf==previewTextSelf;
+        if(hide){preview.swapped=false;++textSuppressed;}
+    }
+    lock.clear();
+    return hide;
 }
 static void copyPaneName(char (&out)[25],uintptr_t pane) {
     out[0]=0;
@@ -588,6 +690,8 @@ static void begin(unsigned requested=0) {
         previewAttempts=previewMapReturned=previewIconReturned=0;
         replayBinds=replayUnit0=replayCandidates=replayTargets=replayDraws=replayIndexed=replayImmediate=replayLists=replayDirectLists=0;
         traceFrames=traceUsed=traceOverflow=0;
+        capturePane=0;sourceDesc={};sourceUpdates=swapPrepared=swapGuard=textSuppressed=0;
+        bgBinds=bgUnit0=swapBinds=swapReturned=0;originalW=originalH=0;originalImage=originalCaller=0;
         ++generation;
         collectModules();
         checkSwitch=checkAddress(translateText(switchSite),true);
@@ -632,6 +736,8 @@ static void begin(unsigned requested=0) {
         previewRootCaller=translateText(0x03C54500u)+4; // verified DRC RootPane caller, 0.0.54
         previewTextCaller=translateText(0x03C4ABA0u)+4; // verified Pane::Draw child caller, 0.0.54
         previewTextSelf=translateText(0x03C4CB34u); // verified DRC text virtual DrawSelf, 0.0.54
+        backgroundSelf=translateText(0x03C486A0u); // verified native picture DrawSelf, 0.0.54
+        captureTextureCaller=translateText(0x03C5815Cu)+4; // verified P_MapCapture_00 bind, 0.0.57
         if(requested&&layoutActive&&paneActive&&verified&&ui.map.nameOK&&ui.icon.nameOK&&ui.modeOK&&
            mapSlots.valid&&iconSlots.valid&&mapSlots.delta==0&&iconSlots.delta==0&&
            mapSlots.draw==paneEntry.address&&iconSlots.draw==paneEntry.address&&
@@ -669,6 +775,7 @@ static void texture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
         observeCaller(0,caller,lastTarget);
         associateLayout(lastTarget);
         traceCandidate(s,caller);
+        captureSource(t,caller);
         if(lastTarget.h==480&&(lastTarget.w==854||lastTarget.w==864))++current.padTargets;
         else if(lastTarget.w>=1000)++current.tvTargets;
         else ++current.otherTargets;
@@ -719,7 +826,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.57 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.58 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -768,6 +875,10 @@ static bool writeReport() {
     fprintf(f,"PREVIEW requested=%u armed=%u cancelled=%u TVframes=%u sourcePairs=%u DRCroots=%u backgroundMatches=%u attempts=%u mapReturned=%u iconReturned=%u skipMode=%u skipGuard=%u\n",
             previewRequest,previewArmed,previewCancelled,previewTVFrames,previewPairs,previewRoots,previewBackgrounds,
             previewAttempts.load(),previewMapReturned.load(),previewIconReturned.load(),previewSkipMode,previewSkipGuard);
+    fprintf(f,"TEXTURE_ROUTE sourcePane=%08X sourceUpdates=%u prepared=%u bgBinds=%u bgUnit0=%u bound=%u returned=%u textHidden=%u guard=%u original=%ux%u@%08X caller=%08X",
+            unsigned(capturePane.load()),sourceUpdates,swapPrepared,bgBinds.load(),bgUnit0.load(),swapBinds.load(),
+            swapReturned.load(),textSuppressed,swapGuard,originalW.load(),originalH.load(),unsigned(originalImage.load()),unsigned(originalCaller.load()));
+    printSurface(f,"source",metadata(sourceDesc.surface));fputc('\n',f);
     fprintf(f,"REPLAY metricsMask=%02X binds=%u unit0=%u candidates=%u targetChanges=%u draws=%u indexed=%u immediate=%u lists=%u directLists=%u\n",
             metricsMask,replayBinds.load(),replayUnit0.load(),replayCandidates.load(),replayTargets.load(),
             replayDraws.load(),replayIndexed.load(),replayImmediate.load(),replayLists.load(),replayDirectLists.load());
@@ -777,7 +888,7 @@ static bool writeReport() {
         fprintf(f,"BIND pane=%08X name=%s caller=%08X count=%u",unsigned(r.pane),r.name,unsigned(r.caller),r.count);
         printSurface(f,"source",r.source);fputc('\n',f);
     }
-    fprintf(f,"NOTE preview replaces only the verified DRC text pane draw during the trial; mode 3 uses the same-frame TV map DrawInfo\n");
+    fprintf(f,"NOTE mode 4 substitutes the live map texture descriptor in the original GamePad background picture; hides text only on a substituted frame\n");
     fprintf(f,"NOTE DRC pane sampling is bounded to the first 32 calls per layout pass/target; not a count of all DRC draws\n");
     fprintf(f,"NOTE layout association is same-thread callback scope, not GPU execution proof\n");
     fprintf(f,"NOTE bind target is last observed slot-0 binding, not proof of actual execution target (display lists may defer draws)\n");
@@ -795,7 +906,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.57\n");
+    fprintf(f,"END NativeMapProbe v0.0.58\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -848,7 +959,7 @@ ON_APPLICATION_START() {
     workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(!workerRunning){note("Native Map: worker unavailable");finish();return;}
     OSResumeThread(&worker);enabled=true;
-    note("Native Map 57: TV + Y for map trial",3.0f);
+    note("Native Map 58: TV + Y for map trial",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -859,8 +970,13 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
     real_GX2SetColorBuffer(b,slot);
 }
 DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
-    if(native::enabled)native::texture(t,unit,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    real_GX2SetPixelTexture(t,unit);
+    const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    const GX2Texture* actual=t;
+    if(native::enabled) {
+        actual=native::chooseBackgroundTexture(t,unit,caller);
+        native::texture(actual,unit,caller);
+    }
+    real_GX2SetPixelTexture(actual,unit);
 }
 DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2ScanTarget dst) {
     if(native::enabled)native::scan(b,dst,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
@@ -882,17 +998,17 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord) {
         if(state==idle) {
-            const unsigned mode=(action&VPAD_BUTTON_L)?0:(action&VPAD_BUTTON_ZR)?3:(action&VPAD_BUTTON_X)?2:1;
+            const unsigned mode=(action&VPAD_BUTTON_L)?0:(action&VPAD_BUTTON_ZR)?3:(action&VPAD_BUTTON_X)?2:textureRouteMode;
             begin(mode);
             if(state==recording) {
-                if(!mode)note("Native Map 57: recording 10s - open map, then close",3.0f);
-                else if(previewArmed)note(mode==1?"Native Map 57: replace text with map":mode==2?"Native Map 57: replace text with map + icons":"Native Map 57: replace text, TV DrawInfo trial",3.0f);
-                else note("Native Map 57: preview refused; diagnostic recording",3.0f);
+                if(!mode)note("Native Map 58: recording 10s - open map, then close",3.0f);
+                else if(previewArmed)note(mode==textureRouteMode?"Native Map 58: native background texture trial":mode==2?"Native Map 58: legacy map + icons":"Native Map 58: legacy TV DrawInfo trial",3.0f);
+                else note("Native Map 58: preview refused; diagnostic recording",3.0f);
             }
         } else if(state==recording&&previewMode.exchange(0)) {
             // Cancellation never requires a render-thread lock.
             if(!lock.test_and_set()){if(state==recording)previewCancelled=1;lock.clear();}
-            note("Native Map 57: preview off",2.0f);
+            note("Native Map 58: preview off",2.0f);
         }
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
@@ -914,8 +1030,23 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     uintptr_t previous=0;
     const bool traced=native::traceEnter(reinterpret_cast<uintptr_t>(pane),previous);
+    const bool sourceScope=native::beginCapturePane(pane);
     if(native::enabled&&native::state==native::recording)
         native::observePane(pane,drawInfo,caller);
+    if(native::previewMode.load()==native::textureRouteMode&&native::enabled&&native::state==native::recording) {
+        if(native::prepareSwap(pane,drawInfo,caller)) {
+            real_PaneDraw(pane,drawInfo);
+            native::finishSwap(drawInfo);
+            if(sourceScope)native::captureOwner=0;
+            native::traceLeave(traced,previous);
+            return;
+        }
+        if(native::suppressText(pane,drawInfo,caller)) {
+            if(sourceScope)native::captureOwner=0;
+            native::traceLeave(traced,previous);
+            return;
+        }
+    }
     // Instead of appending after the root, replace only its verified visible T_Text_00 call.
     // The rest of the GamePad native UI executes unmodified. No suppression unless all guards pass.
     if(native::previewMode.load()&&native::state==native::recording&&native::enabled) {
@@ -936,6 +1067,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
         }
     }
     real_PaneDraw(pane,drawInfo);
+    if(sourceScope)native::captureOwner=0;
     native::traceLeave(traced,previous);
 }
 DECL_FUNCTION(void,GX2DrawEx,GX2PrimitiveMode mode,uint32_t count,uint32_t offset,uint32_t instances) {
