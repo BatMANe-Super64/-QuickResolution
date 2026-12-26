@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.59. Observational only.
+// Super64 Native Map Probe v0.0.60. Observational only.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -27,15 +27,16 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 stabilized native GamePad texture-route trial");
-WUPS_PLUGIN_VERSION("v0.0.59");
+WUPS_PLUGIN_VERSION("v0.0.60");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
 
 namespace native {
-enum State : unsigned { idle, recording, ready, saving };
+enum State : unsigned { idle, recording, ready, saving, stopping };
 static std::atomic<unsigned> state{idle}, message{0}, drops{0};
-static std::atomic<bool> enabled{false}, stop{false};
+static std::atomic<bool> enabled{false}, stop{false}, liveRoute{false};
+static bool diagTried=false,diagReady=false;
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
 static bool session=false, workerRunning=false, notifyReady=false;
 static std::atomic<bool> latched{false};
@@ -153,9 +154,10 @@ static std::atomic_flag routeSourceLock=ATOMIC_FLAG_INIT;
 static unsigned publishSerial=0;
 static std::atomic<unsigned> publishedCount{0},publishBusy{0},routePasses{0},routeBgCalls{0},
     routeNoSource{0},routeExpired{0},routeBusy{0},routeModeSkip{0},routeIdentitySkip{0},routeReuse{0};
-static std::atomic<uintptr_t> routeDrcOwner{0},routeBgPane{0},routeTextPane{0};
+static std::atomic<uintptr_t> routeDrcOwner{0},routeTvOwner{0},routeBgPane{0},routeTextPane{0};
+static unsigned sourceMisses=0,bgMisses=0;
 // PadFrame is owned exclusively by the thread that owns routeDrcOwner, within its native DRC pass.
-struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped; };
+struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg; };
 static PadFrame pad{};
 static unsigned lastUsedSerial=0;
 static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
@@ -402,6 +404,11 @@ static LayoutToken enterLayout(const int* step) {
     }
     // Suppress an outer association even when a nested entry loses the sampling lock.
     if(token.scope){token.scope->index=noLayout;token.scope->epoch=0;}
+    if(liveRoute) {
+        const auto ptr=reinterpret_cast<uintptr_t>(step);
+        uint32_t drawStep=0,pass=0;
+        if(!dataPtr(ptr)||!readWord(ptr,drawStep)||drawStep!=1||!readWord(ptr+20,pass)||(pass!=8&&pass!=9))return token;
+    }
     if(lock.test_and_set()){++drops;return token;}
     if(state!=recording){lock.clear();return token;}
     if(!token.scope){++scopeMisses;lock.clear();return token;}
@@ -437,7 +444,12 @@ static LayoutToken enterLayout(const int* step) {
     const bool trial=previewMode.load()!=0;
     const bool tvDraw=drawStep==1&&pass==8&&target.w==1280&&target.h==720;
     token.previewTV=trial&&tvDraw;
-    if(paneActive&&tvDraw&&traceFrames<8) {
+    const bool live=liveRoute.load();
+    if(live&&token.previewTV) {
+        uintptr_t free=0;
+        token.previewTV=routeTvOwner.compare_exchange_strong(free,tid);
+    }
+    if(paneActive&&tvDraw&&traceFrames<8&&(!live||(token.previewTV&&!capturePane.load()))) {
         uintptr_t free=0;
         if(traceOwner.compare_exchange_strong(free,tid)) {
             tracePane=0;token.traceTV=true;++traceFrames;
@@ -447,12 +459,12 @@ static LayoutToken enterLayout(const int* step) {
         preview={};preview.owner=tid;preview.epoch=generation;
         ++previewTVFrames;
     }
-    token.probeDrc=paneActive&&drawStep==1&&isPadSize(target)&&
+    token.probeDrc=!live&&paneActive&&drawStep==1&&isPadSize(target)&&
         (row.drcSamples<maxDrcSamplesPerPass||(trial&&previewMode.load()!=textureRouteMode&&pass==9));
     if(trial&&previewMode.load()==textureRouteMode&&drawStep==1&&pass==9&&isPadSize(target)) {
         uintptr_t free=0;
         if(routeDrcOwner.compare_exchange_strong(free,tid)) {
-            pad={0,generation,false,false};
+            pad={0,generation,false,false,false};
             token.routeDrc=true;++routePasses;
         }
     }
@@ -484,6 +496,10 @@ static void previewFinishTV(const LayoutToken& token) {
     const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
     const bool sourceReady=previewMode.load()==textureRouteMode?preview.captured:
                            preview.map&&preview.icon&&preview.mapInfo&&preview.mapInfo==preview.iconInfo;
+    if(liveRoute&&preview.owner==tid&&preview.epoch==generation) {
+        if(sourceReady)sourceMisses=0;
+        else if(++sourceMisses>=4){capturePane=0;traceFrames=0;sourceMisses=0;}
+    }
     if(state==recording&&preview.owner==tid&&preview.epoch==generation&&sourceReady) {
         preview.finished=OSGetTime();preview.complete=true;++previewPairs;
         if(previewMode.load()==textureRouteMode) {
@@ -606,10 +622,14 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     if(!v.valid||v.delta||v.selfDelta||v.draw!=paneEntry.address||v.drawSelf!=backgroundSelf) {
         ++swapGuard;return false;
     }
-    routeBgPane=pane;++routeBgCalls;
+    routeBgPane=pane;pad.seenBg=true;++routeBgCalls;
     const auto ui=inspectUI();
     if(!ui.modeOK||ui.mapMode!=0){++routeModeSkip;return false;}
     if(!ui.map.nameOK||!ui.icon.nameOK){++routeIdentitySkip;return false;}
+    if(liveRoute&&(watchedMap.load()!=ui.map.ptr||watchedIcon.load()!=ui.icon.ptr)) {
+        watchedMap=ui.map.ptr;watchedIcon=ui.icon.ptr;
+        ++routeIdentitySkip;return false; // next TV publication carries the refreshed UI identity
+    }
     if(routeSourceLock.test_and_set()){++routeBusy;return false;}
     // Reuse the latest completed TV source across DRC callbacks, never across a capture/session.
     const auto now=OSGetTime();
@@ -746,7 +766,8 @@ static void begin(unsigned requested=0) {
         traceFrames=traceUsed=traceOverflow=0;
         capturePane=0;sourceDesc={};sourceUpdates=0;swapPrepared=swapGuard=textSuppressed=0;
         publishedCount=publishBusy=routePasses=routeBgCalls=routeNoSource=routeExpired=routeBusy=routeModeSkip=routeIdentitySkip=routeReuse=0;
-        routeBgPane=routeTextPane=0;lastUsedSerial=0;
+        routeBgPane=routeTextPane=0;lastUsedSerial=0;sourceMisses=bgMisses=0;
+        liveRoute=false;
         if(!routeSourceLock.test_and_set()){published={};routeSourceLock.clear();}
         bgBinds=bgUnit0=swapBinds=swapReturned=0;originalW=originalH=0;originalImage=originalCaller=0;
         ++generation;
@@ -802,6 +823,8 @@ static void begin(unsigned requested=0) {
             if(requested!=textureRouteMode)installMetrics();
             previewArmed=requested;previewMode=requested;
         }
+        if(requested==textureRouteMode&&!previewArmed){lock.clear();return;}
+        liveRoute=requested==textureRouteMode;
         start=OSGetTime(); next=start+OSMillisecondsToTicks(500);
         state=recording;
     }
@@ -818,13 +841,20 @@ static void target(const GX2ColorBuffer* b,GX2RenderTarget slot) {
 }
 static void texture(const GX2Texture* t,uint32_t unit,uintptr_t caller) {
     if(state!=recording||!t)return;
-    const bool replay=insideReplay();
+    const bool live=liveRoute.load();
+    if(live&&(unit||caller!=captureTextureCaller||(!captureOwner.load()&&!traceOwner.load())))return;
+    const bool replay=!live&&insideReplay();
     if(replay){++replayBinds;if(!unit)++replayUnit0;}
     if(unit)return;
     auto& s=t->surface;
     if(s.width!=192||s.height!=192||unsigned(s.format)!=0x19||
        s.pitch!=192||s.depth!=1||unsigned(s.aa)||!s.image||
        unsigned(s.tileMode)!=4||s.imageSize<147456)return;
+    if(live) {
+        if(lock.test_and_set())return;
+        if(state==recording)captureSource(t,caller);
+        lock.clear();return;
+    }
     if(replay)++replayCandidates;
     if(lock.test_and_set()){++drops;return;}
     if(state==recording) {
@@ -852,7 +882,7 @@ static void sample(OSTime now) {
     if(used>=maxRows||now-start>=OSMillisecondsToTicks(10000))state=ready;
 }
 static void scan(const GX2ColorBuffer* b,GX2ScanTarget dst,uintptr_t caller) {
-    if(state!=recording||!b)return;
+    if(state!=recording||!b||liveRoute)return;
     if(lock.test_and_set()){++drops;return;}
     if(state==recording) {
         if(dst==GX2_SCAN_TARGET_DRC){++current.drc;current.drcSurface=metadata(b->surface);observeCaller(2,caller,current.drcSurface);}
@@ -863,7 +893,7 @@ static void scan(const GX2ColorBuffer* b,GX2ScanTarget dst,uintptr_t caller) {
     lock.clear();
 }
 static void timeout() {
-    if(state!=recording||lock.test_and_set())return;
+    if(state!=recording||liveRoute||lock.test_and_set())return;
     if(state==recording&&OSGetTime()-start>=OSMillisecondsToTicks(12000))sample(OSGetTime());
     lock.clear();
 }
@@ -885,7 +915,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.59 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.60 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -968,7 +998,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.59\n");
+    fprintf(f,"END NativeMapProbe v0.0.60\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -984,6 +1014,21 @@ static int writer(int,const char**) {
     return 0;
 }
 static bool install();
+static bool installDiagnostics();
+static bool ensureWorker() {
+    if(workerRunning)return true;
+    stop=false;
+    workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
+    if(workerRunning)OSResumeThread(&worker);
+    return workerRunning;
+}
+static void settleLiveStop() {
+    if(state!=stopping||lock.test_and_set())return;
+    bool busy=routeTvOwner.load()||routeDrcOwner.load()||traceOwner.load()||captureOwner.load()||swapOwner.load()||replayOwner.load();
+    for(auto& slot:scopes)if(slot.owner.load())busy=true;
+    if(!busy){liveRoute=false;state=idle;}
+    lock.clear();
+}
 static void remove() {
     if(!patcherReady)return;
     unsigned n=0;
@@ -993,7 +1038,7 @@ static void remove() {
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[n++]=h;
     }
     while(n)handles[hookCount++]=retry[--n];
-    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;}
+    if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=false;}
 }
 static void finish() {
     enabled=false;previewMode=0;
@@ -1015,13 +1060,11 @@ ON_APPLICATION_START() {
     titleID=unsigned(id);
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
-    state=idle;message=0;latched=false;stop=false;
+    state=idle;message=0;latched=false;stop=false;liveRoute=false;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
-    workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
-    if(!workerRunning){note("Native Map: worker unavailable");finish();return;}
-    OSResumeThread(&worker);enabled=true;
-    note("Native Map 59: TV + Y for map trial",3.0f);
+    enabled=true;
+    note("Native Map 60: TV + Y toggles live map",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -1050,7 +1093,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     unsigned msg=message.exchange(0);
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
-    timeout();
+    timeout();settleLiveStop();
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
@@ -1060,17 +1103,19 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool oldChord=latched.exchange(chord);
     if(chord&&!oldChord) {
         if(state==idle) {
-            const unsigned mode=(action&VPAD_BUTTON_L)?0:(action&VPAD_BUTTON_ZR)?3:(action&VPAD_BUTTON_X)?2:textureRouteMode;
-            begin(mode);
-            if(state==recording) {
-                if(!mode)note("Native Map 59: recording 10s - open map, then close",3.0f);
-                else if(previewArmed)note(mode==textureRouteMode?"Native Map 59: stable map trial 10s":mode==2?"Native Map 59: legacy map + icons":"Native Map 59: legacy TV DrawInfo trial",3.0f);
-                else note("Native Map 59: preview refused; diagnostic recording",3.0f);
+            if(action&VPAD_BUTTON_L) {
+                if(installDiagnostics()&&ensureWorker()) {
+                    begin(0);
+                    if(state==recording)note("Native Map 60: passive diagnostic 10s",3.0f);
+                } else note("Native Map 60: diagnostic unavailable",3.0f);
+            } else {
+                begin(textureRouteMode);
+                if(state==recording)note("Sheikah Slate U: ON",2.0f);
+                else note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
             }
-        } else if(state==recording&&previewMode.exchange(0)) {
-            // Cancellation never requires a render-thread lock.
-            if(!lock.test_and_set()){if(state==recording)previewCancelled=1;lock.clear();}
-            note("Native Map 59: preview off",2.0f);
+        } else if(state==recording&&liveRoute) {
+            previewMode=0;state=stopping;
+            note("Sheikah Slate U: OFF",2.0f);
         }
     }
     if(chord)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
@@ -1084,7 +1129,15 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     if(token.probeDrc)++native::drcInterest;
     real_GameSceneLayout(userPtr,step);
     native::previewFinishTV(token);
-    if(token.routeDrc)native::routeDrcOwner=0;
+    if(token.routeDrc) {
+        if(native::liveRoute) {
+            if(native::pad.seenBg)native::bgMisses=0;
+            else if(++native::bgMisses>=4){native::routeBgPane=0;native::routeTextPane=0;native::bgMisses=0;}
+            if(native::pad.swapped)native::routeTextPane=0;
+        }
+        native::routeDrcOwner=0;
+    }
+    if(token.previewTV&&native::liveRoute)native::routeTvOwner=0;
     if(token.traceTV){native::tracePane=0;native::traceOwner=0;}
     if(token.probeDrc)--native::drcInterest;
     native::leaveLayout(token);
@@ -1094,7 +1147,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     uintptr_t previous=0;
     const bool traced=native::traceEnter(reinterpret_cast<uintptr_t>(pane),previous);
     const bool sourceScope=native::beginCapturePane(pane);
-    if(native::enabled&&native::state==native::recording)
+    if(native::enabled&&native::state==native::recording&&!native::liveRoute)
         native::observePane(pane,drawInfo,caller);
     if(native::previewMode.load()==native::textureRouteMode&&native::enabled&&native::state==native::recording) {
         if(native::prepareSwap(pane,drawInfo,caller)) {
@@ -1207,9 +1260,7 @@ static bool install() {
     if(patcherReady||FunctionPatcher_InitLibrary()!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
     patcherReady=true;
     function_replacement_data_t hooks[]={
-        REPLACE_FUNCTION_FOR_PROCESS(GX2SetColorBuffer,LIBRARY_GX2,GX2SetColorBuffer,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2SetPixelTexture,LIBRARY_GX2,GX2SetPixelTexture,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(VPADRead,LIBRARY_VPAD,VPADRead,FP_TARGET_PROCESS_GAME)
     };
     for(auto& h:hooks) {
@@ -1220,4 +1271,22 @@ static bool install() {
     }
     return true;
 }
+static bool installDiagnostics() {
+    if(diagTried)return diagReady;
+    diagTried=true;
+    function_replacement_data_t hooks[]={
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetColorBuffer,LIBRARY_GX2,GX2SetColorBuffer,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME),
+    };
+    for(auto& h:hooks) {
+        if(hookCount>=sizeof handles/sizeof handles[0])return false;
+        bool active=false;
+        if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
+        ++hookCount;
+        if(!active)return false;
+    }
+    diagReady=true;
+    return true;
+}
+
 }
