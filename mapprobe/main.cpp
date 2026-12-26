@@ -1,4 +1,4 @@
-// Super64 MapProbe v0.0.37. GX2 and candidate map metadata, optional candidate snapshot.
+// Super64 MapProbe v0.0.38. GX2 and candidate map metadata, optional candidate snapshot.
 #include <coreinit/memorymap.h>
 #include <coreinit/cache.h>
 #include <coreinit/dynload.h>
@@ -165,7 +165,7 @@ static bool saveTiming(){
     FILE* f=fopen(path,"a");
     if(!f){path="sd:/map-timing.txt";f=fopen(path,"a");}
     if(!f)return false;
-    fprintf(f,"TIMING v0.0.37 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
+    fprintf(f,"TIMING v0.0.38 swaps=%u tagged=%u ended=%u matches=%u nested=%u rejected=%u unknown=%u\n",epoch,tagged.load(),closed.load(),matched.load(),nested.load(),bad.load(),unknown.load());
     fprintf(f,"swap binds outer afterDRC drc tv invalid recording freshEligible lockDrops\n");
     for(unsigned i=0;i<epoch;i++){
         auto& r=timeline[i];
@@ -204,7 +204,8 @@ static unsigned pixelDiff(const void* a,const void* b){
         n+=memcmp(static_cast<const unsigned char*>(a)+i,static_cast<const unsigned char*>(b)+i,4)!=0;
     return n;
 }
-static OSTime until;
+static OSTime until,armAfter,firstSent,lastSent;
+static unsigned spanMs(){return unsigned((lastSent-firstSent)/OSMillisecondsToTicks(1));}
 static const char* reason="off";
 static void releaseView(){
     free(tiled);tiled=nullptr;composed={};
@@ -430,6 +431,11 @@ template<typename F> static void show(const GX2ColorBuffer* b,F submit){
     }
     bool sent=synced&&!preDiff&&!abortView;
     if(sent){
+        lastSent=OSGetTime();
+        if(!shown){
+            firstSent=lastSent;
+            if(holdMode)until=firstSent+OSMillisecondsToTicks(2000);
+        }
         submit(b);++shown;
         // Ordered after the native scan copy and before restoration.
         queueRead(native,check,0x77);
@@ -564,6 +570,8 @@ static bool begin(unsigned mode,bool want,bool showMap=false,bool hold=false){
     if(ok){
         for(unsigned j=0;j<size;j++) table[used[j]].count=0;
         delta={};
+        firstSent=lastSent=0;
+        armAfter=hold?OSGetTime()+OSMillisecondsToTicks(2500):0;
         holdMode=hold;lastSwapShown=heldSwaps=outsidePeak=changedFrames=0;
         preDiff=backups=attempts=restored=restoreRetries=0;
         regMask=postDiff=sourceW=sourceH=0;postChecked=false;
@@ -605,7 +613,7 @@ static void sample(unsigned i){
 }
 static void boundary(){
     if(lock.test_and_set())return;
-    if(state==armed){sample(0);state=tracing;}
+    if(state==armed){if(OSGetTime()>=armAfter){sample(0);state=tracing;}}
     else if(state==tracing){snapshot();sample(++frame);if(frame>=4){if(visual)startView();if(state!=viewing)state=visual?summary:ready;}}
     lock.clear();
 }
@@ -639,7 +647,7 @@ static void observe(Key k,const GX2ColorBuffer* display=nullptr){
 static bool report(FILE* f,unsigned title){
     if(!f)return false;
     const char* types[]={"TARGET","TEXTURE","SCISSOR","SCAN"};
-    fprintf(f,"BEGIN MapProbe 0.0.37 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
+    fprintf(f,"BEGIN MapProbe 0.0.38 title=%08X capture=%u label=%s frames=%u events=%u unique=%u dropped=%u\n",
         title,serial,labels[label],frame,events,size,miss+busyDrops.load());
     for(unsigned i=0;i<=frame;++i){
         const auto &s=samples[i];
@@ -681,7 +689,7 @@ static bool report(FILE* f,unsigned title){
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - MapProbe");
 WUPS_PLUGIN_DESCRIPTION("BOTW GX2 and map state diagnostics");
-WUPS_PLUGIN_VERSION("v0.0.37");
+WUPS_PLUGIN_VERSION("v0.0.38");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -697,7 +705,7 @@ static bool workerRunning,notifyReady;
 alignas(64) static OSThread thread;
 alignas(64) static unsigned char stack[32768];
 
-static char lastNotice[240]="Slate 37: no command yet";
+static char lastNotice[240]="Slate 38: no command yet";
 static const char* lastKey="";
 static void displayNote(const char* text,float duration){
     if(!notifyReady)return;
@@ -717,9 +725,10 @@ static int writer(int,const char**){
         unsigned expected=ready;
         if(state.compare_exchange_strong(expected,saving)){
             phase=1;
-            FILE *f=fopen("fs:/vol/external01/map-probe.txt","a");
-            if(!f)f=fopen("sd:/map-probe.txt","a");
-            if(!f){sdError=errno;message=13;state=idle;continue;}
+            const char* path="fs:/vol/external01/map-probe.txt";
+            FILE *f=fopen(path,"a");
+            if(!f){path="sd:/map-probe.txt";f=fopen(path,"a");}
+            if(!f){sdError=errno;message=10;state=idle;continue;}
             phase=2;
             bool ok=true;
             if(ok&&visual){
@@ -730,8 +739,8 @@ static int writer(int,const char**){
                 fprintf(f,"NATIVE preDiff=%u backups=%u writes=%u submissions=%u restored=%u retries=%u blocked=%u\n",
                     preDiff,backups,attempts,shown,restored,restoreRetries,unsigned(nativeBlocked));
                 fprintf(f,"INPUT mode=%s\n",holdMode?"Down-hold":"B-single");
-                if(holdMode)fprintf(f,"HOLD swaps=%u submissions=%u changedFrames=%u peakOutside=%u deltaFrame=%u\n",
-                    heldSwaps,shown,changedFrames,outsidePeak,shown);
+                if(holdMode)fprintf(f,"HOLD spanMs=%u swaps=%u submissions=%u changedFrames=%u peakOutside=%u deltaFrame=%u\n",
+                    spanMs(),heldSwaps,shown,changedFrames,outsidePeak,shown);
                 if(postChecked){
                     fprintf(f,"DELTA inside=%u outside=%u alphaOnlyInside=%u alphaOnlyOutside=%u insideBackToOriginal=%u",
                         delta.inside,delta.outside,delta.alphaIn,delta.alphaOut,delta.original);
@@ -748,10 +757,19 @@ static int writer(int,const char**){
                 if(recorded)saved=exportImage(f,2)&&saved;
             }
             phase=3;
+            char tail[96],back[96]={};
+            int n=snprintf(tail,sizeof tail,"COMMIT 0.0.38 capture=%u tick=%llu\n",serial,(unsigned long long)OSGetTime());
+            if(ok)ok=fwrite(tail,1,n,f)==size_t(n)&&fflush(f)==0;
             if(ferror(f))ok=false;
             if(!ok)sdError=errno;
             if(fclose(f)!=0){ok=false;sdError=errno;}
-            message=visual&&nativeBlocked?9u:!ok?14u:!pixels?1u:!saved?(resultText[0]=='c'?6u:4u):
+            if(!ok){message=14;state=idle;continue;}
+            f=fopen(path,"rb");
+            if(!f){sdError=errno;message=13;state=idle;continue;}
+            bool verified=fseek(f,-long(n),SEEK_END)==0&&fread(back,1,n,f)==size_t(n)&&!memcmp(back,tail,n);
+            if(!verified)sdError=errno;
+            if(fclose(f)!=0){sdError=errno;verified=false;}
+            message=!verified?12u:visual&&nativeBlocked?9u:!pixels?1u:!saved?(resultText[0]=='c'?6u:4u):
                     visual&&!shown?8u:3u;
             state=idle;
         }
@@ -788,7 +806,7 @@ ON_APPLICATION_START(){
     if(!installHooks()){note("MapProbe: hook setup failed");finish();return;}
     setupImage();
     if(!prepare()){note("Slate: GX2 setup failed");finish();return;}
-    lastKey="";snprintf(lastNotice,sizeof lastNotice,"Slate 37: no command yet");
+    lastKey="";snprintf(lastNotice,sizeof lastNotice,"Slate 38: no command yet");
     pendingExport=false;nativeBlocked=false;
     titleID=unsigned(id);choice=0;consumed=0;serial=0;message=0;state=idle;stop=false;
     workerRunning=OSCreateThread(&thread,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
@@ -874,10 +892,17 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         consumed&=pad.hold;
     }
+    if(state==armed&&holdMode&&((pad.trigger&VPAD_BUTTON_HOME)||(pressed&VPAD_BUTTON_DOWN))){
+        if(!lock.test_and_set()){
+            if(state==armed){reason="cancelled";samples[0]={0,0,0,0,0,"cancelled"};state=summary;}
+            lock.clear();
+        }
+        return result;
+    }
     if(pressed&VPAD_BUTTON_UP){displayNote(lastNotice,15.0f);return result;}
     if(state==viewing){
         if((pressed&(VPAD_BUTTON_DOWN|VPAD_BUTTON_B))||(pad.trigger&VPAD_BUTTON_HOME))abortView=true;
-        if((abortView||OSGetTime()>=until)&&!lock.test_and_set()){
+        if((abortView||OSGetTime()-started>OSMillisecondsToTicks(holdMode?4600:2000))&&!lock.test_and_set()){
             if(state==viewing&&(abortView||OSGetTime()>=until)){
                 if(abortView)reason="cancel-or-contention";else if(holdMode&&shown)reason="hold-limit";
                 state=visual?summary:ready;
@@ -891,20 +916,21 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state!=summary){lock.clear();return result;}
         char info[180];
         if(holdMode&&attempts){
-            snprintf(info,sizeof info,"Slate 37 hold: %s | sent %u | map diff %u | restored %u/%u%s",
+            snprintf(info,sizeof info,"Slate 38 hold: %s | sent %u | map diff %u | restored %u/%u%s",
                      reason,shown,delta.inside,restored,attempts,nativeBlocked?" BLOCKED":"");
         }else if(postChecked){
-            snprintf(info,sizeof info,"Slate 37 single: map %u | outside %u | restored %u/%u%s",delta.inside,delta.outside,restored,attempts,nativeBlocked?" | BLOCKED":"");
+            snprintf(info,sizeof info,"Slate 38 single: map %u | outside %u | restored %u/%u%s",delta.inside,delta.outside,restored,attempts,nativeBlocked?" | BLOCKED":"");
         }else if(!attempts){
-            snprintf(info,sizeof info,"Slate 37: %s | %s | %ux%u",reason,resultText,sourceW,sourceH);
+            snprintf(info,sizeof info,"Slate 38: %s | %s | %ux%u",reason,resultText,sourceW,sourceH);
         }else{
-            snprintf(info,sizeof info,"Slate 37: %s | sent %u | restored %u/%u | pre %u post %s%u | regs %X",
+            snprintf(info,sizeof info,"Slate 38: %s | sent %u | restored %u/%u | pre %u post %s%u | regs %X",
                      reason,shown,restored,attempts,preDiff,postChecked?"":"unchecked ",postDiff,regMask);
         }
         pendingExport=true;
-        state=idle;
+        started=OSGetTime();warned=false;phase=0;
+        state=ready;
         lock.clear();
-        note(info,15.0f);
+        note(info,6.0f);
         return result;
     }
     unsigned msg=message.exchange(0);
@@ -913,15 +939,20 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         char info[84];
         snprintf(info,sizeof info,"MapProbe SD %s failed (errno %d)",why[msg-10],sdError.load());
         note(info);
+    }else if(msg==3&&visual){
+        char info[180];
+        snprintf(info,sizeof info,"map-probe.txt verified | %s | sent %u | %u ms | map diff %u | restored %u/%u",
+                 reason,shown,spanMs(),delta.inside,restored,attempts);
+        note(info,15.0f);
     }else if(msg==6)note("MapProbe: log saved, image write failed");
 
     else if(msg==9)note("Slate: native test disabled, check log");
-    else if(msg==8)note("Slate: log saved, preview skipped");
-    else if(msg==5)note("Slate 37: map-timing.txt verified",15.0f);
-    else if(msg==2)note("Slate 37: timing save unverified",15.0f);
+    else if(msg==8)note("Slate: map-probe.txt verified, preview skipped");
+    else if(msg==5)note("Slate 38: map-timing.txt verified",15.0f);
+    else if(msg==2)note("Slate 38: timing save unverified",15.0f);
     else if(msg)note(msg==1?"MapProbe: saved":msg==3?"MapProbe: BMP + RAW saved":msg==4?"MapProbe: no image, see log":"MapProbe: SD write failed");
     if(state==timing){
-        if(pressed&(VPAD_BUTTON_DOWN|VPAD_BUTTON_B))note("Slate 37: timing busy - release buttons");
+        if(pressed&(VPAD_BUTTON_DOWN|VPAD_BUTTON_B))note("Slate 38: timing busy - release buttons");
         if(OSGetTime()-started>OSMillisecondsToTicks(12000)&&!lock.test_and_set()){
             if(state==timing)state=timed;
             lock.clear();
@@ -930,7 +961,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     }
 
     if(state==armed||state==tracing){
-        if(OSGetTime()-started>OSMillisecondsToTicks(3000) && !lock.test_and_set()){
+        if(OSGetTime()-started>OSMillisecondsToTicks(holdMode?6000:3000) && !lock.test_and_set()){
             bool waiting=state==armed;
             bool cancel=waiting||state==tracing;
             if(cancel){reason=waiting?"no-swap":"short-trace";if(waiting)samples[0]={0,0,0,0,0,"no-swap"};state=visual?summary:ready;}
@@ -948,11 +979,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         return result;
     }
-    // Optional explicit export. The visual test never waits on SD.
+    // Repeat the export without running the renderer again.
     if(pendingExport&&(pressed&VPAD_BUTTON_A)){
         lastKey="A export | ";
         started=OSGetTime();warned=false;phase=0;
-        pendingExport=false;state=ready;note("Slate 37: exporting to SD");
+        pendingExport=false;state=ready;note("Slate 38: exporting to SD");
         return result;
     }
     if(pressed&(capture|VPAD_BUTTON_B|VPAD_BUTTON_Y|VPAD_BUTTON_DOWN))pendingExport=false;
@@ -961,7 +992,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         started=OSGetTime();warned=false;phase=0;
         if(!image)note("Slate: image buffer unavailable");
         else if(!begin(choice,true,true,true))note("Slate: capture busy");
-        else note("Slate 37: armed",2.0f);
+        else note("Slate 38: hold in 2.5s",1.3f);
         return result;
     }
     if(pressed&VPAD_BUTTON_B){
@@ -969,18 +1000,18 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         started=OSGetTime();warned=false;phase=0;
         if(!image)note("Slate: image buffer unavailable");
         else if(!begin(choice,true,true))note("Slate: capture busy");
-        else note("Slate 37: armed",2.0f);
+        else note("Slate 38: armed",2.0f);
         return result;
     }
     if(pressed&VPAD_BUTTON_Y){
         lastKey="Y timing | ";
-        if(lock.test_and_set()){note("Slate 37: timing busy");return result;}
+        if(lock.test_and_set()){note("Slate 38: timing busy");return result;}
         if(state==idle){
             started=OSGetTime();warned=false;phase=0;
             resetLists();pendingMap=false;memset(timeline,0,sizeof timeline);state=timing;
         }
         lock.clear();
-        if(state==timing)note("Slate 37: recording",4.0f);
+        if(state==timing)note("Slate 38: recording",4.0f);
         return result;
     }
     if((pressed&VPAD_BUTTON_X)&&!image){note("MapProbe: image unavailable, use ZR");return result;}
