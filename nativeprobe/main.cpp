@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.104. Native GamePad-resolution map and one-A warp trial.
+// Super64 Native Map Probe v0.0.105. Native GamePad-resolution cache handoff reuse.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -36,7 +36,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.104");
+WUPS_PLUGIN_VERSION("v0.0.105");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -94,7 +94,12 @@ static GX2Surface hdAllocation{};
 alignas(64) static GX2ColorBuffer hdColor{};
 alignas(64) static GX2Texture hdTexture{};
 static bool hdAllocated=false,hdBound=false,hdVP=false,hdSC=false,hdFault=false;
-static uintptr_t hdFrameSource=0;
+static uintptr_t hdFrameSource=0,hdPendingSource=0;
+static constexpr unsigned hdCacheColor=unsigned(GX2_INVALIDATE_MODE_COLOR_BUFFER),hdCacheTexture=unsigned(GX2_INVALIDATE_MODE_TEXTURE);
+static constexpr unsigned hdCacheBoth=hdCacheColor|hdCacheTexture;
+static unsigned hdCacheMask=0;
+static std::atomic<unsigned> hdCachePrevious{0};
+static std::atomic<unsigned> hdCacheNotice{0};
 static void hdBeginFrame();
 static void hdEndFrame();
 static void startResolutionFrame();
@@ -1417,11 +1422,12 @@ static bool hdOwner() {
     return tid&&tid==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
 }
 static void hdBeginFrame() {
-    hdBound=hdVP=hdSC=hdFault=false;hdFrameSource=0;
+    hdBound=hdVP=hdSC=hdFault=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
     if(!hdRequested||!markerFrame.eligible)hdReadySource=0;
 }
 static void hdEndFrame() {
     if(hdBound){hdBound=false;hdReadySource=0;hdRequested=false;hdMessage=3;}
+    if(hdPendingSource){hdPendingSource=0;hdReadySource=0;}
 }
 static bool hdStockSurface(const GX2Surface& x) {
     return x.width==192&&x.height==192&&x.depth==1&&x.mipLevels==1&&
@@ -1457,10 +1463,9 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
         // dimensions and state forwarding remain untouched.
         hdBound=false;
         if(hdVP&&hdSC&&!hdFault) {
-            // The plugin-owned image needs the same color-to-texture cache handoff.
-            GX2Invalidate(GX2InvalidateMode(GX2_INVALIDATE_MODE_COLOR_BUFFER|GX2_INVALIDATE_MODE_TEXTURE),
-                          hdAllocation.image,hdAllocation.imageSize);
-            if(hdReadySource.exchange(hdFrameSource)!=hdFrameSource)hdMessage=1;
+            // Wait until the first known source bind; native cache operations
+            // may already provide the entire handoff after the target switch.
+            hdPendingSource=hdFrameSource;hdCacheMask=0;
         } else {hdReadySource=0;hdRequested=false;hdMessage=3;}
     }
     if(!hdRequested||!markerFrame.eligible||markerFrame.sourceImage!=image||
@@ -1469,7 +1474,7 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
        b->viewMip||b->viewFirstSlice||b->viewNumSlices!=1||b->aaBuffer||b->aaSize||
        sourceDesc.compMap!=0x00010205u)return b;
     if(!hdAllocate(b,sourceDesc)){hdRequested=false;hdReadySource=0;hdMessage=2;return b;}
-    hdFrameSource=image;hdBound=true;hdVP=hdSC=hdFault=false;
+    hdFrameSource=image;hdPendingSource=0;hdCacheMask=0;hdBound=true;hdVP=hdSC=hdFault=false;
     return &hdColor;
 }
 static bool hdViewport(float x,float y,float w,float h,float n,float z,uintptr_t caller) {
@@ -1483,6 +1488,35 @@ static bool hdScissor(uint32_t x,uint32_t y,uint32_t w,uint32_t h,uintptr_t call
     if(warpLink(caller)==0x030A4DA0u&&!x&&!y&&w==192&&h==192){hdSC=true;return true;}
     if(warpLink(caller))hdFault=true;
     return false;
+}
+// Only redirect cache operations that belong to this exact map image
+// after the last map draw. Never alter other surfaces or CPU cache modes.
+static bool hdNativeCache(GX2InvalidateMode mode,void* buffer,uint32_t size,void*& replacement,uint32_t& bytes) {
+    if(!hdRequested||!hdOwner()||hdBound||!hdPendingSource||!hdAllocated||
+       reinterpret_cast<uintptr_t>(buffer)!=hdPendingSource||size!=0x24000u)return false;
+    const unsigned bits=unsigned(mode);
+    if(bits!=hdCacheBoth&&bits!=hdCacheColor&&bits!=hdCacheTexture)return false;
+    // Texture invalidation must follow color flush, not precede it.
+    if(bits==hdCacheTexture&&!(hdCacheMask&hdCacheColor))return false;
+    replacement=hdAllocation.image;bytes=hdAllocation.imageSize;
+    if(bits&hdCacheColor)hdCacheMask=0;
+    hdCacheMask|=bits;return true;
+}
+static void hdCompleteCache(const GX2Texture& t) {
+    if(!hdRequested||!hdOwner()||hdBound||!hdPendingSource||
+       reinterpret_cast<uintptr_t>(t.surface.image)!=hdPendingSource||
+       !hdStockSurface(t.surface)||t.compMap!=0x00010205u)return;
+    const unsigned nativeMask=hdCacheMask;
+    if((nativeMask&hdCacheBoth)!=hdCacheBoth) {
+        // Safe fallback matching the confirmed v104 cache handoff. If a
+        // native color flush was already redirected, only texture is missing.
+        const unsigned missing=(nativeMask&hdCacheColor)?hdCacheTexture:hdCacheBoth;
+        GX2Invalidate(GX2InvalidateMode(missing),hdAllocation.image,hdAllocation.imageSize);
+    }
+    const unsigned mode=nativeMask==hdCacheBoth?1u:nativeMask?2u:3u;
+    if(mode!=hdCachePrevious){hdCachePrevious=mode;hdCacheNotice=mode;}
+    if(hdReadySource.exchange(hdPendingSource)!=hdPendingSource)hdMessage=1;
+    hdPendingSource=0;hdCacheMask=0;
 }
 static bool hdSampling(const GX2Texture& tex) {
     return hdRequested.load()&&hdReadySource.load()==reinterpret_cast<uintptr_t>(tex.surface.image)&&hdStockSurface(tex.surface)&&tex.compMap==0x00010205u;
@@ -3186,7 +3220,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.104 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.105 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3270,7 +3304,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.104\n");
+    fprintf(f,"END NativeMapProbe v0.0.105\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3279,7 +3313,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.104 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.105 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3295,13 +3329,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.104\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.105\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.104 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.105 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3312,7 +3346,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.104\n");
+    fprintf(out,"END NativeMapActions v0.0.105\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3323,7 +3357,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.104 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.105 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3342,7 +3376,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.104\n");
+    fprintf(f,"END NativeMapPan v0.0.105\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3513,7 +3547,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.104 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.105 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3656,14 +3690,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.104\n");
+    fprintf(f,"END NativeMapTravel v0.0.105\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.104 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.105 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -4345,7 +4379,7 @@ static uint32_t serviceResolutionChord(uint32_t held) {
     else if(!(held&VPAD_BUTTON_L)) {
         if(hdRequested.exchange(false)){hdReadySource=0;note("Slate: native 192x192",3.0f);}
         else if(installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu) {
-            hdRequested=true;note("Slate: 854x480 native trial",3.0f);
+            hdCachePrevious=0;hdRequested=true;note("Slate: 854x480 native trial",3.0f);
         } else note("Slate: resolution hooks unavailable",3.0f);
     } else if(resolutionState.load())note("Resolution probe already pending",2.0f);
     else if(!installResolutionHooks()||!ensureWorker())note("Resolution probe unavailable",3.0f);
@@ -4415,7 +4449,7 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
-    hdRequested=false;hdReadySource=0;hdMessage=0;
+    hdRequested=false;hdReadySource=0;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;
@@ -4440,12 +4474,17 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Sheikah Slate U 104: TV+ZR travel capture",3.0f);
+    note("Sheikah Slate U 105: TV+ZR travel capture",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
 DEINITIALIZE_PLUGIN(){native::finish();}
 
+DECL_FUNCTION(void,GX2Invalidate,GX2InvalidateMode mode,void* buffer,uint32_t size) {
+    void* actual=buffer;uint32_t bytes=size;
+    if(native::enabled)native::hdNativeCache(mode,buffer,size,actual,bytes);
+    real_GX2Invalidate(mode,actual,bytes);
+}
 DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slot) {
     if(native::enabled){native::resolutionColor(b,unsigned(slot),reinterpret_cast<uintptr_t>(__builtin_return_address(0)),reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));native::target(b,slot);}
     const auto* actual=native::enabled?native::hdChooseColor(b,unsigned(slot),reinterpret_cast<uintptr_t>(__builtin_return_address(0))):b;
@@ -4456,6 +4495,7 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
     const GX2Texture* actual=t;
     if(native::enabled) {
         native::resolutionTexture(t,unit,caller);
+        if(native::hdRequested.load(std::memory_order_relaxed)&&!unit&&t&&caller==native::captureTextureCaller)native::hdCompleteCache(*t);
         native::observeIconTexture(t,unit);
         actual=native::chooseBackgroundTexture(t,unit,caller);
         native::texture(actual,unit,caller);
@@ -4543,6 +4583,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     unsigned msg=message.exchange(0);
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
     timeout();settleLiveStop();
+    const unsigned cm=hdCacheNotice.exchange(0);if(cm)note(cm==1?"Slate: native map cache reused":cm==2?"Slate: native color flush reused":"Slate: safe cache fallback",3.0f);
     const unsigned hm=hdMessage.exchange(0);if(hm)note(hm==1?"Slate: 854x480 native target active":hm==2?"Slate: HD allocation failed; 192x192":"Slate: HD state guard; 192x192",3.0f);
     const unsigned rm=resolutionMessage.exchange(0);if(rm)note(rm==1?"native-map-resolution.txt saved":rm==2?"Resolution report SD write failed":"Resolution probe: no live map frame",4.0f);
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
@@ -4623,9 +4664,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 104: feature probe 10s - open map",3.0f);
-                else note("Native Map 104: probe unavailable - retry",3.0f);
-            } else note("Native Map 104: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 105: feature probe 10s - open map",3.0f);
+                else note("Native Map 105: probe unavailable - retry",3.0f);
+            } else note("Native Map 105: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
@@ -5229,7 +5270,8 @@ static bool installResolutionHooks() {
         REPLACE_FUNCTION_FOR_PROCESS(GX2DirectCallDisplayList,LIBRARY_GX2,GX2DirectCallDisplayList,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2SetDepthBuffer,LIBRARY_GX2,GX2SetDepthBuffer,FP_TARGET_PROCESS_GAME),
         REPLACE_FUNCTION_FOR_PROCESS(GX2ClearColor,LIBRARY_GX2,GX2ClearColor,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(GX2ClearBuffersEx,LIBRARY_GX2,GX2ClearBuffersEx,FP_TARGET_PROCESS_GAME)
+        REPLACE_FUNCTION_FOR_PROCESS(GX2ClearBuffersEx,LIBRARY_GX2,GX2ClearBuffersEx,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2Invalidate,LIBRARY_GX2,GX2Invalidate,FP_TARGET_PROCESS_GAME)
     };
     for(unsigned i=0;i<sizeof hooks/sizeof hooks[0]&&hookCount<sizeof handles/sizeof handles[0];++i) {
         if((i==5||i==6)&&(metricsMask&(1u<<(i-2)))){resolutionHooks|=1u<<i;continue;}
