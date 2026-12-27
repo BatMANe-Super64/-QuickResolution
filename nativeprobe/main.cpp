@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.89. Native fast-travel caller and shrine-identity observation.
+// Super64 Native Map Probe v0.0.90. Verify named travel entry and real native marker pointer array.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.89");
+WUPS_PLUGIN_VERSION("v0.0.90");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -205,7 +205,7 @@ static constexpr uintptr_t travelEventSite=0x031fb278u,travelSceneSite=0x0338c5f
 static constexpr uintptr_t travelMgrSite=0x031ca008u,travelEntrySite=0x031cf3d4u,travelWarpSite=0x0215c3e8u;
 static constexpr uintptr_t travelMgrGlobal=0x1046d3acu,travelPollCaller=0x0383b5e8u;
 struct TravelRow {
-    unsigned ms,kind,mode,modeOK,caller,linkCaller,request,mask,words[12];
+    unsigned ms,kind,mode,modeOK,caller,linkCaller,thread,request,mask,words[12];
     unsigned args[4],nestedMask,nested[12];
     unsigned tailMask,tail[4],entryPtr,repeat,lastMs;
     char name[64],other[64],third[64];
@@ -255,11 +255,24 @@ struct WarpPathFrame {
 static WarpPathFrame warpPath[warpPathMax]{};
 static unsigned warpPathCount=0,warpPathTrust=0,warpPathMs=0;
 static uintptr_t warpHookFrame=0,warpDispatchReq=0,warpDispatchEntry=0;
+static unsigned warpNamedArgsValid=0,warpNamedVerified=0,warpNativeThread=0;
+static char warpNamedMap[64]{},warpNamedPos[64]{};
+static unsigned warpNamedArgWords[4]{};
+// These entries/branches are from the v89 trusted native caller trace.
+// Read-only verification; no call or code patch is authorized here.
+static constexpr uintptr_t namedTravelSite=0x0307d6acu,namedDispatchSite=0x02de0328u;
+static constexpr unsigned travelGateCodeWords=64;
+struct TravelCodeProbe{uintptr_t link;unsigned mask[2],words[travelGateCodeWords];};
+static TravelCodeProbe travelGateCode[6]{};
+
 // Read-only shrine marker pool scan on explicit arm, never per frame.
-static constexpr unsigned markerProbeMax=160,markerProbeWords=22;
-struct MarkerProbeRecord {uintptr_t ptr;unsigned id,mask,words[markerProbeWords];char name[64];};
-static MarkerProbeRecord markerProbe[markerProbeMax]{};
-static unsigned markerProbeCount=0,markerProbeScanned=0,markerProbeOverflow=0;
+static constexpr unsigned markerProbeMax=320,markerProbeWords=22,markerPoolSampleMax=16;
+struct MarkerProbeRecord {uintptr_t ptr;unsigned id,index,mask,links,words[markerProbeWords];char name[64];};
+static MarkerProbeRecord markerProbe[markerProbeMax]{},markerPoolSample[markerPoolSampleMax]{};
+static unsigned markerProbeCount=0,markerProbeScanned=0,markerProbeOverflow=0,markerPoolSampleCount=0;
+static unsigned markerProbeLayout=0,markerProbeCapacity=0,markerProbePointerMatches=0;
+static uintptr_t markerProbeChild=0,markerProbeParent=0;
+
 static uintptr_t markerProbeMgr=0,markerProbePane=0,markerProbeArray=0;
 static unsigned markerProbePoolCount=0,markerProbeHeaderMask=0,markerProbeHeader[12]{},
     markerProbePaneMask[2]{},markerProbePaneWords[48]{};
@@ -1066,7 +1079,7 @@ static bool warpStackLink(uintptr_t sp,uintptr_t& next) {
 static void captureWarpPath(const TravelRow& r,uintptr_t hookFrame) {
     if(warpPathCount||r.kind!=4||r.linkCaller!=0x02de0424u||strcmp(r.name,"Demo005_0")||
        !r.request||!r.entryPtr||mainModule<0)return;
-    warpPathMs=r.ms;warpHookFrame=hookFrame;warpDispatchReq=r.request;warpDispatchEntry=r.entryPtr;
+    warpPathMs=r.ms;warpHookFrame=hookFrame;warpDispatchReq=r.request;warpDispatchEntry=r.entryPtr;warpNativeThread=r.thread;
     // Recover the calling frame only when its saved LR matches the
     // compiler-reported native return address. Otherwise retain the known
     // code window only; do not infer or follow a questionable chain.
@@ -1089,43 +1102,96 @@ static void captureWarpPath(const TravelRow& r,uintptr_t hookFrame) {
         f.stackCount=unsigned(bytes/4);
         if(f.stackCount>warpStackWords)f.stackCount=warpStackWords;
         for(unsigned i=0;i<f.stackCount;++i)if(readWord(sp+4*i,f.stack[i]))f.stackMask[i/32]|=1u<<(i%32);
+        // v89 shows this wrapper creates two SafeStrings in +8 and +16
+        // before dispatch. Resolve them while the trusted frame is live.
+        if(f.link==0x0307d754u&&f.stackCount>=6) {
+            for(unsigned i=0;i<4;++i)warpNamedArgWords[i]=f.stack[2+i];
+            traceSafeString(sp+8,warpNamedMap);traceSafeString(sp+16,warpNamedPos);
+            warpNamedArgsValid=warpNamedMap[0]&&warpNamedPos[0];
+        }
         if(!readWord(f.nextSp+4,saved)||!warpLink(saved)||saved==lr)break;
         sp=f.nextSp;lr=saved;
     }
 }
-// Research documents a Buffer<marker*> at map manager +0x1ec, and the
-// shrine class's SafeString at +0x4c and integer index at +0x54. Only
-// accept records where both independently agree. No pointer is saved
-// for later dereferencing or used to authorize travel.
+// Verify the exact native named-travel wrapper and internal dispatch from
+// the v89 hardware capture. These read-only guards are evidence for a
+// later implementation, not permission to invoke anything yet.
+static void captureTravelCode() {
+    static constexpr uintptr_t gates[]={0x02e19614u,0x02e19634u,0x02ebcc64u,0x02e19214u,0x03047edcu,0x03089ab0u};
+    if(!verified||mainModule<0)return;
+    const auto& m=modules[mainModule];
+    for(unsigned k=0;k<6;++k) {
+        auto& g=travelGateCode[k];g={};g.link=gates[k];const auto p=translateText(g.link);
+        for(unsigned i=0;p&&i<travelGateCodeWords;++i)if(inside(m.text,m.textSize,p+4*i,4)&&readWord(p+4*i,g.words[i]))g.mask[i/32]|=1u<<(i%32);
+    }
+    static constexpr uint32_t wrapper[]={0x7C0802A6u,0x9421FFE0u,0x93E1001Cu,0x90010024u,0x2C030000u,0x418200A8u,0x2C040000u,0x418200A0u};
+    static constexpr uint32_t dispatch[]={0x9421FE70u,0xBF410178u,0x7C0802A6u,0x7C7A1B78u,0x7C9B2378u,0x90010194u,0x7CBD2B78u,0x3FE01097u};
+    const auto p=translateText(namedTravelSite),q=translateText(namedDispatchSite);
+    if(!p||!q)return;
+    for(unsigned i=0;i<8;++i) {
+        uint32_t w=0,v=0;
+        if(!inside(m.text,m.textSize,p+4*i,4)||!inside(m.text,m.textSize,q+4*i,4)||
+           !readWord(p+4*i,w)||!readWord(q+4*i,v)||w!=wrapper[i]||v!=dispatch[i])return;
+    }
+    const auto pc=translateText(0x030482b8u),inner=translateText(0x0307d750u);
+    uint32_t a=0,b=0;
+    if(!pc||!inner||!readWord(pc,a)||!readWord(inner,b)||a!=0x480353F5u||b!=0x4BD62BD9u)return;
+    const int32_t da=int32_t(a&0x03fffffcu),db=int32_t((b&0x03fffffcu)|0xfc000000u);
+    if(uintptr_t(int64_t(pc)+da)==p&&uintptr_t(int64_t(inner)+db)==q)warpNamedVerified=1;
+}
+static void fillMarkerRecord(MarkerProbeRecord& m,uintptr_t p,unsigned index,const char* name,unsigned id) {
+    m={};m.ptr=p;m.id=id;m.index=index;strncpy(m.name,name,sizeof m.name-1);
+    for(unsigned k=0;k<markerProbeWords;++k)if(readWord(p+4*k,m.words[k])) {
+        m.mask|=1u<<k;
+        if(markerProbePane&&m.words[k]==markerProbePane)m.links|=1;
+        if(markerProbeChild&&m.words[k]==markerProbeChild)m.links|=2;
+        if(markerProbeParent&&m.words[k]==markerProbeParent)m.links|=4;
+    }
+}
+// v89 hardware showed a PtrArray at +0x1ec, not a two-word Buffer:
+// count/capacity 2397, pointer at +0x1f4. Validate both bounds and the
+// array endpoints. Retain the old layout only when independently valid.
 static void captureMarkerPool(const ActionTarget& target) {
     if(!target.valid||!dataPtr(target.mapManager))return;
     markerProbeMgr=target.mapManager;markerProbePane=target.markerPane;
     for(unsigned i=0;i<12;++i)if(readWord(markerProbeMgr+0x1e0+4*i,markerProbeHeader[i]))markerProbeHeaderMask|=1u<<i;
     if(dataPtr(markerProbePane)&&named(markerProbePane,target.name)) {
         for(unsigned i=0;i<48;++i)if(readWord(markerProbePane+4*i,markerProbePaneWords[i]))markerProbePaneMask[i/32]|=1u<<(i%32);
+        markerProbeChild=readPtr(markerProbePane+0x14);markerProbeParent=readPtr(markerProbePane+0x0c);
     }
-    uint32_t count=0,ptr=0;
-    if(!readWord(markerProbeMgr+0x1ec,count)||!readWord(markerProbeMgr+0x1f0,ptr))return;
-    markerProbePoolCount=count;markerProbeArray=ptr;
-    if(!count||count>1024||!dataPtr(ptr))return;
-    for(unsigned i=0;i<count;++i) {
+    uint32_t n=0,second=0,third=0,edge=0;
+    if(!readWord(markerProbeMgr+0x1ec,n)||!readWord(markerProbeMgr+0x1f0,second)||!readWord(markerProbeMgr+0x1f4,third))return;
+    markerProbePoolCount=n;
+    if(n&&n<=4096&&second>=n&&second<=4096&&dataPtr(third)) {
+        markerProbeCapacity=second;markerProbeArray=third;markerProbeLayout=2;
+    } else if(n&&n<=4096&&dataPtr(second)) {
+        markerProbeCapacity=n;markerProbeArray=second;markerProbeLayout=1;
+    } else return;
+    const uintptr_t ptr=markerProbeArray;
+    if(!readWord(ptr,edge)||!readWord(ptr+4*(n-1),edge)){markerProbeLayout=0;return;}
+    for(unsigned i=0;i<n;++i) {
         uintptr_t p=readPtr(ptr+4*i);++markerProbeScanned;
         if(!p)continue;
         char name[64]{};traceEntryString(p+0x4c,name);
-        if(strncmp(name,"Dungeon",7)||name[7]<'0'||name[7]>'9'||name[8]<'0'||name[8]>'9'||
-           name[9]<'0'||name[9]>'9'||name[10])continue;
-        const unsigned id=unsigned(name[7]-'0')*100+unsigned(name[8]-'0')*10+unsigned(name[9]-'0');
+        if(markerPoolSampleCount<markerPoolSampleMax)
+            fillMarkerRecord(markerPoolSample[markerPoolSampleCount++],p,i,name,0xFFFFFFFFu);
+        const char* digits=nullptr;
+        if(!strncmp(name,"Dungeon",7))digits=name+7;
+        else if(!strncmp(name,"Location_Dungeon",16))digits=name+16;
+        if(!digits||digits[0]<'0'||digits[0]>'9'||digits[1]<'0'||digits[1]>'9'||
+           digits[2]<'0'||digits[2]>'9'||digits[3])continue;
+        const unsigned id=unsigned(digits[0]-'0')*100+unsigned(digits[1]-'0')*10+unsigned(digits[2]-'0');
         uint32_t stored=0;
         if(id>135||!readWord(p+0x54,stored)||stored!=id)continue;
         bool seen=false;for(unsigned k=0;k<markerProbeCount;++k)if(markerProbe[k].ptr==p){seen=true;break;}
         if(seen)continue;
         if(markerProbeCount>=markerProbeMax){++markerProbeOverflow;continue;}
-        auto& m=markerProbe[markerProbeCount++];m={};m.ptr=p;m.id=id;strncpy(m.name,name,sizeof m.name-1);
-        for(unsigned k=0;k<markerProbeWords;++k)if(readWord(p+4*k,m.words[k]))m.mask|=1u<<k;
+        auto& r=markerProbe[markerProbeCount++];fillMarkerRecord(r,p,i,name,id);
+        if(r.links&3u)++markerProbePointerMatches;
     }
 }
 static bool travelRepeatOf(const TravelRow& a,const TravelRow& b) {
-    return a.kind==b.kind&&a.linkCaller==b.linkCaller&&a.mode==b.mode&&a.modeOK==b.modeOK&&
+    return a.kind==b.kind&&a.linkCaller==b.linkCaller&&a.thread==b.thread&&a.mode==b.mode&&a.modeOK==b.modeOK&&
         a.request==b.request&&a.mask==b.mask&&a.nestedMask==b.nestedMask&&a.tailMask==b.tailMask&&
         a.entryPtr==b.entryPtr&&!memcmp(a.args,b.args,sizeof a.args)&&!memcmp(a.words,b.words,sizeof a.words)&&
         !memcmp(a.nested,b.nested,sizeof a.nested)&&!memcmp(a.tail,b.tail,sizeof a.tail)&&
@@ -1162,6 +1228,7 @@ static void captureTravel(unsigned kind,uintptr_t caller,uintptr_t a=0,uintptr_t
     auto& r=travelTrace[travelTraceCount];r={};
     r.ms=uint32_t(OSTicksToMilliseconds(uint32_t(now-travelTraceStart)));
     r.lastMs=r.ms;r.repeat=1;r.kind=kind;r.caller=unsigned(caller);r.linkCaller=link;
+    r.thread=unsigned(reinterpret_cast<uintptr_t>(OSGetCurrentThread()));
     r.mode=travelCachedMode;r.modeOK=travelCachedModeOK;
     r.args[0]=unsigned(a);r.args[1]=unsigned(b);r.args[2]=c;r.args[3]=d;
     if(kind==1&&dataPtr(a)) {
@@ -2386,7 +2453,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.89 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.90 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -2470,7 +2537,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.89\n");
+    fprintf(f,"END NativeMapProbe v0.0.90\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -2479,7 +2546,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.89 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.90 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -2495,13 +2562,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.89\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.90\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.89 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.90 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -2512,7 +2579,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.89\n");
+    fprintf(out,"END NativeMapActions v0.0.90\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -2523,7 +2590,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.89 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.90 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -2542,7 +2609,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.89\n");
+    fprintf(f,"END NativeMapPan v0.0.90\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -2588,7 +2655,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.89 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.90 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -2602,8 +2669,8 @@ static bool writeTravelTrace() {
     fprintf(f,"KIND 1=legacy request, 2=scene request, 3=physical A/B/Minus, 4=EventMgr request, 5=event entry constructor, 6=WarpPlayer enter. Native calls unchanged.\n");
     for(unsigned i=0;i<travelTraceCount;++i) {
         const auto& r=travelTrace[i];
-        fprintf(f,"TRAVEL t=%u kind=%u mode=%u valid=%u caller=%08X link=%08X args=%08X,%08X,%08X,%08X req=%08X mask=%03X",
-            r.ms,r.kind,r.mode,r.modeOK,r.caller,r.linkCaller,r.args[0],r.args[1],r.args[2],r.args[3],r.request,r.mask);
+        fprintf(f,"TRAVEL t=%u kind=%u mode=%u valid=%u caller=%08X link=%08X thread=%08X args=%08X,%08X,%08X,%08X req=%08X mask=%03X",
+            r.ms,r.kind,r.mode,r.modeOK,r.caller,r.linkCaller,r.thread,r.args[0],r.args[1],r.args[2],r.args[3],r.request,r.mask);
         for(unsigned n=0;n<12;++n)fprintf(f," %08X",r.words[n]);
         fprintf(f," nestedMask=%03X",r.nestedMask);
         for(unsigned n=0;n<12;++n)fprintf(f," %08X",r.nested[n]);
@@ -2612,6 +2679,16 @@ static bool writeTravelTrace() {
     }
     fprintf(f,"WARP_PATH t=%u frames=%u trusted=%u hookSP=%08X req=%08X entry=%08X\n",
         warpPathMs,warpPathCount,warpPathTrust,unsigned(warpHookFrame),unsigned(warpDispatchReq),unsigned(warpDispatchEntry));
+    fprintf(f,"NAMED_TRAVEL verified=%u argsValid=%u thread=%08X map=\"%s\" pos=\"%s\" args=%08X %08X %08X %08X\n",
+        warpNamedVerified,warpNamedArgsValid,warpNativeThread,warpNamedMap,warpNamedPos,warpNamedArgWords[0],warpNamedArgWords[1],warpNamedArgWords[2],warpNamedArgWords[3]);
+    for(const auto& g:travelGateCode) {
+        fprintf(f,"GATE_CODE link=%08X\n",unsigned(g.link));
+        for(unsigned n=0;n<travelGateCodeWords;n+=8) {
+            fprintf(f," GCODE +%04X mask=%02X",4*n,(g.mask[n/32]>>(n%32))&255);
+            for(unsigned k=0;k<8;++k)fprintf(f," %08X",g.words[n+k]);
+            fputc('\n',f);
+        }
+    }
     for(unsigned i=0;i<warpPathCount;++i) {
         const auto& p=warpPath[i];
         fprintf(f,"PATH %u lr=%08X link=%08X sp=%08X next=%08X savedLR=%08X codeBase=%08X stackWords=%u\n",
@@ -2627,16 +2704,21 @@ static bool writeTravelTrace() {
             fputc('\n',f);
         }
     }
-    fprintf(f,"MARKER_POOL mgr=%08X pane=%08X poolCount=%u array=%08X scanned=%u shrines=%u overflow=%u headerMask=%03X\n",
-        unsigned(markerProbeMgr),unsigned(markerProbePane),markerProbePoolCount,unsigned(markerProbeArray),markerProbeScanned,markerProbeCount,markerProbeOverflow,markerProbeHeaderMask);
+    fprintf(f,"MARKER_POOL mgr=%08X pane=%08X child=%08X parent=%08X layout=%u poolCount=%u capacity=%u array=%08X scanned=%u shrines=%u pointerMatches=%u overflow=%u headerMask=%03X\n",
+        unsigned(markerProbeMgr),unsigned(markerProbePane),unsigned(markerProbeChild),unsigned(markerProbeParent),markerProbeLayout,markerProbePoolCount,markerProbeCapacity,unsigned(markerProbeArray),markerProbeScanned,markerProbeCount,markerProbePointerMatches,markerProbeOverflow,markerProbeHeaderMask);
     fprintf(f," POOL_HEADER +01E0");for(unsigned n=0;n<12;++n)fprintf(f," %08X",markerProbeHeader[n]);fputc('\n',f);
     for(unsigned n=0;n<48;n+=8) {
         fprintf(f," SELECTED_PANE +%04X mask=%02X",4*n,(markerProbePaneMask[n/32]>>(n%32))&255);
         for(unsigned k=0;k<8;++k)fprintf(f," %08X",markerProbePaneWords[n+k]);fputc('\n',f);
     }
+    for(unsigned n=0;n<markerPoolSampleCount;++n) {
+        const auto& m=markerPoolSample[n];
+        fprintf(f," POOL_SAMPLE index=%u name=\"%s\" ptr=%08X links=%X mask=%06X",m.index,m.name,unsigned(m.ptr),m.links,m.mask);
+        for(unsigned k=0;k<markerProbeWords;++k)fprintf(f," %08X",m.words[k]);fputc('\n',f);
+    }
     for(unsigned n=0;n<markerProbeCount;++n) {
         const auto& m=markerProbe[n];
-        fprintf(f," SHRINE id=%u name=%s ptr=%08X mask=%06X",m.id,m.name,unsigned(m.ptr),m.mask);
+        fprintf(f," SHRINE id=%u index=%u name=%s ptr=%08X links=%X mask=%06X",m.id,m.index,m.name,unsigned(m.ptr),m.links,m.mask);
         for(unsigned k=0;k<markerProbeWords;++k)fprintf(f," %08X",m.words[k]);fputc('\n',f);
     }
     for(unsigned i=0;i<travelSnapshotCount;++i) {
@@ -2660,7 +2742,7 @@ static bool writeTravelTrace() {
             fputc('\n',f);
         }
     }
-    fprintf(f,"END NativeMapTravel v0.0.89\n");
+    fprintf(f,"END NativeMapTravel v0.0.90\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
@@ -3099,8 +3181,11 @@ static void toggleTravelProbe() {
         travelNextSample=travelReturnTick=0;travelSaveReason=0;
         travelSawConfirm=travelSawScene=travelSawStock=false;
         travelCachedMode=travelCachedModeOK=0;
-        warpPathCount=warpPathTrust=warpPathMs=0;warpHookFrame=warpDispatchReq=warpDispatchEntry=0;
-        markerProbeCount=markerProbeScanned=markerProbeOverflow=markerProbePoolCount=markerProbeHeaderMask=0;
+        warpPathCount=warpPathTrust=warpPathMs=warpNamedArgsValid=warpNamedVerified=warpNativeThread=0;
+        warpHookFrame=warpDispatchReq=warpDispatchEntry=0;warpNamedMap[0]=warpNamedPos[0]=0;for(auto& v:warpNamedArgWords)v=0;
+        for(auto& v:travelGateCode)v={};
+        markerProbeCount=markerProbeScanned=markerProbeOverflow=markerProbePoolCount=markerProbeHeaderMask=markerPoolSampleCount=0;
+        markerProbeCapacity=markerProbeLayout=markerProbePointerMatches=0;markerProbeChild=markerProbeParent=0;
         markerProbeMgr=markerProbePane=markerProbeArray=0;for(auto& v:markerProbeHeader)v=0;
         for(auto& v:markerProbePaneMask)v=0;for(auto& v:markerProbePaneWords)v=0;
         travelSelectedName[0]=0;for(auto& v:travelSelectedWorld)v=0;
@@ -3114,6 +3199,7 @@ static void toggleTravelProbe() {
             }
             actionProbeGate.clear();
         }
+        captureTravelCode();
         if(selected.valid)captureMarkerPool(selected);
         travelTraceState=1;travelTraceGate.clear();
         char n[130];snprintf(n,sizeof n,"Travel probe ON: event %u scene %u mgr %u entry %u warp %u",
@@ -3222,7 +3308,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Sheikah Slate U 89: TV+ZR travel capture",3.0f);
+    note("Sheikah Slate U 90: TV+ZR travel capture",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -3344,9 +3430,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 89: feature probe 10s - open map",3.0f);
-                else note("Native Map 89: probe unavailable - retry",3.0f);
-            } else note("Native Map 89: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 90: feature probe 10s - open map",3.0f);
+                else note("Native Map 90: probe unavailable - retry",3.0f);
+            } else note("Native Map 90: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
