@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.88
+# Native Map Probe v0.0.89
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -308,3 +308,14 @@ Arm notification now includes event, scene, mgr, entry and warp activation flags
 No input, rendering or native game-state changes. No direct travel is synthesized and no eligibility gate is bypassed. New candidate activation and dispatch correlation must still be verified on Wii U.
 
 References: [UI event dispatch](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/UI/uiStraightLine7.cpp), [RequestEvent](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionRequestEvent.cpp), [entry copy](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/KingSystem/System/ksysStraightLine10.cpp), [WarpPlayer](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionWarpPlayer.cpp), [WarpPlayerToDestination](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionWarpPlayerToDestination.cpp).
+
+
+## v0.0.89 — follow the confirmed warp caller and destination identity
+
+v88 hardware successfully activated all five observers and captured a normal shrine travel. Immediately after the native confirmation, EventMgr received event/entry `Demo005_0` from link return 0x02de0424. The later ChangeScene request from 0x02138828 received `MainField/I-7`, `StartPos_CDungeon039`, fade type 2 and mode 0. These are observed results from one specific trip, not reusable hard-coded destinations. The event header alone does not identify the selected shrine.
+
+For the first matching event in an explicitly armed capture, read a bounded code window around that caller and up to three validated upstream PPC call frames. Only follow a stack backchain when its saved return address matches the observed native LR; otherwise record the first code window alone. Copy raw bounded frame data, not a new native call. At arm, sample the documented map-manager marker buffer at +0x1ec if its size and pointer validate; accept shrine records only when their name at +0x4c and number at +0x54 agree. Record selected pane and bounded manager/screen state at native input edges for correlation. Do not retain any discovered pointer as a live action target or infer an eligibility check from a shrine name. Save automatically 15s after a matched warp and scene request have gone quiet even if VPAD stops polling during loading, or manually with TV+ZR after arrival.
+
+Test: enable Slate, tap a known unlocked shrine, arm TV+ZR, open the normal map and manually travel to the same shrine. Upload native-map-travel.txt after save. If convenient, repeat with a different unlocked shrine in the same boot (after automatic save, first TV+ZR acknowledges, next TV+ZR arms). No new hooks, native calls, rendering changes, or game writes. The single-A control remains unimplemented until the destination-selection/eligibility path is verified.
+
+References: [WiiXLaunch map marker research](https://github.com/BladesawStudios/wiixlaunch-botw/blob/main/include/wiixlaunch/botw/game/map.hpp), [sead Buffer layout](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/lib/sead/include/container/seadBuffer.h), [ZeldaMods warp demo list](https://zeldamods.org/wiki/Demo).
