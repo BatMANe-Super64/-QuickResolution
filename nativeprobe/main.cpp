@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.100. Native marker names and map label evidence.
+// Super64 Native Map Probe v0.0.101. Native map resolution investigation.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -15,6 +15,7 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <gx2/surface.h>
+#include <gx2/clear.h>
 #include <gx2/texture.h>
 #include <gx2/swap.h>
 #include <gx2/draw.h>
@@ -34,7 +35,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.100");
+WUPS_PLUGIN_VERSION("v0.0.101");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -65,6 +66,26 @@ static std::atomic<uint32_t> touchMapTick{0};
 static constexpr unsigned buttonLeft=14,buttonRight=92;
 static constexpr unsigned upperTop=156,upperBottom=228,lowerTop=242,lowerBottom=314;
 // Three tiny strokes, using the known native quad. No generated texture, pixel allocation or upload.
+// One manually requested native capture, from the existing TV layout owner.
+static std::atomic<unsigned> resolutionState{0},resolutionMessage{0};
+static std::atomic<uint32_t> resolutionDeadline{0};
+static uint32_t resolutionDrain=0;
+static unsigned resolutionHooks=0;
+static bool resolutionHooksTried=false;
+struct ResolutionRow {
+    unsigned kind,phase,caller,ptr,w,h,image,words,stackCount;
+    uint32_t data[128],stack[8];
+};
+struct ResolutionTrace {
+    uintptr_t source,owner;
+    unsigned count,dropped,lists,terrainTextures,targetSeen,sourceSeen;
+    GX2ColorBuffer color;
+    GX2Texture texture;
+    ResolutionRow rows[48];
+};
+static ResolutionTrace resolutionTrace{};
+static void startResolutionFrame();
+static void finishResolutionFrame();
 static std::atomic<bool> visualControls{false};
 static std::atomic<unsigned> controlsDrawn{0};
 static bool controlDrawHookTried=false;
@@ -76,7 +97,7 @@ static constexpr uint32_t whiteSelectors=(5u<<16)|(5u<<19)|(5u<<22)|(5u<<25);
 // Hardware v0.0.69: level 0 is widest, level 3 closest.
 static constexpr int zoomInDirection=1,zoomOutDirection=-1;
 static bool patcherReady=false;
-static PatchedFunctionHandle handles[24]{};
+static PatchedFunctionHandle handles[40]{};
 static unsigned hookCount=0, titleID=0;
 alignas(64) static OSThread worker;
 alignas(64) static unsigned char stack[32768];
@@ -1034,6 +1055,7 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
             markerFrame.sourceImage=reinterpret_cast<uintptr_t>(src.image);
     } else markerCache={};
     markerOwner.store(tid);
+    startResolutionFrame();
     return true;
 }
 // Read stable, finite vectors from named v208 fields only. The player manager
@@ -1365,6 +1387,94 @@ static bool warpStackLink(uintptr_t sp,uintptr_t& next) {
     if(!dataPtr(sp)||(sp&7u)||!readWord(sp,p)||!dataPtr(p)||(p&7u)||
        p<=sp||p-sp>0x4000u)return false;
     next=p;return true;
+}
+static bool resolutionActive() {
+    return resolutionState.load(std::memory_order_relaxed)==2&&
+        resolutionTrace.owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+}
+static void startResolutionFrame() {
+    if(resolutionState.load(std::memory_order_relaxed)!=1||!markerFrame.eligible||!markerFrame.sourceImage)return;
+    unsigned expected=1;if(!resolutionState.compare_exchange_strong(expected,2))return;
+    resolutionTrace.owner=markerOwner.load();resolutionTrace.source=markerFrame.sourceImage;
+}
+static void finishResolutionFrame() {
+    if(resolutionActive())resolutionState.store(3);
+}
+static ResolutionRow* resolutionRow(unsigned kind,uintptr_t caller,uintptr_t ptr=0) {
+    if(!resolutionActive())return nullptr;
+    auto& t=resolutionTrace;
+    if(t.count>=sizeof t.rows/sizeof t.rows[0]){++t.dropped;return nullptr;}
+    auto& r=t.rows[t.count++];r={};r.kind=kind;r.phase=t.targetSeen;r.caller=warpLink(caller);r.ptr=unsigned(ptr);return &r;
+}
+static void resolutionWords(ResolutionRow& row,uintptr_t p,unsigned n) {
+    if(!p)return;
+    if(n>128)n=128;
+    for(;row.words<n;++row.words)if(!readWord(p+4*row.words,row.data[row.words]))break;
+}
+static void resolutionStack(ResolutionRow& row,uintptr_t caller,uintptr_t frame) {
+    if(!row.caller)return;
+    row.stack[row.stackCount++]=row.caller;
+    uintptr_t sp=0;uint32_t lr=0;
+    if(!warpStackLink(frame,sp)||!readWord(sp+4,lr)||lr!=caller)return;
+    while(row.stackCount<8) {
+        uintptr_t next=0;
+        if(!warpStackLink(sp,next)||!readWord(next+4,lr)||!warpLink(lr))break;
+        row.stack[row.stackCount++]=warpLink(lr);sp=next;
+    }
+}
+static void resolutionColor(const GX2ColorBuffer* b,unsigned slot,uintptr_t caller,uintptr_t frame) {
+    if(!resolutionActive()||!b||slot)return;
+    const auto& surf=b->surface;
+    auto* r=resolutionRow(1,caller,reinterpret_cast<uintptr_t>(b));if(!r)return;
+    r->w=surf.width;r->h=surf.height;r->image=unsigned(reinterpret_cast<uintptr_t>(surf.image));
+    if(r->image==resolutionTrace.source&&r->w==192&&r->h==192) {
+        resolutionTrace.targetSeen++;resolutionTrace.color=*b;
+        resolutionStack(*r,caller,frame);
+    }
+    resolutionWords(*r,reinterpret_cast<uintptr_t>(b),sizeof(GX2ColorBuffer)/4);
+}
+static void resolutionTexture(const GX2Texture* t,unsigned unit,uintptr_t caller) {
+    if(!resolutionActive()||!t||unit)return;
+    auto& tr=resolutionTrace;
+    const auto image=reinterpret_cast<uintptr_t>(t->surface.image);
+    const bool source=image==tr.source&&t->surface.width==192&&t->surface.height==192;
+    const bool terrain=markerFrame.target.image==tr.source&&!source&&tr.terrainTextures<6;
+    if(!source&&!terrain)return;
+    if(source){if(tr.sourceSeen++)return;tr.texture=*t;}
+    else ++tr.terrainTextures;
+    if(auto* r=resolutionRow(source?2:3,caller,reinterpret_cast<uintptr_t>(t))) {
+        r->w=t->surface.width;r->h=t->surface.height;r->image=unsigned(image);
+        resolutionWords(*r,reinterpret_cast<uintptr_t>(t),sizeof(GX2Texture)/4);
+    }
+}
+static void resolutionViewport(float x,float y,float w,float h,float n,float z,uintptr_t caller) {
+    if(auto* r=resolutionRow(4,caller)){const float v[]={x,y,w,h,n,z};memcpy(r->data,v,sizeof v);r->words=6;}
+}
+static void resolutionScissor(uint32_t x,uint32_t y,uint32_t w,uint32_t h,uintptr_t caller) {
+    if(auto* r=resolutionRow(5,caller)){r->data[0]=x;r->data[1]=y;r->data[2]=w;r->data[3]=h;r->words=4;}
+}
+static void resolutionList(const void* list,uint32_t bytes,uintptr_t caller,bool direct) {
+    if(!resolutionActive()||!list||!bytes||resolutionTrace.lists>=6)return;
+    // Context and target setup lists, not every icon/terrain picture list.
+    if(resolutionTrace.targetSeen&&markerFrame.target.image!=resolutionTrace.source)return;
+    if(auto* r=resolutionRow(direct?8:7,caller,reinterpret_cast<uintptr_t>(list))) {
+        ++resolutionTrace.lists;r->w=bytes;resolutionWords(*r,reinterpret_cast<uintptr_t>(list),bytes/4);
+    }
+}
+static void resolutionDepth(const GX2DepthBuffer* b,uintptr_t caller) {
+    if(!resolutionActive())return;
+    if(auto* r=resolutionRow(9,caller,reinterpret_cast<uintptr_t>(b)))if(b) {
+        r->w=b->surface.width;r->h=b->surface.height;r->image=unsigned(reinterpret_cast<uintptr_t>(b->surface.image));
+        resolutionWords(*r,reinterpret_cast<uintptr_t>(b),sizeof(GX2DepthBuffer)/4);
+    }
+}
+static void resolutionClear(const GX2ColorBuffer* b,const GX2DepthBuffer* d,uintptr_t caller,unsigned kind,uintptr_t frame) {
+    if(!resolutionActive()||!b||reinterpret_cast<uintptr_t>(b->surface.image)!=resolutionTrace.source)return;
+    if(auto* r=resolutionRow(kind,caller,reinterpret_cast<uintptr_t>(b))) {
+        r->w=b->surface.width;r->h=b->surface.height;r->image=unsigned(resolutionTrace.source);
+        r->data[0]=unsigned(reinterpret_cast<uintptr_t>(d));r->words=1;
+        resolutionStack(*r,caller,frame);
+    }
 }
 // Read only the live singleton's small known state block. The dispatch
 // observer is a fast filter while armed, never a marker enumeration.
@@ -1934,6 +2044,7 @@ static void finishMarkerFrame() {
             } else publishIconResult(2,nullptr,f.pick.selectionEpoch);
         } else publishIconResult(3,nullptr,f.pick.selectionEpoch);
     }
+    finishResolutionFrame();
     markerOwner.store(0);
 }
 static bool startFeature(uintptr_t tid,unsigned pass,const Surface& target) {
@@ -2967,7 +3078,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.100 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.101 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3051,7 +3162,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.100\n");
+    fprintf(f,"END NativeMapProbe v0.0.101\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3060,7 +3171,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.100 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.101 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3076,13 +3187,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.100\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.101\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.100 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.101 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3093,7 +3204,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.100\n");
+    fprintf(out,"END NativeMapActions v0.0.101\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3104,7 +3215,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.100 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.101 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3123,7 +3234,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.100\n");
+    fprintf(f,"END NativeMapPan v0.0.101\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3294,7 +3405,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.100 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.101 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3435,11 +3546,40 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.100\n");
+    fprintf(f,"END NativeMapTravel v0.0.101\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
+}
+static bool writeResolutionTrace() {
+    FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
+    if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
+    const auto& t=resolutionTrace;
+    fprintf(f,"NativeMapResolution v0.0.101 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+            resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
+    fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
+    for(unsigned i=0;i<t.count;++i) {
+        const auto& r=t.rows[i];fprintf(f,"EVENT %u kind=%u phase=%u caller=%08X ptr=%08X w=%u h=%u image=%08X words=%u\n",
+            i,r.kind,r.phase,r.caller,r.ptr,r.w,r.h,r.image,r.words);
+        for(unsigned k=0;k<r.words;k+=8){fprintf(f," +%03X",k*4);for(unsigned j=k;j<k+8&&j<r.words;++j)fprintf(f," %08X",r.data[j]);fputc('\n',f);}
+        if(r.stackCount){fprintf(f," STACK");for(unsigned k=0;k<r.stackCount;++k)fprintf(f," %08X",r.stack[k]);fputc('\n',f);}
+    }
+    if(mainModule>=0) {
+        const auto& m=modules[mainModule];unsigned seen[16]{},n=0;
+        for(unsigned i=0;i<t.count&&n<16;++i)for(unsigned j=0;j<t.rows[i].stackCount&&n<16;++j) {
+            const unsigned link=t.rows[i].stack[j];bool duplicate=false;for(unsigned k=0;k<n;++k)if(seen[k]==link)duplicate=true;
+            if(!link||duplicate)continue;seen[n++]=link;const auto pc=translateText(link);
+            if(pc)requestCodeWindow(f,m,pc,40,24,"SETUP_CODE");
+        }
+    }
+    fprintf(f,"END NativeMapResolution\n");const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
     while(!stop) {
+        unsigned resExpected=1;
+        if(resolutionState.load()==1&&int32_t(uint32_t(OSGetTime())-resolutionDeadline.load())>=0&&resolutionState.compare_exchange_strong(resExpected,0))resolutionMessage=3;
+        resExpected=3;
+        if(resolutionState.compare_exchange_strong(resExpected,4)) {
+            resolutionMessage=writeResolutionTrace()?1u:2u;resolutionState=0;
+        }
         // A bounded timeout saves even if the map has no readable UI state
         // or input polling is suspended during a load.
         if(travelTraceState.load()==1&&!travelTraceGate.test_and_set()) {
@@ -3487,6 +3627,7 @@ static bool installDiagnostics();
 static bool installTargetHook();
 static bool installMarkerModelHook();
 static bool installControlDrawHook();
+static bool installResolutionHooks();
 static bool installTravelHooks();
 static bool installDirectHook();
 static bool ensureWorker() {
@@ -4026,6 +4167,23 @@ static uint32_t serviceTravelShortcut(const VPADStatus* buffers,unsigned count) 
     }
     return 0;
 }
+static uint32_t serviceResolutionChord(uint32_t held) {
+    const uint32_t keys=VPAD_BUTTON_X|VPAD_BUTTON_Y;
+    if(resolutionDrain) {
+        if(!(held&keys))resolutionDrain=0;
+        return keys;
+    }
+    if((held&(VPAD_BUTTON_TV|keys))!=(VPAD_BUTTON_TV|keys))return 0;
+    resolutionDrain=1;
+    if(!liveRoute||!markerTrial||state!=recording)note("Resolution probe: enable Slate and markers first",3.0f);
+    else if(resolutionState.load())note("Resolution probe already pending",2.0f);
+    else if(!installResolutionHooks()||!ensureWorker())note("Resolution probe unavailable",3.0f);
+    else {
+        memset(&resolutionTrace,0,sizeof resolutionTrace);resolutionDeadline=uint32_t(OSGetTime())+uint32_t(OSMillisecondsToTicks(5000));
+        resolutionState=1;note("Slate: capture native map resolution",3.0f);
+    }
+    return keys;
+}
 static void toggleActionProbe() {
     if(actionProbeGate.test_and_set()){note("Slate action probe busy; retry",1.5f);return;}
     const unsigned mode=actionProbeState.load();
@@ -4052,7 +4210,7 @@ static void settleLiveStop() {
 static void remove() {
     if(!patcherReady)return;
     unsigned n=0;
-    PatchedFunctionHandle retry[24]{};
+    PatchedFunctionHandle retry[40]{};
     while(hookCount) {
         auto h=handles[--hookCount];
         if(FunctionPatcher_RemoveFunctionPatch(h)!=FUNCTION_PATCHER_RESULT_SUCCESS)retry[n++]=h;
@@ -4061,7 +4219,7 @@ static void remove() {
     if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;controlDrawHookTried=false;}
 }
 static void finish() {
-    travelTraceState=0;
+    travelTraceState=0;resolutionState=0;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
@@ -4085,6 +4243,7 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
+    resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;
     visualControls=false;controlsDrawn=0;
@@ -4114,13 +4273,14 @@ ON_APPLICATION_ENDS(){native::finish();}
 DEINITIALIZE_PLUGIN(){native::finish();}
 
 DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slot) {
-    if(native::enabled)native::target(b,slot);
+    if(native::enabled){native::resolutionColor(b,unsigned(slot),reinterpret_cast<uintptr_t>(__builtin_return_address(0)),reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));native::target(b,slot);}
     real_GX2SetColorBuffer(b,slot);
 }
 DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const GX2Texture* actual=t;
     if(native::enabled) {
+        native::resolutionTexture(t,unit,caller);
         native::observeIconTexture(t,unit);
         actual=native::chooseBackgroundTexture(t,unit,caller);
         native::texture(actual,unit,caller);
@@ -4201,6 +4361,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     unsigned msg=message.exchange(0);
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
     timeout();settleLiveStop();
+    const unsigned rm=resolutionMessage.exchange(0);if(rm)note(rm==1?"native-map-resolution.txt saved":rm==2?"Resolution report SD write failed":"Resolution probe: no live map frame",4.0f);
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
     const unsigned am=actionProbeMessage.exchange(0);if(am)note(am==1?"Slate: native-map-actions.txt saved":"Slate: action report SD write failed",4.0f);
     const unsigned tm=travelTraceMessage.exchange(0);if(tm)note(tm==1?"native-map-travel.txt saved":"Travel trace SD write failed",4.0f);
@@ -4235,7 +4396,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
-    const uint32_t travelConsumed=serviceTravelShortcut(buffers,numSamples);
+    const uint32_t travelConsumed=serviceTravelShortcut(buffers,numSamples)|serviceResolutionChord(held);
     if(travelTraceState.load(std::memory_order_relaxed)==1) {
         uint32_t edges=0;
         for(unsigned k=0;k<numSamples;++k) {
@@ -4275,9 +4436,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 99: feature probe 10s - open map",3.0f);
-                else note("Native Map 99: probe unavailable - retry",3.0f);
-            } else note("Native Map 99: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 101: feature probe 10s - open map",3.0f);
+                else note("Native Map 101: probe unavailable - retry",3.0f);
+            } else note("Native Map 101: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
@@ -4464,26 +4625,29 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::traceLeave(traced,previous);
 }
 DECL_FUNCTION(void,GX2SetViewport,float x,float y,float w,float h,float n,float z) {
+    native::resolutionViewport(x,y,w,h,n,z,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     native::geoViewport(x,y,w,h,n,z);real_GX2SetViewport(x,y,w,h,n,z);
 }
 DECL_FUNCTION(void,GX2SetViewportReg,const GX2ViewportReg* reg) {
-    if(reg&&native::geoActive()) {
+    if(reg&&(native::geoActive()||native::resolutionActive())) {
         GX2ViewportReg copy=*reg;float x=0,y=0,w=0,h=0,n=0,z=0;
-        GX2GetViewportReg(&copy,&x,&y,&w,&h,&n,&z);native::geoViewport(x,y,w,h,n,z);
+        GX2GetViewportReg(&copy,&x,&y,&w,&h,&n,&z);native::resolutionViewport(x,y,w,h,n,z,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));native::geoViewport(x,y,w,h,n,z);
     }
     real_GX2SetViewportReg(reg);
 }
 DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
+    native::resolutionScissor(x,y,w,h,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     native::geoScissor(x,y,w,h);real_GX2SetScissor(x,y,w,h);
 }
 DECL_FUNCTION(void,GX2SetScissorReg,const GX2ScissorReg* reg) {
-    if(reg&&native::geoActive()) {
+    if(reg&&(native::geoActive()||native::resolutionActive())) {
         GX2ScissorReg copy=*reg;uint32_t x=0,y=0,w=0,h=0;
-        GX2GetScissorReg(&copy,&x,&y,&w,&h);native::geoScissor(x,y,w,h);
+        GX2GetScissorReg(&copy,&x,&y,&w,&h);native::resolutionScissor(x,y,w,h,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));native::geoScissor(x,y,w,h);
     }
     real_GX2SetScissorReg(reg);
 }
 DECL_FUNCTION(void,GX2SetContextState,GX2ContextState* context) {
+    native::resolutionRow(6,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),reinterpret_cast<uintptr_t>(context));
     native::geoContext(context);real_GX2SetContextState(context);
 }
 DECL_FUNCTION(void,GX2SetVertexUniformReg,uint32_t offset,uint32_t count,const void* data) {
@@ -4527,12 +4691,25 @@ DECL_FUNCTION(void,GX2DrawIndexedImmediateEx,GX2PrimitiveMode mode,uint32_t coun
     real_GX2DrawIndexedImmediateEx(mode,count,type,indices,offset,instances);
 }
 DECL_FUNCTION(void,GX2CallDisplayList,const void* list,uint32_t bytes) {
+    native::resolutionList(list,bytes,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),false);
     if(native::insideReplay())++native::replayLists;
     real_GX2CallDisplayList(list,bytes);
 }
 DECL_FUNCTION(void,GX2DirectCallDisplayList,const void* list,uint32_t bytes) {
+    native::resolutionList(list,bytes,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),true);
     if(native::insideReplay())++native::replayDirectLists;
     real_GX2DirectCallDisplayList(list,bytes);
+}
+DECL_FUNCTION(void,GX2SetDepthBuffer,const GX2DepthBuffer* b) {
+    native::resolutionDepth(b,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));real_GX2SetDepthBuffer(b);
+}
+DECL_FUNCTION(void,GX2ClearColor,GX2ColorBuffer* b,float r,float g,float bl,float a) {
+    native::resolutionClear(b,nullptr,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),10,reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+    real_GX2ClearColor(b,r,g,bl,a);
+}
+DECL_FUNCTION(void,GX2ClearBuffersEx,GX2ColorBuffer* b,GX2DepthBuffer* d,float r,float g,float bl,float a,float depth,uint8_t stencil,GX2ClearFlags mode) {
+    native::resolutionClear(b,d,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),11,reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
+    real_GX2ClearBuffersEx(b,d,r,g,bl,a,depth,stencil,mode);
 }
 namespace native {
 static void installMetrics() {
@@ -4844,6 +5021,30 @@ static bool installMarkerModelHook() {
     if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
     ++hookCount;if(active)geoHooksMask|=1u<<5;
     return active;
+}
+static bool installResolutionHooks() {
+    if(resolutionHooksTried)return resolutionHooks!=0;
+    resolutionHooksTried=true;
+    function_replacement_data_t hooks[]={
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetViewport,LIBRARY_GX2,GX2SetViewport,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetViewportReg,LIBRARY_GX2,GX2SetViewportReg,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetScissor,LIBRARY_GX2,GX2SetScissor,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetScissorReg,LIBRARY_GX2,GX2SetScissorReg,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetContextState,LIBRARY_GX2,GX2SetContextState,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2CallDisplayList,LIBRARY_GX2,GX2CallDisplayList,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2DirectCallDisplayList,LIBRARY_GX2,GX2DirectCallDisplayList,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2SetDepthBuffer,LIBRARY_GX2,GX2SetDepthBuffer,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2ClearColor,LIBRARY_GX2,GX2ClearColor,FP_TARGET_PROCESS_GAME),
+        REPLACE_FUNCTION_FOR_PROCESS(GX2ClearBuffersEx,LIBRARY_GX2,GX2ClearBuffersEx,FP_TARGET_PROCESS_GAME)
+    };
+    for(unsigned i=0;i<sizeof hooks/sizeof hooks[0]&&hookCount<sizeof handles/sizeof handles[0];++i) {
+        if((i==5||i==6)&&(metricsMask&(1u<<(i-2)))){resolutionHooks|=1u<<i;continue;}
+        bool active=false;
+        if(FunctionPatcher_AddFunctionPatch(&hooks[i],&handles[hookCount],&active)==FUNCTION_PATCHER_RESULT_SUCCESS) {
+            ++hookCount;if(active){resolutionHooks|=1u<<i;if(i==5||i==6)metricsMask|=1u<<(i-2);}
+        }
+    }
+    return resolutionHooks!=0;
 }
 static bool installControlDrawHook() {
     if(metricsMask&(1u<<1))return true;
