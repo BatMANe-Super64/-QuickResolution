@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.86
+# Native Map Probe v0.0.87
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -281,3 +281,14 @@ The previous capture refused to arm if neither candidate hook passed verificatio
 Record bounded snapshots of native map state, physical A/B/Minus transitions, selected location and native instruction/caller guard evidence, including the reason for rejecting a hook. The known callers may verify via relative BL or B; the mapped entry and safe-prologue checks still apply. Native requests remain pass-through only. No native request is synthesized and no game/save data is written. The live map, markers, zoom, and existing fallback travel controls remain unchanged. One-touch selection followed by one physical A to travel is the target, not yet implemented.
 
 Reference: [Wii U v208 requestLoadSlot caller](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/KingSystem/System/ksysStraightLine18.cpp).
+
+
+## v0.0.87 — accept only hardware-confirmed travel wrappers
+
+The v86 Wii U capture confirmed the executable signatures and all three independently documented caller branches. Both native hooks were refused solely because their frameless wrappers did not begin with a stack-frame prologue. Only the exact eight-word signatures and relative branch offsets/opcodes observed on hardware are authorized now; ordinary layout/pane-hook guards are unchanged. FunctionPatcher's original-call trampoline prepares the return branch before replaying the original first instruction, preserving the r4/r12 destination registers of these entries.
+
+Arm with TV+ZR and perform one ordinary native fast travel; the expected arm notification is `event 1, scene 1` (real-hardware patch activation is not yet verified). The diagnostic records the original requests without synthesizing or changing native calls. Native callbacks use the last VPAD-path mode sample instead of traversing live UI objects from another thread. Reserve trace space for requests after the first native A, and retain the raw SafeString fields for scene requests even when string validation fails. Automatic save requires a visited stock map before a return to gameplay; manual save and 90-second timeout are unchanged.
+
+The cursor-alignment fallback remains guarded, including when a distant marker is not visible in the stock map. A direct, distance-independent A-to-travel path still requires proof of the game's native destination/eligibility dispatch. No rendering, marker, zoom, or pan change.
+
+Reference: [FunctionPatcherModule original-call trampoline](https://github.com/wiiu-env/FunctionPatcherModule/blob/main/source/PatchedFunctionData.cpp).
