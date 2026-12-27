@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.92. Trace native destination producer; keep verified shrine selection.
+// Super64 Native Map Probe v0.0.93. Read-only trace of native request finalizer callers and alternate destination stores.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.92");
+WUPS_PLUGIN_VERSION("v0.0.93");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -2561,7 +2561,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.92 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.93 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -2645,7 +2645,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.92\n");
+    fprintf(f,"END NativeMapProbe v0.0.93\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -2654,7 +2654,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.92 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.93 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -2670,13 +2670,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.92\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.93\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.92 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.93 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -2687,7 +2687,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.92\n");
+    fprintf(out,"END NativeMapActions v0.0.93\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -2698,7 +2698,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.92 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.93 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -2717,7 +2717,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.92\n");
+    fprintf(f,"END NativeMapPan v0.0.93\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -2761,7 +2761,7 @@ static void writeTravelGuard(FILE* f,const char* name,const TravelGuardReport& g
 }
 // The v91 trace proved 030482BC/030482C4 are the consumer's clears,
 // not the producer. Search the full mapped RPX text once in the SD
-// worker, after a verified native trip. Never patch or call a candidate.
+// worker, after an explicitly armed diagnostic. Never patch or call a candidate.
 static bool requestScanWord(const ModuleRecord& mod,uintptr_t pc,uint32_t& word) {
     return inside(mod.text,mod.textSize,pc,4)&&readWord(pc,word);
 }
@@ -2771,6 +2771,44 @@ static bool requestOffset(unsigned off) {
 static bool requestStore(uint32_t w) {
     const unsigned op=w>>26,base=(w>>16)&31u;
     return op==36&&base>1&&requestOffset(w&65535u);
+}
+// PPC relative direct branches (both b and bl). AA=1 is excluded.
+static uintptr_t requestBranchTarget(uintptr_t pc,uint32_t w) {
+    if((w&0xfc000002u)!=0x48000000u)return 0;
+    const uint32_t bits=w&0x03fffffcu;
+    const int64_t disp=(bits&0x02000000u)?int64_t(bits)-0x04000000ll:int64_t(bits);
+    const int64_t dest=int64_t(pc)+disp;
+    return dest>0&&dest<=0xffffffffll?uintptr_t(dest):0;
+}
+// Also find slot addresses formed via addi, update-form stores and
+// multiple-word stores. The offset alone is not proof of a travel write.
+static bool requestFieldRef(uint32_t w) {
+    const unsigned op=w>>26,base=(w>>16)&31u;
+    return base>1&&requestOffset(w&65535u)&&(op==14||op==36||op==37||op==47);
+}
+static bool requestLowPair(const ModuleRecord& mod,uintptr_t pc,uint32_t w) {
+    const unsigned op=w>>26,off=w&65535u;
+    if(op!=14&&op!=37)return false;
+    const unsigned base=op==14?(w>>21)&31u:(w>>16)&31u;
+    if(base<=1)return false;
+    const bool second=(off&4u)!=0;
+    bool firstSeen=op==37,secondSeen=op==37;
+    if(op==37){firstSeen=!second;secondSeen=second;}
+    for(unsigned d=1;d<=16;++d) {
+        uint32_t v=0;if(!requestScanWord(mod,pc+4*d,v))break;
+        const unsigned nextOp=v>>26,rt=(v>>21)&31u,ra=(v>>16)&31u;
+        if(nextOp==18||nextOp==16||nextOp==19)break;
+        if(nextOp==36&&ra==base) {
+            const int16_t low=int16_t(v&65535u);
+            if(low==(second?-4:0))firstSeen=true;
+            if(low==(second?0:4))secondSeen=true;
+            if(firstSeen&&secondSeen)return true;
+        } else if(rt==base||ra==base) {
+            // Conservative stop if another instruction might change the base.
+            break;
+        }
+    }
+    return false;
 }
 static void requestCodeWindow(FILE* f,const ModuleRecord& mod,uintptr_t pc,int before,int after,const char* label) {
     for(int k=-before;k<after&&!stop&&enabled;k+=8) {
@@ -2850,7 +2888,7 @@ static unsigned requestRootStores(FILE* f,const ModuleRecord& mod,uintptr_t pc,u
     return hits;
 }
 static void writeRequestCandidates(FILE* f) {
-    if(!verified||mainModule<0||!warpNamedVerified||!warpNamedArgsValid||stop||!enabled) {
+    if(!verified||!travelVerifiedAtArm||mainModule<0||stop||!enabled) {
         fprintf(f,"QUEUE_SCAN skipped=unverified-or-exiting\n");return;
     }
     const auto mod=modules[mainModule];
@@ -2875,8 +2913,30 @@ static void writeRequestCandidates(FILE* f) {
     fprintf(f,"QUEUE_CONSUMER verified=%u link=0304829C clear=030482BC,030482C4 root=%08X textBytes=%u scanBytes=%u\n",
         unsigned(consumerOK),unsigned(root),mod.textSize,bytes);
     if(!consumerOK)return;
+    // v92 found a FIXED-destination producer. Its two getters return
+    // built-in strings; do not reuse it for a dynamic shrine. Confirm its
+    // store/call sequence before tracing the possible shared finalizer.
+    static constexpr uint32_t fixedWords[]={0x3D9E0004u,0x97EC0C70u,0x906C0004u,0x807DDFD8u,0x4810585Du};
+    const uintptr_t fixedPC=translateText(0x02f53ab0u);
+    const uintptr_t finalizer=translateText(0x0305931cu);
+    const uintptr_t fixedEntry=translateText(0x02f539e4u);
+    const uintptr_t fixedWrapper=translateText(0x02f53ae0u);
+    bool fixedOK=fixedPC&&finalizer&&fixedEntry&&fixedWrapper;
+    for(unsigned i=0;fixedOK&&i<sizeof fixedWords/sizeof fixedWords[0];++i) {
+        uint32_t w=0;fixedOK=requestScanWord(mod,fixedPC+4*i,w)&&w==fixedWords[i];
+    }
+    fixedOK=fixedOK&&requestBranchTarget(fixedPC+16,fixedWords[4])==finalizer;
+    fprintf(f,"PRODUCER_FIXED verified=%u writer=02F53AB4,02F53AB8 finalizer=0305931C entry=02F539E4 namedEvidence=%u\n",
+        unsigned(fixedOK),unsigned(warpNamedVerified&&warpNamedArgsValid));
+    if(fixedOK) {
+        requestCodeWindow(f,mod,finalizer,8,160,"FCODE");
+        requestCodeWindow(f,mod,fixedEntry,0,128,"PCODE");
+    }
     unsigned scanned=0,unmapped=0,hits=0,printed=0,rootHits=0,rootPrinted=0,rootStores=0,storePrinted=0,stackStores=0;
-    constexpr unsigned pairCap=160,rootCap=256,storeCap=64;
+    unsigned xrefs[3]{},xrefPrinted[3]{},fieldHits[2]{},fieldPrinted[2]{},lowPairs=0,lowPrinted=0;
+    constexpr unsigned pairCap=160,rootCap=512,storeCap=64,xrefCap=128,lowCap=96;
+    const unsigned fieldCaps[2]={96,160};
+    const uintptr_t targets[3]={finalizer,fixedEntry,fixedWrapper};
     for(uintptr_t page=begin;page<end&&!stop&&enabled;) {
         const uintptr_t left=end-page;
         const uintptr_t chunk=0x1000u-(page&0xfffu);
@@ -2884,6 +2944,33 @@ static void writeRequestCandidates(FILE* f) {
         if(mapped(page)&&mapped(limit-4)) {
             for(uintptr_t pc=page;pc<limit;pc+=4) {
                 const uint32_t w=*reinterpret_cast<const volatile uint32_t*>(pc);++scanned;
+                if(fixedOK&&(w&0xfc000002u)==0x48000000u) {
+                    const uintptr_t target=requestBranchTarget(pc,w);
+                    for(unsigned i=0;i<3;++i)if(target==targets[i]) {
+                        ++xrefs[i];
+                        if(xrefPrinted[i]<xrefCap) {
+                            ++xrefPrinted[i];
+                            fprintf(f,"PRODUCER_XREF kind=%u link=%08X target=%08X word=%08X call=%u\n",
+                                i,warpLink(pc),warpLink(target),w,unsigned(w&1u));
+                            requestCodeWindow(f,mod,pc,48,40,"XCODE");
+                        }
+                    }
+                }
+                if(requestFieldRef(w)) {
+                    const unsigned off=w&65535u,kind=unsigned(off>=0xc70u);
+                    ++fieldHits[kind];
+                    const bool low=requestLowPair(mod,pc,w);
+                    if(low)++lowPairs;
+                    const bool printField=fieldPrinted[kind]<fieldCaps[kind];
+                    const bool printLow=low&&lowPrinted<lowCap;
+                    if(printField||printLow) {
+                        if(printField)++fieldPrinted[kind];
+                        if(printLow)++lowPrinted;
+                        fprintf(f,"DEST_FIELD_REF link=%08X word=%08X op=%u offset=%04X lowPair=%u\n",
+                            warpLink(pc),w,w>>26,off,unsigned(low));
+                        requestCodeWindow(f,mod,pc,16,24,"DCODE");
+                    }
+                }
                 uintptr_t hiPC=0;
                 if(requestRootLoad(mod,pc,w,root,hiPC)) {
                     ++rootHits;
@@ -2897,9 +2984,8 @@ static void writeRequestCandidates(FILE* f) {
                             ++storePrinted;requestRootStores(f,mod,pc,w,true);
                             requestCodeWindow(f,mod,pc,32,120,"RCODE");
                         }
-                        // All root candidates retain a short context, even
-                        // if the simple alias analysis cannot follow them.
-                        else if(rootPrinted<=rootCap)requestCodeWindow(f,mod,pc,16,48,"RCODE");
+                        // Compact root list; rich context on positive stores.
+                        // Independent XREF/FIELD windows cover other leads.
                     }
                 }
                 if((w>>26)==36&&((w>>16)&31u)==1u&&requestOffset(w&65535u))++stackStores;
@@ -2927,6 +3013,11 @@ static void writeRequestCandidates(FILE* f) {
     }
     fprintf(f,"QUEUE_SCAN scanned=%u unmappedPages=%u hits=%u printed=%u stackStoresSkipped=%u rootHits=%u rootPrinted=%u rootStores=%u storePrinted=%u interrupted=%u truncated=%u\n",
         scanned,unmapped,hits,printed,stackStores,rootHits,rootPrinted,rootStores,storePrinted,unsigned(stop||!enabled),unsigned(bytes!=mod.textSize||hits>printed||rootHits>rootPrinted));
+    fprintf(f,"PRODUCER_SCAN finalizerRefs=%u printed=%u fixedRefs=%u printed=%u wrapperRefs=%u printed=%u field047x=%u printed=%u field0C7x=%u printed=%u lowPairs=%u printed=%u interrupted=%u truncated=%u\n",
+        xrefs[0],xrefPrinted[0],xrefs[1],xrefPrinted[1],xrefs[2],xrefPrinted[2],
+        fieldHits[0],fieldPrinted[0],fieldHits[1],fieldPrinted[1],lowPairs,lowPrinted,
+        unsigned(stop||!enabled),unsigned(xrefs[0]>xrefPrinted[0]||xrefs[1]>xrefPrinted[1]||
+            xrefs[2]>xrefPrinted[2]||fieldHits[0]>fieldPrinted[0]||fieldHits[1]>fieldPrinted[1]||lowPairs>lowPrinted));
     const auto vt=travelSelectedShrine.vtable;
     if(!travelSelectedShrine.valid||!vt||stop||!enabled)return;
     fprintf(f,"SHRINE_VTABLE %08X\n",unsigned(vt));
@@ -2948,7 +3039,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.92 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.93 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3049,7 +3140,7 @@ static bool writeTravelTrace() {
         }
     }
     writeRequestCandidates(f);
-    fprintf(f,"END NativeMapTravel v0.0.92\n");
+    fprintf(f,"END NativeMapTravel v0.0.93\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
@@ -3618,7 +3709,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Sheikah Slate U 92: TV+ZR travel capture",3.0f);
+    note("Sheikah Slate U 93: TV+ZR travel capture",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -3747,9 +3838,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 92: feature probe 10s - open map",3.0f);
-                else note("Native Map 92: probe unavailable - retry",3.0f);
-            } else note("Native Map 92: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 93: feature probe 10s - open map",3.0f);
+                else note("Native Map 93: probe unavailable - retry",3.0f);
+            } else note("Native Map 93: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
