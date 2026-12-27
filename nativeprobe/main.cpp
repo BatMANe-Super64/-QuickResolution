@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.76. Opt-in native map action coordinate correlation.
+// Super64 Native Map Probe v0.0.77. Explicit guarded native map handoff.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.76");
+WUPS_PLUGIN_VERSION("v0.0.77");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -117,6 +117,7 @@ struct IconPickFrame {
     uintptr_t group,bestPane,bestGroup,playerPane;
     char bestName[25];
     bool calibrate,playerSeen;
+    unsigned selectionEpoch;
     float bestX,bestY,playerX,playerY,playerDist;
     IconPickVisit* visit;
 };
@@ -157,6 +158,19 @@ static ActionSample actionSamples[actionSampleMax]{};
 static unsigned actionSampleCount=0;
 static std::atomic<unsigned> actionProbeState{0},actionProbeMessage{0}; // idle, recording, ready, writing
 static std::atomic_flag actionProbeGate=ATOMIC_FLAG_INIT;
+// New touches, Slate toggle and Y-axis recalibration invalidate older targets.
+struct ActionTarget {
+    unsigned epoch,tick,valid;
+    uintptr_t mapManager,mapPane,playerManager;
+    float world[3];
+    char name[25];
+};
+static ActionTarget actionTarget{}; // actionProbeGate
+static std::atomic<unsigned> actionSelectionEpoch{1};
+static std::atomic_flag openMapGate=ATOMIC_FLAG_INIT;
+static uint32_t lastOpenMapTick=0;
+alignas(16) static float openMapWorld[3]{};
+static constexpr uintptr_t openMapActionSite=0x0234ee08u,openMapEntrySite=0x030779c0u;
 static void publishIconResult(unsigned status,const char* name=nullptr) {
     if(iconResultLock.test_and_set())return;
     iconResult={};iconResult.status=status;
@@ -164,10 +178,12 @@ static void publishIconResult(unsigned status,const char* name=nullptr) {
     iconResultReady=true;iconResultLock.clear();
 }
 static void clearIconTouch() {
+    ++actionSelectionEpoch;
     iconTouchRequest=0;iconPulsePane=0;iconPulseUntil=0;
 }
 static void requestIconTouch(unsigned x,unsigned y) {
     if(!markerTrial||x>=854||y>=480)return;
+    ++actionSelectionEpoch;
     iconPulsePane=0;iconPulseUntil=0;
     iconTouchTick=uint32_t(OSGetTime());
     iconTouchRequest=0x80000000u|(y<<16)|x;
@@ -731,13 +747,14 @@ static bool sampleActionVector(uintptr_t at,float* out,unsigned count) {
     return true;
 }
 static void captureActionSample(const MarkerFrame& f,unsigned status) {
-    if(!f.pick.calibrate||actionProbeState.load()!=1||actionProbeGate.test_and_set())return;
+    if(actionProbeGate.test_and_set())return;
     struct Unlock { ~Unlock(){actionProbeGate.clear();} } unlock;
-    if(actionProbeState.load()!=1||actionSampleCount>=actionSampleMax)return;
+    if(f.pick.selectionEpoch!=actionSelectionEpoch.load())return;
+    actionTarget={};
     const auto ui=inspectUI();
     if(!verified||!ui.modeOK||ui.mapMode!=0||!ui.map.nameOK||
        !ui.icon.nameOK||ui.map.ptr!=f.map||!ui.mapManager)return;
-    auto& a=actionSamples[actionSampleCount++];a={};
+    ActionSample a{};
     const auto& p=f.pick;
     a.status=status;a.frame=f.sequence;a.mode=ui.mapMode;
     a.mapManager=ui.mapManager;a.selectedPane=p.bestPane;a.selectedGroup=p.bestGroup;
@@ -750,8 +767,40 @@ static void captureActionSample(const MarkerFrame& f,unsigned status) {
     const uintptr_t playerGlobal=ui.rootEA==screenMgrGlobal?0x10463f38u:translateData(0x10463f38u);
     if(playerGlobal)a.playerManager=readPtr(playerGlobal);
     if(a.playerManager)a.playerOK=sampleActionVector(a.playerManager+0x4c,a.playerWorld,3);
-    a.pinRecord=readPtr(ui.mapManager+0x4b4);
-    if(a.pinRecord)a.pinOK=sampleActionVector(a.pinRecord+0x18,a.pinWorld,3);
+    // Only read the optional last pin record in explicit diagnostic mode.
+    if(p.calibrate&&actionProbeState.load()==1&&actionSampleCount<actionSampleMax) {
+        a.pinRecord=readPtr(ui.mapManager+0x4b4);
+        if(a.pinRecord)a.pinOK=sampleActionVector(a.pinRecord+0x18,a.pinWorld,3);
+        if(a.pinOK&&std::fabs(a.pinWorld[0])>=99999.0f)a.pinOK=0; // unset slot sentinel
+        actionSamples[actionSampleCount++]=a;
+    }
+    if(!a.boundsOK||!a.playerOK||!a.playerSeen||
+       std::fabs(a.playerX)>2.0f||std::fabs(a.playerY)>2.0f)return;
+    const float width=a.bounds[2]-a.bounds[0],height=a.bounds[3]-a.bounds[1];
+    if(width<10.0f||width>30000.0f||height<10.0f||height>30000.0f||
+       std::fabs(width/height-740.0f/460.0f)>0.02f)return;
+    const float cx=(a.bounds[0]+a.bounds[2])*0.5f,cz=(a.bounds[1]+a.bounds[3])*0.5f;
+    const float tol=width*0.005f>1.0f?width*0.005f:1.0f;
+    if(std::fabs(cx-a.playerWorld[0])>tol||std::fabs(cz-a.playerWorld[2])>tol)return;
+    // Square native capture: use an isotropic world scale, with positive model Y
+    // pointing north. The log proves inverse zoom scaling, not absolute marker
+    // positions; this is a candidate for a visual native-map centering test.
+    const float ix=status==1?a.iconX:a.touchX,iy=status==1?a.iconY:a.touchY;
+    if(!std::isfinite(ix)||!std::isfinite(iy)||std::fabs(ix)>96.0f||std::fabs(iy)>96.0f)return;
+    actionTarget.world[0]=cx+(ix-a.playerX)*width/192.0f;
+    actionTarget.world[1]=a.playerWorld[1]; // OpenMap takes Vec3; elevation is not a warp destination
+    actionTarget.world[2]=cz-(iy-a.playerY)*width/192.0f;
+    if(strstr(a.name,"Player")) {
+        // First trial is exact Link position rather than estimated from marker.
+        for(unsigned i=0;i<3;++i)actionTarget.world[i]=a.playerWorld[i];
+    }
+    if(std::fabs(actionTarget.world[0])>6000.0f||std::fabs(actionTarget.world[2])>4500.0f)return;
+    actionTarget.mapManager=ui.mapManager;actionTarget.mapPane=f.map;
+    actionTarget.playerManager=a.playerManager;actionTarget.epoch=p.selectionEpoch;
+    actionTarget.tick=uint32_t(OSGetTime());
+    if(status==1)strncpy(actionTarget.name,a.name,sizeof actionTarget.name-1);
+    else strncpy(actionTarget.name,"terrain",sizeof actionTarget.name-1);
+    actionTarget.valid=1;
 }
 static void finishMarkerFrame() {
     auto& f=markerFrame;
@@ -769,7 +818,7 @@ static void finishMarkerFrame() {
         // Only publish a hit if the complete native relocation and later
         // original-draw suppression both succeeded.
         if(f.moved&&f.suppressed&&!f.targetChanged&&!f.rejected&&markerTrial) {
-            if(f.pick.calibrate)captureActionSample(f,f.pick.bestPane?1u:2u);
+            captureActionSample(f,f.pick.bestPane?1u:2u);
             if(f.pick.bestPane) {
                 iconPulseUntil=uint32_t(OSGetTime())+uint32_t(OSMillisecondsToTicks(1200));
                 iconPulsePane=f.pick.bestPane;
@@ -1014,7 +1063,7 @@ static void scoreIconPick(const IconPickVisit& v) {
     // Orthographic native capture spans -96..+96 in both axes.
     // Touch position is normalized into this same 192x192 capture space.
     if(std::fabs(m[3])>96.0f||std::fabs(m[7])>96.0f)return;
-    if(p.calibrate) {
+    {
         char groupName[25]{};
         copyPaneName(groupName,v.group?v.group:v.pane);
         if(strstr(groupName,"Player")) {
@@ -1221,6 +1270,7 @@ static void startIconPick(uintptr_t info) {
     }
     auto& p=f.pick;p={};p.active=true;p.bestDist=1.0e10f;
     p.calibrate=actionProbeState.load(std::memory_order_relaxed)==1;
+    p.selectionEpoch=actionSelectionEpoch.load();
     p.x=float(touch&0xFFFFu)*192.0f/854.0f-96.0f;
     const float y=96.0f-float((touch>>16)&0x7FFFu)*192.0f/480.0f;
     p.y=iconTouchFlipY?-y:y;iconPickListening=true;
@@ -1923,7 +1973,7 @@ static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.76 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.77 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -1934,7 +1984,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.76\n");
+    fprintf(out,"END NativeMapActions v0.0.77\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static int writer(int,const char**) {
@@ -1970,6 +2020,58 @@ static bool ensureWorker() {
     workerRunning=OSCreateThread(&worker,writer,0,nullptr,stack+sizeof stack,sizeof stack,20,OS_THREAD_ATTRIB_AFFINITY_ANY);
     if(workerRunning)OSResumeThread(&worker);
     return workerRunning;
+}
+// The documented OpenMap::oneShot_ at 0234ee08 calls 030779c0 with
+// (const Vec3*, ScaleLevel). Only permit a direct relative BL within the exact
+// original function extent, and a standard callable PPC entry in the main RPX.
+static uintptr_t verifyOpenMapEntry() {
+    if(!verified||mainModule<0)return 0;
+    const uintptr_t action=translateText(openMapActionSite),entry=translateText(openMapEntrySite);
+    uint32_t head=0;
+    if(!action||!entry||!readWord(entry,head)||!safePrologue(head))return 0;
+    unsigned matches=0;
+    for(unsigned i=0;i<12;++i) {
+        const uintptr_t pc=action+i*4;uint32_t word=0;
+        if(!readWord(pc,word))return 0;
+        if((word&0xfc000003u)!=0x48000001u)continue;
+        const uint32_t bits=word&0x03fffffcu;
+        const int32_t disp=int32_t((bits&0x02000000u)?(bits|0xfc000000u):bits);
+        if(uintptr_t(int64_t(pc)+disp)==entry)++matches;
+    }
+    return matches==1?entry:0;
+}
+static void openSelectedMap() {
+    if(openMapGate.test_and_set())return;
+    struct Unlock { ~Unlock(){openMapGate.clear();} } unlock;
+    if(!markerTrial||!liveRoute||state!=recording){note("Slate: enable live markers first",2.0f);return;}
+    if(actionProbeGate.test_and_set()){note("Slate: selection busy; retry",1.0f);return;}
+    const auto target=actionTarget;
+    actionProbeGate.clear();
+    const uint32_t now=uint32_t(OSGetTime());
+    if(!target.valid||target.epoch!=actionSelectionEpoch.load()||
+       now-target.tick>uint32_t(OSMillisecondsToTicks(8000))) {
+        note("Slate: tap a marker or terrain first, then TV+R",2.0f);return;
+    }
+    const auto ui=inspectUI();
+    if(!freshZoomMap(ui)||ui.mapManager!=target.mapManager||ui.map.ptr!=target.mapPane||
+       !ui.map.nameOK||!ui.icon.nameOK) {
+        note("Slate: map handoff state guard; return to gameplay",2.0f);return;
+    }
+    const uintptr_t playerGlobal=ui.rootEA==screenMgrGlobal?0x10463f38u:translateData(0x10463f38u);
+    if(!playerGlobal||readPtr(playerGlobal)!=target.playerManager||
+       (lastOpenMapTick&&now-lastOpenMapTick<uint32_t(OSMillisecondsToTicks(2000)))) {
+        note("Slate: map handoff not ready; retry",2.0f);return;
+    }
+    const uintptr_t entry=verifyOpenMapEntry();
+    if(!entry){note("Slate: native OpenMap signature guard failed",3.0f);return;}
+    // One explicit action per fresh touch, no native travel or pin command.
+    // Persist the argument so it cannot outlive stack storage if queued by the game.
+    for(unsigned i=0;i<3;++i)openMapWorld[i]=target.world[i];
+    ++actionSelectionEpoch;lastOpenMapTick=now;
+    char msg[104];snprintf(msg,sizeof msg,"Slate: opening native map %.0f, %.0f",double(openMapWorld[0]),double(openMapWorld[2]));
+    note(msg,2.0f);
+    using OpenMap=void(*)(const float*,uint32_t);
+    reinterpret_cast<OpenMap>(entry)(openMapWorld,0u); // conservative initial scale, verify visually
 }
 static void toggleActionProbe() {
     if(actionProbeGate.test_and_set()){note("Slate action probe busy; retry",1.5f);return;}
@@ -2034,10 +2136,11 @@ ON_APPLICATION_START() {
     visualControls=false;controlsDrawn=0;
     clearIconTouch();iconTouchFlipY=false;iconPickListening=false;iconResultReady=false;iconResultLock.clear();iconResult={};
     actionProbeState=0;actionProbeMessage=0;actionProbeGate.clear();actionSampleCount=0;
+    actionSelectionEpoch=1;actionTarget={};lastOpenMapTick=0;openMapGate.clear();
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 76: touch markers; TV+R action probe",3.0f);
+    note("Native Map 77: tap a point, TV+R open native map",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -2084,7 +2187,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             strstr(name,"Village")?"Village":strstr(name,"Stamp")?"Stamp":strstr(name,"Pin")?"Pin":
             strstr(name,"Kolog")?"Korok":strstr(name,"Horse")?"Horse":"Map marker";
         char msg[112];snprintf(msg,sizeof msg,"Selected: %s (%s)",label,name);note(msg,2.0f);
-    } else if(selection.status==2)note("Slate: no marker at this touch",1.0f);
+    } else if(selection.status==2)note("Slate: terrain selected (TV+R opens map)",1.0f);
     else if(selection.status==3)note("Slate: marker selection unavailable; retry in gameplay",2.0f);
     if(markerDone.exchange(false)) {
         note("Native markers stopped by safety guard; live compass remains. TV+X to retry.",5.0f);
@@ -2102,9 +2205,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 76: feature probe 10s - open map",3.0f);
-                else note("Native Map 76: probe unavailable - retry",3.0f);
-            } else note("Native Map 76: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 77: feature probe 10s - open map",3.0f);
+                else note("Native Map 77: probe unavailable - retry",3.0f);
+            } else note("Native Map 77: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
@@ -2136,7 +2239,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             note("Sheikah Slate U: OFF",2.0f);
         }
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
-        if(pressed&VPAD_BUTTON_R)toggleActionProbe();
+        if((action&(VPAD_BUTTON_R|VPAD_BUTTON_ZR))==(VPAD_BUTTON_R|VPAD_BUTTON_ZR))toggleActionProbe();
+        else if(pressed&VPAD_BUTTON_R)openSelectedMap();
         else if(pressed&VPAD_BUTTON_ZR) {
             clearIconTouch();iconTouchFlipY=!iconTouchFlipY.load();
             note(iconTouchFlipY?"Slate marker touch Y inverted":"Slate marker touch Y normal",2.0f);
