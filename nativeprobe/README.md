@@ -218,3 +218,15 @@ Touch ownership is scoped to a freshly displayed live Slate frame, not merely th
 Builds on hardware-passed v0.0.78. Select a nearby marker on the live Slate, press TV+R to open the ordinary paused stock map, release the chord, then hold TV+R again to steer toward the candidate world point. Release either button to stop immediately. The game still owns its stock map cursor, pausing, inventory, pin and travel confirmation. No native event-action call, no warp, no pin write, no new rendering.
 
 Only while a target is pending, a named visible full-map pane in the original TV layout, native map mode 1, fresh render evidence, same map manager, stable mode, and inactive live Slate touch surface authorize synthetic analog input. Any other manual control or touch cancels. The bounded hold is limited to three seconds, with a progress check every 450 ms and a 15-second target lifetime; no progress, mode change or invalid bounds stops input. The transform and whether full-map bounds follow the cursor need hardware confirmation. First test Link, followed by a nearby visible marker, and report the center/progress notification. If centering does not reflect the selected marker, use v78 as the safe baseline.
+
+
+## v0.0.80 — stock map pan trace
+
+The v79 progress guard stopped because the user observed no visible automatic pan. This bounded test records raw and forwarded VPAD button masks and first/last stick samples, stock map bounds, map mode, selected candidate and read-only candidate screen fields. A slightly stronger analog trial (0.65–0.90) supplies the same guarded input to every returned sample, without overwriting any physical stick movement. No virtual button bits or native cursor calls are added.
+
+1. Enable Slate, tap a nearby shrine or landmark, then press TV+R to open the stock map. The pan trace automatically arms.
+2. Release both buttons, then hold TV+R again to attempt the pan. Release after the stop notice.
+3. Immediately move the physical left stick right for about one second, then up for about one second, while the stock map is open. Release it. Note whether the map moves manually.
+4. Press TV+ZR to save `native-map-pan.txt` at the SD root. Wait for the saved notification. The existing TV+R+ZR action-coordinate trace remains available.
+
+The capture stops accumulating after 192 rows or 30 seconds; no writes until the explicit save chord. Logs compare physical controls against the generated stick and candidate full-map bounds. The guard still stops on release, manual controls, mode changes or absent progress. No new GPU work, pins or fast travel. Recovery baseline v78 remains valid.

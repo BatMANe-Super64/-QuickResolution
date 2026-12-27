@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.79. Explicit stock map centering via ordinary input.
+// Super64 Native Map Probe v0.0.80. Stock map input/bounds correlation trace.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.79");
+WUPS_PLUGIN_VERSION("v0.0.80");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -179,6 +179,29 @@ static ActionTarget stockPanTarget{};
 static uint32_t stockPanRequestTick=0,stockPanModeTick=0,stockPanHoldTick=0,stockPanCheckTick=0;
 static float stockPanCheckError=0;
 static bool stockPanReleased=false;
+struct PanInput {
+    uint32_t hold,trigger,release;
+    float lx,ly,rx,ry;
+    unsigned touch;
+};
+struct PanTraceRow {
+    uint32_t ms,stageBefore,stageAfter,mode,modeOK,boundsOK,reads,request,caller;
+    uintptr_t manager,screen;
+    float target[3],bounds[4];
+    PanInput raw,rawLast,output,outputLast;
+    uint32_t screenWords[6],screenMask;
+};
+static constexpr unsigned panTraceMax=192;
+static PanTraceRow panTrace[panTraceMax]{};
+static unsigned panTraceCount=0,panTraceRun=0,panTraceLastKind=0,panTraceLastStage=0;
+static uint32_t panTraceStart=0,panTraceLast=0;
+static float panTraceTarget[3]{};
+static std::atomic<unsigned> panTraceState{0},panTraceMessage{0}; // idle, collecting, ready, writing
+static std::atomic_flag panTraceGate=ATOMIC_FLAG_INIT;
+static PanInput panInput(const VPADStatus& p) {
+    return {p.hold,p.trigger,p.release,p.leftStick.x,p.leftStick.y,p.rightStick.x,p.rightStick.y,
+        unsigned(p.tpNormal.touched||p.tpFiltered1.touched||p.tpFiltered2.touched)};
+}
 static void publishIconResult(unsigned status,const char* name=nullptr) {
     if(iconResultLock.test_and_set())return;
     iconResult={};iconResult.status=status;
@@ -765,6 +788,45 @@ static bool sampleActionVector(uintptr_t at,float* out,unsigned count) {
         if(!std::isfinite(out[i])||std::fabs(out[i])>1000000.0f)return false;
     }
     return true;
+}
+static void beginPanTrace(const ActionTarget& target) {
+    if(panTraceGate.test_and_set())return;
+    if(panTraceState.load()==0) {
+        panTraceCount=0;panTraceStart=uint32_t(OSGetTime());
+        panTraceLast=0;panTraceLastKind=panTraceLastStage=0;panTraceRun=0;panTraceState=1;
+    }
+    if(panTraceState.load()==1) {
+        ++panTraceRun;panTraceLast=0;
+        for(unsigned i=0;i<3;++i)panTraceTarget[i]=target.world[i];
+    }
+    panTraceGate.clear();
+}
+static void capturePanTrace(const PanInput& raw,const PanInput& rawLast,
+                            const PanInput& output,const PanInput& outputLast,
+                            unsigned reads,unsigned stageBefore,bool request,uintptr_t caller) {
+    if(panTraceState.load(std::memory_order_relaxed)!=1||panTraceGate.test_and_set())return;
+    struct Unlock {~Unlock(){panTraceGate.clear();}} unlock;
+    if(panTraceState.load()!=1||panTraceCount>=panTraceMax)return;
+    const uint32_t now=uint32_t(OSGetTime());
+    if(now-panTraceStart>uint32_t(OSMillisecondsToTicks(30000)))return;
+    const unsigned after=stockPanState.load();
+    const unsigned kind=request?1u:(std::fabs(raw.lx)>0.15f||std::fabs(raw.ly)>0.15f||
+        std::fabs(rawLast.lx)>0.15f||std::fabs(rawLast.ly)>0.15f)?2u:
+        (raw.lx!=output.lx||raw.ly!=output.ly||rawLast.lx!=outputLast.lx||rawLast.ly!=outputLast.ly)?3u:0u;
+    if(panTraceLast&&now-panTraceLast<uint32_t(OSMillisecondsToTicks(80))&&
+       kind==panTraceLastKind&&after==panTraceLastStage&&!request&&stageBefore==after)return;
+    panTraceLast=now;panTraceLastKind=kind;panTraceLastStage=after;
+    auto& a=panTrace[panTraceCount++];a={};
+    a.ms=uint32_t(OSTicksToMilliseconds(uint32_t(now-panTraceStart)));
+    a.stageBefore=stageBefore;a.stageAfter=after;a.reads=reads;a.request=request;a.caller=unsigned(caller);
+    a.raw=raw;a.rawLast=rawLast;a.output=output;a.outputLast=outputLast;
+    for(unsigned i=0;i<3;++i)a.target[i]=panTraceTarget[i];
+    const auto ui=inspectUI();a.modeOK=ui.modeOK;a.mode=ui.mapMode;a.manager=ui.mapManager;a.screen=ui.screen;
+    if(ui.modeOK&&ui.map.nameOK&&ui.icon.nameOK&&ui.mapManager) {
+        a.boundsOK=sampleActionVector(ui.mapManager+0x4d4,a.bounds,4);
+        const unsigned offsets[]={0x1b70,0x1bd4,0x1bd8,0x1be0,0x1c00,0x1c3c};
+        for(unsigned i=0;i<6;++i)if(ui.screen&&readWord(ui.screen+offsets[i],a.screenWords[i]))a.screenMask|=1u<<i;
+    }
 }
 static void captureActionSample(const MarkerFrame& f,unsigned status) {
     if(actionProbeGate.test_and_set())return;
@@ -1993,7 +2055,7 @@ static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.79 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.80 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -2004,11 +2066,40 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.79\n");
+    fprintf(out,"END NativeMapActions v0.0.80\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+}
+static void printPanInput(FILE* f,const char* label,const PanInput& p) {
+    fprintf(f," %s=%08X,%08X,%08X,%.3f,%.3f,%.3f,%.3f,%u",label,p.hold,p.trigger,p.release,
+            double(p.lx),double(p.ly),double(p.rx),double(p.ry),p.touch);
+}
+static bool writePanTrace() {
+    FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
+    if(!f)f=fopen("sd:/native-map-pan.txt","a");
+    if(!f)return false;
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.80 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C\n");
+    for(unsigned i=0;i<panTraceCount;++i) {
+        const auto& a=panTrace[i];
+        fprintf(f,"PAN t=%u phase=%u->%u request=%u mode=%u modeOK=%u reads=%u caller=%08X manager=%08X screen=%08X target=%.3f,%.3f,%.3f boundsOK=%u bounds=%.3f,%.3f,%.3f,%.3f",
+          a.ms,a.stageBefore,a.stageAfter,a.request,a.mode,a.modeOK,a.reads,a.caller,unsigned(a.manager),unsigned(a.screen),
+          double(a.target[0]),double(a.target[1]),double(a.target[2]),a.boundsOK,double(a.bounds[0]),double(a.bounds[1]),double(a.bounds[2]),double(a.bounds[3]));
+        printPanInput(f,"RAW",a.raw);printPanInput(f,"RAW_LAST",a.rawLast);
+        printPanInput(f,"OUT",a.output);printPanInput(f,"OUT_LAST",a.outputLast);
+        fprintf(f," SCREEN mask=%02X",a.screenMask);
+        for(unsigned w=0;w<6;++w)fprintf(f," %08X",a.screenWords[w]);
+        fputc('\n',f);
+    }
+    fprintf(f,"END NativeMapPan v0.0.80\n");
+    const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
     while(!stop) {
+        unsigned panExpected=2;
+        if(panTraceState.compare_exchange_strong(panExpected,3)) {
+            const unsigned result=writePanTrace()?1u:2u;
+            panTraceMessage=result;panTraceState=0;
+        }
         unsigned actionExpected=2;
         if(actionProbeState.compare_exchange_strong(actionExpected,3)) {
             const unsigned result=writeActionReport()?1u:2u;
@@ -2066,6 +2157,7 @@ static bool requestStockMap() {
     stockPanTarget=target;stockPanRequestTick=now;
     stockPanModeTick=stockPanHoldTick=stockPanCheckTick=0;stockPanCheckError=0;
     stockPanReleased=false;stockPanFrameTick=0;stockPanState=1;
+    beginPanTrace(target);
     ++actionSelectionEpoch;lastOpenMapTick=now;
     note("Slate: opening stock map; release then hold TV+R to center",3.0f);
     return true;
@@ -2089,7 +2181,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     }
     // Any manual control, menu switch, touch, or exit cancels rather than
     // fighting the user. Never inject a stick into an unverified UI.
-    if((held&~chord)||std::fabs(p.leftStick.x)>0.15f||std::fabs(p.leftStick.y)>0.15f||
+    if((held&~(chord|VPAD_BUTTON_REPEAT))||std::fabs(p.leftStick.x)>0.15f||std::fabs(p.leftStick.y)>0.15f||
        std::fabs(p.rightStick.x)>0.15f||std::fabs(p.rightStick.y)>0.15f||
        p.tpNormal.touched||p.tpFiltered1.touched||p.tpFiltered2.touched) {
         stopStockPan();return;
@@ -2153,10 +2245,22 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     // and monitor actual center progress; never synthesize A, B or travel.
     const float nx=dx/w,ny=-dz/h,mag=std::sqrt(nx*nx+ny*ny);
     if(!std::isfinite(mag)||mag<=0.0f){stopStockPan();return;}
-    float strength=mag*4.0f; if(strength<0.25f)strength=0.25f;if(strength>0.75f)strength=0.75f;
+    // Stronger trial to exclude the game's dead zone. Only during deliberate
+    // held chord and under the same visible full-map/progress guards.
+    float strength=mag*4.0f; if(strength<0.65f)strength=0.65f;if(strength>0.90f)strength=0.90f;
     // Recheck cancellation immediately before returning the input sample.
     if(stockPanState.load()!=3)return;
     p.leftStick.x=nx/mag*strength;p.leftStick.y=ny/mag*strength;
+}
+static void savePanTrace() {
+    if(panTraceGate.test_and_set()){note("Slate: pan trace busy; retry",1.0f);return;}
+    if(panTraceState.load()!=1||!panTraceCount) {
+        panTraceGate.clear();note("Slate: no pan trace available",2.0f);return;
+    }
+    if(!ensureWorker()){panTraceGate.clear();note("Slate pan writer unavailable; retry",2.0f);return;}
+    const unsigned count=panTraceCount;
+    panTraceState=2;panTraceGate.clear();stopStockPan();
+    char msg[86];snprintf(msg,sizeof msg,"Slate: saving %u pan samples",count);note(msg,2.0f);
 }
 static void toggleActionProbe() {
     if(actionProbeGate.test_and_set()){note("Slate action probe busy; retry",1.5f);return;}
@@ -2223,10 +2327,11 @@ ON_APPLICATION_START() {
     actionProbeState=0;actionProbeMessage=0;actionProbeGate.clear();actionSampleCount=0;
     actionSelectionEpoch=1;actionTarget={};lastOpenMapTick=0;openMapGate.clear();stockMapRelease=false;
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
+    panTraceState=0;panTraceMessage=0;panTraceGate.clear();panTraceCount=panTraceRun=0;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 79: select, TV+R, release & hold for centering",3.0f);
+    note("Native Map 80: stock map pan trace; TV+ZR saves",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -2259,6 +2364,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     timeout();settleLiveStop();
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
     const unsigned am=actionProbeMessage.exchange(0);if(am)note(am==1?"Slate: native-map-actions.txt saved":"Slate: action report SD write failed",4.0f);
+    const unsigned pm=panTraceMessage.exchange(0);if(pm)note(pm==1?"Slate: native-map-pan.txt saved":"Slate: pan trace SD write failed",4.0f);
     if(iconTouchRequest.load()&&uint32_t(OSGetTime())-iconTouchTick.load()>uint32_t(OSMillisecondsToTicks(250))) {
         if(iconTouchRequest.exchange(0))publishIconResult(3);
     }
@@ -2292,9 +2398,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 79: feature probe 10s - open map",3.0f);
-                else note("Native Map 79: probe unavailable - retry",3.0f);
-            } else note("Native Map 79: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 80: feature probe 10s - open map",3.0f);
+                else note("Native Map 80: probe unavailable - retry",3.0f);
+            } else note("Native Map 80: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
@@ -2329,8 +2435,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if((action&(VPAD_BUTTON_R|VPAD_BUTTON_ZR))==(VPAD_BUTTON_R|VPAD_BUTTON_ZR))toggleActionProbe();
         else if(pressed&VPAD_BUTTON_R) {if(!stockPanState.load())requestMinus=requestStockMap();}
         else if(pressed&VPAD_BUTTON_ZR) {
+            if(panTraceState.load()==1)savePanTrace();
+            else {
             clearIconTouch();iconTouchFlipY=!iconTouchFlipY.load();
             note(iconTouchFlipY?"Slate marker touch Y inverted":"Slate marker touch Y normal",2.0f);
+            }
         } else if(pressed&VPAD_BUTTON_B) {
             if(visualControls.exchange(false)) {
                 char msg[80];snprintf(msg,sizeof msg,"Slate +/- artwork OFF (%u frames); touch zoom remains ON",controlsDrawn.load());
@@ -2344,8 +2453,33 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         else if((pressed&VPAD_BUTTON_UP)&&!(pressed&VPAD_BUTTON_DOWN))nativeZoomCommand(zoomInDirection,false,true);
         else if((pressed&VPAD_BUTTON_DOWN)&&!(pressed&VPAD_BUTTON_UP))nativeZoomCommand(zoomOutDirection,false,true);
     }
-    serviceStockPan(buffers[0],requestMinus);
-    routeSlateTouch(buffers,count<uint32_t(result)?count:uint32_t(result));
+    const uint32_t numSamples=count<uint32_t(result)?count:uint32_t(result);
+    const bool traceNow=panTraceState.load(std::memory_order_relaxed)==1&&numSamples;
+    PanInput rawFirst{},rawLast{};
+    const unsigned stageBefore=stockPanState.load(std::memory_order_relaxed);
+    if(traceNow){rawFirst=panInput(buffers[0]);rawLast=panInput(buffers[numSamples-1]);}
+    if(!requestMinus&&stageBefore) {
+        // Compare all real samples before forwarding our stick. Never override
+        // physical movement in an older sample from the same VPAD read.
+        bool manual=false;
+        const uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_R;
+        for(uint32_t i=1;i<numSamples;++i) {
+            const auto& b=buffers[i];
+            if(((b.hold|b.trigger)&~(chord|VPAD_BUTTON_REPEAT))||
+               std::fabs(b.leftStick.x)>0.15f||std::fabs(b.leftStick.y)>0.15f||
+               std::fabs(b.rightStick.x)>0.15f||std::fabs(b.rightStick.y)>0.15f||
+               b.tpNormal.touched||b.tpFiltered1.touched||b.tpFiltered2.touched){manual=true;break;}
+        }
+        if(manual)stopStockPan();
+        else {
+            const float beforeX=buffers[0].leftStick.x,beforeY=buffers[0].leftStick.y;
+            serviceStockPan(buffers[0],requestMinus);
+            if(stockPanState.load()==3&&(beforeX!=buffers[0].leftStick.x||beforeY!=buffers[0].leftStick.y)) {
+                for(uint32_t i=1;i<numSamples;++i)buffers[i].leftStick=buffers[0].leftStick;
+            }
+        }
+    }
+    routeSlateTouch(buffers,numSamples);
     if(action)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~action;buffers[i].trigger&=~action;buffers[i].release&=~action;
     }
@@ -2359,6 +2493,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             buffers[0].release&=~VPAD_BUTTON_MINUS;stockMapRelease=true;
         } else if(releaseMinus)buffers[0].release|=VPAD_BUTTON_MINUS;
     }
+    if(traceNow)capturePanTrace(rawFirst,rawLast,panInput(buffers[0]),panInput(buffers[numSamples-1]),
+        numSamples,stageBefore,requestMinus,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     return result;
 }
 DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
