@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.94
+# Native Map Probe v0.0.95
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -358,3 +358,14 @@ v93 found three calls of 0x0305931C immediately following destination pointer st
 During SD save, record targeted code windows around the dynamic producer, both getter entries and the finalizer's verified tail branch (not a callable ABI assumption); scan for direct references to these and nearby conventional function-entry candidates. The previous broad field/root scan is superseded for this test. Observers may reject unfamiliar prologues; the static code is still recorded.
 
 Test: TV+Y, tap another unlocked shrine, TV+ZR to arm, then Minus and travel normally to the same shrine. Wait for the save notification or save with TV+ZR after arrival. Upload native-map-travel.txt. Relevant rows GETTER_CAPTURE, GETTER, DYNAMIC_PRODUCER, DYNAMIC_ENTRY_CANDIDATE, DYNAMIC_XREF_TOTAL, FINALIZER_TAIL. Do not invoke either getter directly or bypass eligibility.
+
+
+## v0.0.95 — observe the real native state transition
+
+v94 both dynamic getter observers activated, but neither recorded a call during a verified normal trip to Dungeon082. Remove those observers. The actual shared finalizer at 0x03055864 writes state +0x40808 = 4 and copies current mode into +0x40804 when its native guard allows. The independent community reconstruction identifies a single receiver, void return. The v94 native stack also identifies the real dispatcher at 0x03058580, with its consumer call at 0x030585DC. Register at most two passive observers on explicit arm after exact entry-word and native caller/branch verification. The dispatch observer forwards the original GPR return and samples only the live singleton; while armed it records destination-bearing/state-4 entries, not every frame. Record pre/post state, raw destination pointers, read-only strings, thread, caller and bounded validated backchain; correlate with the independently observed named warp. Do not alter native calls, eligibility conditions or game data. No new GPU operations or marker enumeration.
+
+During SD save, capture the manager update region and actual observed caller windows, and scan for branches to all three finalizer forwarding entries, its body, and the dispatch/global wrapper. This supersedes the previous broad and getter scans. No direct travel yet.
+
+Test: TV+Y, tap a different unlocked shrine and confirm that its number appears (the v94 trip did not include a captured Slate selection), TV+ZR, Minus and normal fast travel to the same shrine. Save after arrival using TV+ZR unless already saved; upload native-map-travel.txt. Relevant rows ROUTE_CAPTURE, ROUTE, ROUTE_BEFORE, ROUTE_AFTER, ROUTE_LIVE_CALLER and ROUTE_XREF_TOTAL.
+
+Reference for the one-receiver finalizer and forwarding entries: [UI reconstruction](https://github.com/Producdevity/botw-wiiu-decomp/blob/af539b608cf311f80dfc52f63141282efaef4273/src/Game/UI/uiStraightLine20.cpp), [UI forwarders](https://github.com/Producdevity/botw-wiiu-decomp/blob/af539b608cf311f80dfc52f63141282efaef4273/src/Game/UI/uiForwarders.cpp).
