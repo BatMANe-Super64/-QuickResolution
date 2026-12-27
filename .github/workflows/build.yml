@@ -42,13 +42,9 @@ jobs:
           if fl&0x8000000: names=zlib.decompress(names[4:])
           assert b'.wups.hooks' in names and b'.wups.load' not in names
           PY
-          sha256sum MapProbe.wps > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: NativeMapProbe-v0.0.101
-          path: |
-            MapProbe.wps
-            SHA256SUMS.txt
+          name: NativeMapProbe-v0.0.102
+          path: MapProbe.wps
           if-no-files-found: error
