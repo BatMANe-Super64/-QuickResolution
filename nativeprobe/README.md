@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.89
+# Native Map Probe v0.0.92
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -335,3 +335,10 @@ v90 hardware verified the named native warp route and recovered all 136 shrine r
 An explicitly armed trace records the exact selection, candidate/native destination comparison, native request state at arm/input/dispatch/scene, and suppressed legacy poll thread IDs. During SD save only, scan bounded mapped UI/state code for paired stores to the confirmed pending destination fields and log candidate windows and shrine vtable code. Read only; no extra hooks, no direct travel, no save writes except the existing diagnostic log. This investigates the native request setter and eligibility instead of calling a low-level warp on the wrong thread.
 
 Test: enable Slate; tap a different unlocked shrine if possible and check that the selection notice has its number. Arm TV+ZR, open Minus and travel to that same shrine normally. Wait for the save notification or save manually after arrival using TV+ZR. Upload native-map-travel.txt.
+
+
+## v0.0.92 — find the native destination producer
+
+v91 confirmed Dungeon119 exactly matches the game's named native request (MainField/J-6 / StartPos_CDungeon119). The paired stores at 0x030482BC and 0x030482C4 actually clear the two destination pointers after the legitimate native dispatch; they are not the setter. Verify the consumer's complete observed load/call/clear signature, then search the full mapped U-King.rpx text (up to 64 MiB) during explicit SD log saving. Exclude direct stack stores and include non-stack paired stores across a wider instruction window. Independently identify references to the relocation-adjusted travel state singleton and trace simple register aliases to direct writes of its +0x40c70/+0x40c74 fields. Report candidate words and bounded context with read masks, scan coverage and truncation; yield during the scan and stop when leaving the title. These are static leads, not proof of an executable producer or eligibility function. No game state is written and no candidate is called. All v91 selection, native fallback and capture hooks remain unchanged. Single-A direct travel remains disabled until the producer and eligibility path are verified.
+
+Test: TV+Y, tap a known unlocked shrine (prefer Dungeon039 or Dungeon119 if not already there), TV+ZR to arm, Minus to open the stock map, then travel normally to the same shrine. After arrival wait for the SD save notification (the expanded scan can take longer) or save with TV+ZR if still armed. Upload native-map-travel.txt. Relevant new rows: QUEUE_CONSUMER, ROOT_REF/ROOT_STORE, QUEUE_CANDIDATE, QUEUE_SCAN.
