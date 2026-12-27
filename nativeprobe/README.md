@@ -453,3 +453,7 @@ The v108 hardware trace shows the active dialog in verified AppMap UI manager sl
 ## v0.0.110 — suppress actual confirmation pane
 
 The v109 hardware trace identifies shared GameSceneLayout receiver (not the dialog), and the dialog-specific RootPane and N_Capture_00 at slot62-0x490 and slot62-0x784 with drawInfo at slot62-0xDC. Match the exact native TV callers, slot identities, pane names, parent links and the verified PaneDraw hook before returning from only those visual callbacks. Suppress the root and separately entered capture subtree without mutating dialog, destination, eligibility or input state. Fall back to normal visible UI if the observed layout differs. No new GPU operations, no repeated marker scans. Keep zoom, native resolution, cache reuse and one-A travel unchanged.
+
+## v0.0.111 — hide native cancellation fade
+
+Retain the hardware-confirmed v110 dialog/capture suppression after a physical B cancellation only while the same native dialog and live-map mode remain active. End on dialog removal, mode change, new selection preparation or a two-second visual watchdog. Clear selection and pass physical B immediately, without adding any input delay or new GPU operations. Native full-map presentation remains unchanged. Preserve warp, zoom, native 854x480 and cache path.
