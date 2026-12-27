@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.85
+# Native Map Probe v0.0.86
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -272,3 +272,12 @@ References:
 - [WiiXLaunch marker research (including the corrected shrine travel-gate assumption)](https://github.com/BladesawStudios/wiixlaunch-botw/blob/main/include/wiixlaunch/botw/game/map.hpp)
 
 No new map draw, texture copy, GPU readback, render path or pan algorithm change. Real hardware verification is required for the persistent notification and dispatch capture.
+
+
+## v0.0.86 — native travel capture recovery
+
+The previous capture refused to arm if neither candidate hook passed verification. Arm with **TV+ZR** after selecting a known unlocked shrine on the live map. The notification reports which pass-through hooks are available, but capture continues even if both are unavailable. Open the normal map with Minus, select the same shrine, and confirm one ordinary fast-travel trip. The recorder saves `native-map-travel.txt` automatically after return to gameplay and six seconds of quiet, or at the 90-second limit. TV+ZR can save early. The old TV+R+ZR chord also arms capture when pressed together.
+
+Record bounded snapshots of native map state, physical A/B/Minus transitions, selected location and native instruction/caller guard evidence, including the reason for rejecting a hook. The known callers may verify via relative BL or B; the mapped entry and safe-prologue checks still apply. Native requests remain pass-through only. No native request is synthesized and no game/save data is written. The live map, markers, zoom, and existing fallback travel controls remain unchanged. One-touch selection followed by one physical A to travel is the target, not yet implemented.
+
+Reference: [Wii U v208 requestLoadSlot caller](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/KingSystem/System/ksysStraightLine18.cpp).
