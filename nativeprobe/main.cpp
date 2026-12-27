@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.80. Stock map input/bounds correlation trace.
+// Super64 Native Map Probe v0.0.81. Stock map cursor/marker feedback and bounded pan pulses.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.80");
+WUPS_PLUGIN_VERSION("v0.0.81");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -114,7 +114,7 @@ struct IconPickVisit {
 struct IconPickFrame {
     bool active;
     float x,y,bestDist;
-    uintptr_t group,bestPane,bestGroup,playerPane;
+    uintptr_t group,bestPane,bestGroup,playerPane,playerGroup;
     char bestName[25];
     bool calibrate,playerSeen;
     unsigned selectionEpoch;
@@ -161,7 +161,7 @@ static std::atomic_flag actionProbeGate=ATOMIC_FLAG_INIT;
 // New touches, Slate toggle and Y-axis recalibration invalidate older targets.
 struct ActionTarget {
     unsigned epoch,tick,valid;
-    uintptr_t mapManager,mapPane,playerManager;
+    uintptr_t mapManager,mapPane,playerManager,markerPane,playerPane;
     float world[3];
     char name[25];
 };
@@ -178,8 +178,14 @@ static constexpr uint32_t stockRepeatMask=0x80000000u;
 static std::atomic<unsigned> stockPanState{0}; // 0 idle, 1 wait/release, 2 ready, 3 steering
 static std::atomic<uint32_t> stockPanFrameTick{0};
 static ActionTarget stockPanTarget{};
-static uint32_t stockPanRequestTick=0,stockPanModeTick=0,stockPanHoldTick=0,stockPanCheckTick=0;
-static float stockPanCheckError=0;
+static uint32_t stockPanRequestTick=0,stockPanModeTick=0,stockPanHoldTick=0,stockPanPulseTick=0;
+static unsigned stockPanPulseMs=0,stockPanPulseCount=0,stockPanMisses=0;
+static float stockPanCheckError=0,stockPanStickX=0,stockPanStickY=0;
+struct StockAim {
+    uintptr_t cut,cursor,anchor;
+    unsigned valid,source; // 1 actual native marker; 2 calibrated terrain projection
+    float cursorXY[2],targetXY[2],playerResidual;
+};
 static bool stockPanReleased=false;
 struct PanInput {
     uint32_t hold,trigger,release;
@@ -192,6 +198,9 @@ struct PanTraceRow {
     float target[3],bounds[4];
     PanInput raw,rawLast,output,outputLast;
     uint32_t screenWords[6],screenMask;
+    StockAim aim;
+    unsigned pulse;
+    char targetName[25];
 };
 static constexpr unsigned panTraceMax=192;
 static PanTraceRow panTrace[panTraceMax]{};
@@ -791,6 +800,82 @@ static bool sampleActionVector(uintptr_t at,float* out,unsigned count) {
     }
     return true;
 }
+// Hardware feature trace v63: screen42's N_IconArea_00 and N_Cursor_00
+// share N_Cut_01; Pa_Cursor_00 and Pa_MapIconPlayer_00 had identical
+// raw XY when Link was selected. Follow only verified native pane links.
+// The pane's +0x10 child count, +0x14 first child and +0x0 sibling are
+// also corroborated by the original pane/geometry captures.
+static uintptr_t stockChild(uintptr_t parent,const char* name) {
+    uint32_t count=0;
+    if(!dataPtr(parent)||!readWord(parent+0x10,count)||!count||count>128)return 0;
+    uintptr_t child=readPtr(parent+0x14);
+    for(unsigned i=0;i<count&&child;++i) {
+        if(readPtr(child+0x0c)!=parent)return 0;
+        if(named(child,name))return child;
+        const uintptr_t next=readPtr(child);
+        if(next==child)return 0;
+        child=next;
+    }
+    return 0;
+}
+// Express the origin in the common N_Cut_01 coordinate space. Reject
+// rotated/invalid ancestors rather than compare incompatible spaces.
+static bool stockCutXY(uintptr_t pane,uintptr_t cut,float (&xy)[2]) {
+    if(!pane||!cut||pane==cut||!sampleActionVector(pane+0x1c,xy,2))return false;
+    for(unsigned depth=0;depth<12;++depth) {
+        const uintptr_t parent=readPtr(pane+0x0c);
+        if(parent==cut)return std::fabs(xy[0])<10000.0f&&std::fabs(xy[1])<10000.0f;
+        if(!parent||parent==pane)return false;
+        float t[2]{},rot[3]{},scale[2]{};
+        if(!sampleActionVector(parent+0x1c,t,2)||!sampleActionVector(parent+0x28,rot,3)||
+           !sampleActionVector(parent+0x34,scale,2))return false;
+        if(std::fabs(rot[0])>0.01f||std::fabs(rot[1])>0.01f||std::fabs(rot[2])>0.01f||
+           scale[0]<0.01f||scale[1]<0.01f||scale[0]>16.0f||scale[1]>16.0f)return false;
+        xy[0]=xy[0]*scale[0]+t[0];xy[1]=xy[1]*scale[1]+t[1];pane=parent;
+    }
+    return false;
+}
+static StockAim sampleStockAim(const UI& ui,const ActionTarget& target) {
+    StockAim a{};
+    if(!ui.modeOK||ui.mapMode!=1||!ui.map.nameOK||!ui.icon.nameOK||
+       !target.valid||ui.mapManager!=target.mapManager||ui.map.ptr!=target.mapPane)return a;
+    a.cut=readPtr(ui.icon.ptr+0x0c);
+    if(!named(a.cut,"N_Cut_01"))return a;
+    const uintptr_t cursorRoot=stockChild(a.cut,"N_Cursor_00");
+    a.cursor=stockChild(cursorRoot,"Pa_Cursor_00");
+    if(!a.cursor||!visiblePane(a.cursor)||!stockCutXY(a.cursor,a.cut,a.cursorXY))return a;
+    if(target.markerPane) {
+        // Select the exact original pane instance, not a same-name shrine.
+        a.anchor=target.markerPane;
+        if(!named(a.anchor,target.name)||!stockCutXY(a.anchor,a.cut,a.targetXY))return a;
+        a.source=1;a.valid=1;return a;
+    }
+    // Terrain has no marker pane. Only authorize the candidate world-to-UI
+    // projection after cross-checking the real player anchor against the
+    // native terrain origin and scale in this very same map.
+    a.anchor=target.playerPane;
+    if(!named(a.anchor,"Pa_MapIconPlayer_00"))return a;
+    float playerXY[2]{},player[3]{},scale[2]{},translation[2]{},mapScale[2]{};
+    const uintptr_t field=stockChild(ui.map.ptr,"N_Field_00");
+    const uintptr_t sr=stockChild(field,"N_MapSR_00");
+    const uintptr_t tr=stockChild(sr,"N_MapT_00");
+    if(!field||!sr||!tr||!stockCutXY(a.anchor,a.cut,playerXY)||
+       !sampleActionVector(target.playerManager+0x4c,player,3)||
+       !sampleActionVector(sr+0x34,scale,2)||!sampleActionVector(tr+0x1c,translation,2)||
+       !sampleActionVector(ui.map.ptr+0x34,mapScale,2))return a;
+    if(scale[0]<0.005f||scale[0]>4.0f||std::fabs(scale[0]-scale[1])>0.001f||
+       std::fabs(mapScale[0]-1.0f)>0.01f||std::fabs(mapScale[1]-1.0f)>0.01f)return a;
+    const float px=(2.0f*player[0]+translation[0])*scale[0];
+    const float py=(-2.0f*player[2]+translation[1])*scale[1];
+    const float ex=px-playerXY[0],ey=py-playerXY[1];
+    a.playerResidual=std::sqrt(ex*ex+ey*ey);
+    if(!std::isfinite(a.playerResidual)||a.playerResidual>8.0f)return a;
+    a.targetXY[0]=playerXY[0]+2.0f*scale[0]*(target.world[0]-player[0]);
+    a.targetXY[1]=playerXY[1]-2.0f*scale[1]*(target.world[2]-player[2]);
+    if(!std::isfinite(a.targetXY[0])||!std::isfinite(a.targetXY[1])||
+       std::fabs(a.targetXY[0])>10000.0f||std::fabs(a.targetXY[1])>10000.0f)return a;
+    a.source=2;a.valid=1;return a;
+}
 static void beginPanTrace(const ActionTarget& target) {
     if(panTraceGate.test_and_set())return;
     if(panTraceState.load()==0) {
@@ -828,6 +913,14 @@ static void capturePanTrace(const PanInput& raw,const PanInput& rawLast,
         a.boundsOK=sampleActionVector(ui.mapManager+0x4d4,a.bounds,4);
         const unsigned offsets[]={0x1b70,0x1bd4,0x1bd8,0x1be0,0x1c00,0x1c3c};
         for(unsigned i=0;i<6;++i)if(ui.screen&&readWord(ui.screen+offsets[i],a.screenWords[i]))a.screenMask|=1u<<i;
+        // Try-lock only: requestStockMap takes openMapGate before panTraceGate.
+        // Never wait on either gate or read target state during another request.
+        if(ui.mapMode==1&&!openMapGate.test_and_set()) {
+            a.aim=sampleStockAim(ui,stockPanTarget);
+            a.pulse=stockPanPulseCount;
+            strncpy(a.targetName,stockPanTarget.name,sizeof a.targetName-1);
+            openMapGate.clear();
+        }
     }
 }
 static void captureActionSample(const MarkerFrame& f,unsigned status) {
@@ -880,6 +973,8 @@ static void captureActionSample(const MarkerFrame& f,unsigned status) {
     }
     if(std::fabs(actionTarget.world[0])>6000.0f||std::fabs(actionTarget.world[2])>4500.0f)return;
     actionTarget.mapManager=ui.mapManager;actionTarget.mapPane=f.map;
+    actionTarget.markerPane=status==1?(p.bestGroup?p.bestGroup:p.bestPane):0;
+    actionTarget.playerPane=p.playerGroup;
     actionTarget.playerManager=a.playerManager;actionTarget.epoch=p.selectionEpoch;
     actionTarget.tick=uint32_t(OSGetTime());
     if(status==1)strncpy(actionTarget.name,a.name,sizeof actionTarget.name-1);
@@ -1153,7 +1248,7 @@ static void scoreIconPick(const IconPickVisit& v) {
         if(strstr(groupName,"Player")) {
             const float d=m[3]*m[3]+m[7]*m[7];
             if(!p.playerSeen||d<p.playerDist) {
-                p.playerSeen=true;p.playerDist=d;p.playerPane=v.pane;
+                p.playerSeen=true;p.playerDist=d;p.playerPane=v.pane;p.playerGroup=v.group;
                 p.playerX=m[3];p.playerY=m[7];
             }
         }
@@ -2057,7 +2152,7 @@ static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.80 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.81 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -2068,7 +2163,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.80\n");
+    fprintf(out,"END NativeMapActions v0.0.81\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -2079,8 +2174,8 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.80 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
-    fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C\n");
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.81 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
         fprintf(f,"PAN t=%u phase=%u->%u request=%u mode=%u modeOK=%u reads=%u caller=%08X manager=%08X screen=%08X target=%.3f,%.3f,%.3f boundsOK=%u bounds=%.3f,%.3f,%.3f,%.3f",
@@ -2090,9 +2185,12 @@ static bool writePanTrace() {
         printPanInput(f,"OUT",a.output);printPanInput(f,"OUT_LAST",a.outputLast);
         fprintf(f," SCREEN mask=%02X",a.screenMask);
         for(unsigned w=0;w<6;++w)fprintf(f," %08X",a.screenWords[w]);
+        fprintf(f," AIM valid=%u src=%u pulse=%u name=%s cut=%08X cursor=%08X anchor=%08X xy=%.3f,%.3f targetXY=%.3f,%.3f playerResidual=%.3f",
+            a.aim.valid,a.aim.source,a.pulse,a.targetName,unsigned(a.aim.cut),unsigned(a.aim.cursor),unsigned(a.aim.anchor),
+            double(a.aim.cursorXY[0]),double(a.aim.cursorXY[1]),double(a.aim.targetXY[0]),double(a.aim.targetXY[1]),double(a.aim.playerResidual));
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.80\n");
+    fprintf(f,"END NativeMapPan v0.0.81\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
@@ -2157,7 +2255,8 @@ static bool requestStockMap() {
     // Retain the target across the stock Minus transition. A separate
     // release/re-hold of TV+R is required before any analog input is sent.
     stockPanTarget=target;stockPanRequestTick=now;
-    stockPanModeTick=stockPanHoldTick=stockPanCheckTick=0;stockPanCheckError=0;
+    stockPanModeTick=stockPanHoldTick=stockPanPulseTick=0;stockPanCheckError=0;
+    stockPanPulseMs=stockPanPulseCount=stockPanMisses=0;stockPanStickX=stockPanStickY=0;
     stockPanReleased=false;stockPanFrameTick=0;stockPanState=1;
     beginPanTrace(target);
     ++actionSelectionEpoch;lastOpenMapTick=now;
@@ -2208,51 +2307,60 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     }
     if(!holding) {
         if(stage==3)stockPanState=2;
-        stockPanHoldTick=stockPanCheckTick=0;return;
+        stockPanHoldTick=stockPanPulseTick=0;stockPanPulseMs=0;stockPanMisses=0;return;
     }
-    float bounds[4]{};
-    if(!sampleActionVector(ui.mapManager+0x4d4,bounds,4)) {
-        stopStockPan("Slate: stock map bounds unavailable");return;
+    const auto aim=sampleStockAim(ui,stockPanTarget);
+    if(!aim.valid) {
+        stopStockPan("Slate: cursor/target not verified; manual map remains available");return;
     }
-    const float w=bounds[2]-bounds[0],h=bounds[3]-bounds[1];
-    if(w<10.0f||h<10.0f||w>30000.0f||h>30000.0f) {
-        stopStockPan("Slate: stock map bounds rejected");return;
+    const float dx=aim.targetXY[0]-aim.cursorXY[0],dy=aim.targetXY[1]-aim.cursorXY[1];
+    const float error=std::sqrt(dx*dx+dy*dy);
+    if(!std::isfinite(error)){stopStockPan();return;}
+    constexpr float tolerance=6.0f; // native layout units, visual hardware test required
+    if(stage==2) {
+        stockPanState=3;stockPanHoldTick=now;stockPanPulseMs=0;
+        stockPanMisses=stockPanPulseCount=0;
+        char msg[112];snprintf(msg,sizeof msg,"Slate: %s cursor distance %.1f",aim.source==1?"marker":"terrain",double(error));
+        note(msg,2.0f);
     }
-    const float cx=(bounds[0]+bounds[2])*0.5f,cz=(bounds[1]+bounds[3])*0.5f;
-    const float dx=stockPanTarget.world[0]-cx,dz=stockPanTarget.world[2]-cz;
-    const float error=std::sqrt(dx*dx+dz*dz),tol=w*0.006f>4.0f?w*0.006f:4.0f;
-    if(error<=tol) {
-        char msg[96];snprintf(msg,sizeof msg,"Slate: centered (%.0f, %.0f); verify cursor",double(cx),double(cz));
+    if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(4000))) {
+        stopStockPan("Slate: bounded pan finished; verify cursor");return;
+    }
+    if(stockPanPulseMs) {
+        const auto elapsed=now-stockPanPulseTick;
+        if(elapsed<uint32_t(OSMillisecondsToTicks(stockPanPulseMs))) {
+            // Stop a pulse early if the cursor crosses the target tolerance.
+            if(error<=tolerance) {
+                stockPanPulseMs=1;stockPanPulseTick=now-uint32_t(OSMillisecondsToTicks(1));return;
+            }
+            if(stockPanState.load()==3){p.leftStick.x=stockPanStickX;p.leftStick.y=stockPanStickY;}
+            return;
+        }
+        // Release into the game's own damping/snap before measuring again.
+        if(elapsed<uint32_t(OSMillisecondsToTicks(stockPanPulseMs+200)))return;
+        stockPanPulseMs=0;
+        if(error+0.75f<stockPanCheckError)stockPanMisses=0;
+        else if(++stockPanMisses>=3&&error>tolerance) {
+            stopStockPan("Slate: cursor feedback stalled; manual control restored");return;
+        }
+    }
+    if(error<=tolerance) {
+        char msg[112];snprintf(msg,sizeof msg,"Slate: cursor aligned (%.1f units); verify marker",double(error));
         stopStockPan(msg);return;
     }
-    if(stage==2) {
-        stockPanState=3;stockPanHoldTick=stockPanCheckTick=now;stockPanCheckError=error;
-        char msg[104];snprintf(msg,sizeof msg,"Slate: center target %.0f, %.0f",double(stockPanTarget.world[0]),double(stockPanTarget.world[2]));note(msg,2.0f);
-    } else {
-        if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(3000))) {
-            stockPanState=2;stockPanReleased=false;stockPanHoldTick=0;
-            // Require a new release before a further bounded pan.
-            stopStockPan("Slate: centering time limit; select again");return;
-        }
-        if(now-stockPanCheckTick>uint32_t(OSMillisecondsToTicks(450))) {
-            const float minProgress=stockPanCheckError*0.005f>1.0f?stockPanCheckError*0.005f:1.0f;
-            if(error>stockPanCheckError-minProgress) {
-                char msg[112];snprintf(msg,sizeof msg,"Slate: pan stopped (bounds error %.0f -> %.0f)",double(stockPanCheckError),double(error));
-                stopStockPan(msg);return;
-            }
-            stockPanCheckError=error;stockPanCheckTick=now;
-        }
-    }
-    // Normalized stock map input, positive stick Y is north. Cap strength
-    // and monitor actual center progress; never synthesize A, B or travel.
-    const float nx=dx/w,ny=-dz/h,mag=std::sqrt(nx*nx+ny*ny);
-    if(!std::isfinite(mag)||mag<=0.0f){stopStockPan();return;}
-    // Stronger trial to exclude the game's dead zone. Only during deliberate
-    // held chord and under the same visible full-map/progress guards.
-    float strength=mag*4.0f; if(strength<0.65f)strength=0.65f;if(strength>0.90f)strength=0.90f;
-    // Recheck cancellation immediately before returning the input sample.
-    if(stockPanState.load()!=3)return;
-    p.leftStick.x=nx/mag*strength;p.leftStick.y=ny/mag*strength;
+    if(stockPanPulseCount>=12){stopStockPan("Slate: bounded pan finished; verify cursor");return;}
+    // One short pulse per settled measurement. Direction is in the same
+    // native pane space for both axes (positive UI Y is stick up).
+    // Preserve v80's proven dead-zone-clearing magnitude and reduce pulse
+    // duration rather than relying on tiny, potentially ignored stick values.
+    stockPanPulseMs=error>160.0f?75u:error>70.0f?50u:error>25.0f?25u:1u;
+    if(stockPanMisses&&stockPanPulseMs>25)stockPanPulseMs=25;
+    float strength=error/200.0f;
+    if(strength<0.65f)strength=0.65f;
+    if(strength>0.85f)strength=0.85f;
+    stockPanStickX=dx/error*strength;stockPanStickY=dy/error*strength;
+    stockPanCheckError=error;stockPanPulseTick=now;++stockPanPulseCount;
+    if(stockPanState.load()==3){p.leftStick.x=stockPanStickX;p.leftStick.y=stockPanStickY;}
 }
 static void savePanTrace() {
     if(panTraceGate.test_and_set()){note("Slate: pan trace busy; retry",1.0f);return;}
@@ -2329,11 +2437,12 @@ ON_APPLICATION_START() {
     actionProbeState=0;actionProbeMessage=0;actionProbeGate.clear();actionSampleCount=0;
     actionSelectionEpoch=1;actionTarget={};lastOpenMapTick=0;openMapGate.clear();stockMapRelease=false;
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
+    stockPanPulseMs=stockPanPulseCount=stockPanMisses=0;stockPanStickX=stockPanStickY=0;
     panTraceState=0;panTraceMessage=0;panTraceGate.clear();panTraceCount=panTraceRun=0;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 80: stock map pan trace; TV+ZR saves",3.0f);
+    note("Native Map 81: native cursor steering; TV+ZR saves",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -2400,9 +2509,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 80: feature probe 10s - open map",3.0f);
-                else note("Native Map 80: probe unavailable - retry",3.0f);
-            } else note("Native Map 80: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 81: feature probe 10s - open map",3.0f);
+                else note("Native Map 81: probe unavailable - retry",3.0f);
+            } else note("Native Map 81: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
