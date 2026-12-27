@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.87
+# Native Map Probe v0.0.88
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -292,3 +292,19 @@ Arm with TV+ZR and perform one ordinary native fast travel; the expected arm not
 The cursor-alignment fallback remains guarded, including when a distant marker is not visible in the stock map. A direct, distance-independent A-to-travel path still requires proof of the game's native destination/eligibility dispatch. No rendering, marker, zoom, or pan change.
 
 Reference: [FunctionPatcherModule original-call trampoline](https://github.com/wiiu-env/FunctionPatcherModule/blob/main/source/PatchedFunctionData.cpp).
+
+
+## v0.0.88 — filter polling, observe actual event manager and player warp
+
+The v87 hardware trace verified both previous hooks active and the tester confirmed arrival at the selected shrine. All 69 legacy request records came from the same periodic caller (link return 0x0383b5e8); the candidate scene wrapper was never observed. Count that polling caller separately, coalesce immediate repeated rows, and keep independent quotas for each observer with space reserved until native A is pressed.
+
+Observe three additional candidates, installed only after explicit TV+ZR arming and two independently documented relative caller branches plus a mapped conventional relocatable entry check:
+- EventMgr request 0x031ca008: two-pointer ABI and original u32 return. Read the documented 0x40-byte request only if the receiver is the live EventMgr singleton; capture the entry pointer and its validated string fields at +0x14, +0x60 and +0xec.
+- Event-entry constructor 0x031cf3d4: observe its four pointer arguments, including three C-string names; call the original unchanged.
+- Common WarpPlayer action enter 0x0215c3e8: two-pointer ABI, log the common object header without assuming the derived action type; call the original unchanged.
+
+Arm notification now includes event, scene, mgr, entry and warp activation flags. With Slate active, tap an unlocked shrine, arm TV+ZR, use Minus and two ordinary A presses to travel in the game's native map, and after arrival press TV+ZR to save immediately if the auto-save notification has not appeared. The trace still appends at the SD root. Two native A edges plus 35 seconds and a quiet interval now provide a fallback auto-save even if map-mode sampling stays stale after a successful trip.
+
+No input, rendering or native game-state changes. No direct travel is synthesized and no eligibility gate is bypassed. New candidate activation and dispatch correlation must still be verified on Wii U.
+
+References: [UI event dispatch](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/UI/uiStraightLine7.cpp), [RequestEvent](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionRequestEvent.cpp), [entry copy](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/KingSystem/System/ksysStraightLine10.cpp), [WarpPlayer](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionWarpPlayer.cpp), [WarpPlayerToDestination](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionWarpPlayerToDestination.cpp).
