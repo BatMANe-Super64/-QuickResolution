@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.78. Stock menu input handoff and scoped touch ownership.
+// Super64 Native Map Probe v0.0.79. Explicit stock map centering via ordinary input.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.78");
+WUPS_PLUGIN_VERSION("v0.0.79");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -170,6 +170,15 @@ static std::atomic<unsigned> actionSelectionEpoch{1};
 static std::atomic_flag openMapGate=ATOMIC_FLAG_INIT;
 static std::atomic<bool> stockMapRelease{false};
 static uint32_t lastOpenMapTick=0;
+// Centering uses only the normal paused map's analog input, never a UI
+// event action or game/save write. Render observation is active only while
+// a selected target is pending; all steering state belongs to openMapGate.
+static std::atomic<unsigned> stockPanState{0}; // 0 idle, 1 wait/release, 2 ready, 3 steering
+static std::atomic<uint32_t> stockPanFrameTick{0};
+static ActionTarget stockPanTarget{};
+static uint32_t stockPanRequestTick=0,stockPanModeTick=0,stockPanHoldTick=0,stockPanCheckTick=0;
+static float stockPanCheckError=0;
+static bool stockPanReleased=false;
 static void publishIconResult(unsigned status,const char* name=nullptr) {
     if(iconResultLock.test_and_set())return;
     iconResult={};iconResult.status=status;
@@ -177,7 +186,7 @@ static void publishIconResult(unsigned status,const char* name=nullptr) {
     iconResultReady=true;iconResultLock.clear();
 }
 static void clearIconTouch() {
-    ++actionSelectionEpoch;
+    ++actionSelectionEpoch;stockPanState=0;stockPanFrameTick=0;
     iconTouchRequest=0;iconPulsePane=0;iconPulseUntil=0;
 }
 static void requestIconTouch(unsigned x,unsigned y) {
@@ -718,11 +727,19 @@ static Surface layoutTarget(uintptr_t step,uint32_t drawStep,uintptr_t& rb,uintp
     return {w,h,image};
 }
 static bool isPadSize(const Surface& s){return s.h==480&&(s.w==854||s.w==864);}
+static bool visiblePane(uintptr_t pane);
 static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
     if(!tid||!markerTrial.load()||markerOwner.load())return false;
     markerFrame={};markerFrame.target=target;markerFrame.sequence=++markerFrameIndex;
     const auto ui=inspectUI();
     markerFrame.eligible=ui.modeOK&&ui.mapMode==0&&ui.map.nameOK&&ui.icon.nameOK;
+    if(stockPanState.load(std::memory_order_relaxed)!=0) {
+        // The original full-map UI must actually be visible in the TV layout
+        // pass. This is corroboration, not a request to open or pause it.
+        if(ui.modeOK&&ui.mapMode==1&&ui.map.nameOK&&ui.icon.nameOK&&visiblePane(ui.map.ptr))
+            stockPanFrameTick=uint32_t(OSGetTime());
+        else stockPanFrameTick=0;
+    }
     if(markerFrame.eligible) {
         markerFrame.map=ui.map.ptr;markerFrame.placeholder=ui.icon.ptr;
         if(markerCache.map!=ui.map.ptr||markerCache.placeholder!=ui.icon.ptr)markerCache={};
@@ -1976,7 +1993,7 @@ static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.78 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.79 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -1987,7 +2004,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.78\n");
+    fprintf(out,"END NativeMapActions v0.0.79\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static int writer(int,const char**) {
@@ -2044,11 +2061,102 @@ static bool requestStockMap() {
         note("Slate: return to live gameplay first",2.0f);return false;
     }
     if(lastOpenMapTick&&now-lastOpenMapTick<uint32_t(OSMillisecondsToTicks(1000)))return false;
-    // Do not recenter yet: use the verified selection only as an explicit
-    // request to open the normal menu; current map center is game-owned.
+    // Retain the target across the stock Minus transition. A separate
+    // release/re-hold of TV+R is required before any analog input is sent.
+    stockPanTarget=target;stockPanRequestTick=now;
+    stockPanModeTick=stockPanHoldTick=stockPanCheckTick=0;stockPanCheckError=0;
+    stockPanReleased=false;stockPanFrameTick=0;stockPanState=1;
     ++actionSelectionEpoch;lastOpenMapTick=now;
-    note("Slate: opening stock map menu",2.0f);
+    note("Slate: opening stock map; release then hold TV+R to center",3.0f);
     return true;
+}
+static void stopStockPan(const char* message=nullptr) {
+    stockPanState=0;stockPanFrameTick=0;
+    if(message)note(message,3.0f);
+}
+static void serviceStockPan(VPADStatus& p,bool requestMinus) {
+    if(requestMinus||!stockPanState.load(std::memory_order_relaxed)||openMapGate.test_and_set())return;
+    struct Unlock { ~Unlock(){openMapGate.clear();} } unlock;
+    unsigned stage=stockPanState.load();
+    if(!stage)return;
+    const uint32_t now=uint32_t(OSGetTime()),held=p.hold|p.trigger;
+    const uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_R;
+    const bool holding=(held&chord)==chord;
+    if(!holding)stockPanReleased=true;
+    if(!liveRoute||state!=recording||!markerTrial||
+       now-stockPanRequestTick>uint32_t(OSMillisecondsToTicks(15000))) {
+        stopStockPan();return;
+    }
+    // Any manual control, menu switch, touch, or exit cancels rather than
+    // fighting the user. Never inject a stick into an unverified UI.
+    if((held&~chord)||std::fabs(p.leftStick.x)>0.15f||std::fabs(p.leftStick.y)>0.15f||
+       std::fabs(p.rightStick.x)>0.15f||std::fabs(p.rightStick.y)>0.15f||
+       p.tpNormal.touched||p.tpFiltered1.touched||p.tpFiltered2.touched) {
+        stopStockPan();return;
+    }
+    const auto ui=inspectUI();
+    const uint32_t frame=stockPanFrameTick.load(),mapTick=touchMapTick.load();
+    const bool liveSlate=mapTick&&now-mapTick<uint32_t(OSMillisecondsToTicks(150));
+    const bool fullMap=ui.modeOK&&ui.mapMode==1&&ui.map.nameOK&&ui.icon.nameOK&&
+        ui.mapManager==stockPanTarget.mapManager&&frame&&
+        now-frame<uint32_t(OSMillisecondsToTicks(120))&&!liveSlate;
+    if(!fullMap) {
+        stockPanModeTick=0;
+        if(stage>=2)stopStockPan();
+        return;
+    }
+    if(!stockPanModeTick)stockPanModeTick=now;
+    if(now-stockPanModeTick<uint32_t(OSMillisecondsToTicks(300)))return;
+    if(stage==1) {
+        if(!stockPanReleased||holding)return;
+        stockPanState=2;stage=2;
+        note("Slate: hold TV+R to center on selected point",2.0f);
+    }
+    if(!holding) {
+        if(stage==3)stockPanState=2;
+        stockPanHoldTick=stockPanCheckTick=0;return;
+    }
+    float bounds[4]{};
+    if(!sampleActionVector(ui.mapManager+0x4d4,bounds,4)) {
+        stopStockPan("Slate: stock map bounds unavailable");return;
+    }
+    const float w=bounds[2]-bounds[0],h=bounds[3]-bounds[1];
+    if(w<10.0f||h<10.0f||w>30000.0f||h>30000.0f) {
+        stopStockPan("Slate: stock map bounds rejected");return;
+    }
+    const float cx=(bounds[0]+bounds[2])*0.5f,cz=(bounds[1]+bounds[3])*0.5f;
+    const float dx=stockPanTarget.world[0]-cx,dz=stockPanTarget.world[2]-cz;
+    const float error=std::sqrt(dx*dx+dz*dz),tol=w*0.006f>4.0f?w*0.006f:4.0f;
+    if(error<=tol) {
+        char msg[96];snprintf(msg,sizeof msg,"Slate: centered (%.0f, %.0f); verify cursor",double(cx),double(cz));
+        stopStockPan(msg);return;
+    }
+    if(stage==2) {
+        stockPanState=3;stockPanHoldTick=stockPanCheckTick=now;stockPanCheckError=error;
+        char msg[104];snprintf(msg,sizeof msg,"Slate: center target %.0f, %.0f",double(stockPanTarget.world[0]),double(stockPanTarget.world[2]));note(msg,2.0f);
+    } else {
+        if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(3000))) {
+            stockPanState=2;stockPanReleased=false;stockPanHoldTick=0;
+            // Require a new release before a further bounded pan.
+            stopStockPan("Slate: centering time limit; select again");return;
+        }
+        if(now-stockPanCheckTick>uint32_t(OSMillisecondsToTicks(450))) {
+            const float minProgress=stockPanCheckError*0.005f>1.0f?stockPanCheckError*0.005f:1.0f;
+            if(error>stockPanCheckError-minProgress) {
+                char msg[112];snprintf(msg,sizeof msg,"Slate: pan stopped (bounds error %.0f -> %.0f)",double(stockPanCheckError),double(error));
+                stopStockPan(msg);return;
+            }
+            stockPanCheckError=error;stockPanCheckTick=now;
+        }
+    }
+    // Normalized stock map input, positive stick Y is north. Cap strength
+    // and monitor actual center progress; never synthesize A, B or travel.
+    const float nx=dx/w,ny=-dz/h,mag=std::sqrt(nx*nx+ny*ny);
+    if(!std::isfinite(mag)||mag<=0.0f){stopStockPan();return;}
+    float strength=mag*4.0f; if(strength<0.25f)strength=0.25f;if(strength>0.75f)strength=0.75f;
+    // Recheck cancellation immediately before returning the input sample.
+    if(stockPanState.load()!=3)return;
+    p.leftStick.x=nx/mag*strength;p.leftStick.y=ny/mag*strength;
 }
 static void toggleActionProbe() {
     if(actionProbeGate.test_and_set()){note("Slate action probe busy; retry",1.5f);return;}
@@ -2114,10 +2222,11 @@ ON_APPLICATION_START() {
     clearIconTouch();iconTouchFlipY=false;iconPickListening=false;iconResultReady=false;iconResultLock.clear();iconResult={};
     actionProbeState=0;actionProbeMessage=0;actionProbeGate.clear();actionSampleCount=0;
     actionSelectionEpoch=1;actionTarget={};lastOpenMapTick=0;openMapGate.clear();stockMapRelease=false;
+    stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 78: stock map menu handoff",3.0f);
+    note("Native Map 79: select, TV+R, release & hold for centering",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -2183,9 +2292,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 78: feature probe 10s - open map",3.0f);
-                else note("Native Map 78: probe unavailable - retry",3.0f);
-            } else note("Native Map 78: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 79: feature probe 10s - open map",3.0f);
+                else note("Native Map 79: probe unavailable - retry",3.0f);
+            } else note("Native Map 79: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
@@ -2218,7 +2327,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
         if((action&(VPAD_BUTTON_R|VPAD_BUTTON_ZR))==(VPAD_BUTTON_R|VPAD_BUTTON_ZR))toggleActionProbe();
-        else if(pressed&VPAD_BUTTON_R)requestMinus=requestStockMap();
+        else if(pressed&VPAD_BUTTON_R) {if(!stockPanState.load())requestMinus=requestStockMap();}
         else if(pressed&VPAD_BUTTON_ZR) {
             clearIconTouch();iconTouchFlipY=!iconTouchFlipY.load();
             note(iconTouchFlipY?"Slate marker touch Y inverted":"Slate marker touch Y normal",2.0f);
@@ -2235,13 +2344,14 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         else if((pressed&VPAD_BUTTON_UP)&&!(pressed&VPAD_BUTTON_DOWN))nativeZoomCommand(zoomInDirection,false,true);
         else if((pressed&VPAD_BUTTON_DOWN)&&!(pressed&VPAD_BUTTON_UP))nativeZoomCommand(zoomOutDirection,false,true);
     }
+    serviceStockPan(buffers[0],requestMinus);
     routeSlateTouch(buffers,count<uint32_t(result)?count:uint32_t(result));
     if(action)for(uint32_t i=0;i<count&&i<uint32_t(result);++i) {
         buffers[i].hold&=~action;buffers[i].trigger&=~action;buffers[i].release&=~action;
     }
     // Exactly one synthetic ordinary Minus press in the latest VPAD sample.
-    // Never overwrite a physical Minus button or synthesize movement/menu
-    // confirmation; the following successful read releases our own press.
+    // Never overwrite a physical Minus button or synthesize menu confirmation;
+    // the following successful read releases our own press.
     if(!((buffers[0].hold|buffers[0].trigger)&VPAD_BUTTON_MINUS)) {
         if(requestMinus) {
             buffers[0].hold|=VPAD_BUTTON_MINUS;
