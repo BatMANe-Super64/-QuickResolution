@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.83. Stock map single-shot native action after cursor alignment.
+// Super64 Native Map Probe v0.0.84. Continuous stock map approach with predictive braking and proven pulse fallback.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.83");
+WUPS_PLUGIN_VERSION("v0.0.84");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -188,6 +188,13 @@ static uint32_t stockPanRequestTick=0,stockPanModeTick=0,stockPanHoldTick=0,stoc
 static unsigned stockPanPulseMs=0,stockPanPulseCount=0,stockPanMisses=0,stockPanNoMotion=0,stockPanLastPulseMs=0;
 static float stockPanCheckError=0,stockPanStickX=0,stockPanStickY=0;
 static float stockPanPrevDx=0,stockPanPrevDy=0,stockPanSettleDx=0,stockPanSettleDy=0,stockPanGain=0;
+// v84 continuous approach; the v83 pulse controller remains the bounded
+// fine-alignment fallback. All of these are owned by openMapGate.
+static unsigned stockSmoothPhase=0; // 0 start, 1 continuous, 2 brake/settle, 3 pulse fallback
+static uint32_t stockSmoothStart=0,stockSmoothSample=0,stockSmoothProgress=0,stockSmoothBrake=0;
+static float stockSmoothDx=0,stockSmoothDy=0,stockSmoothVx=0,stockSmoothVy=0;
+static float stockSmoothBest=0,stockSmoothInitial=0,stockSmoothStrength=0;
+static bool stockSmoothVelocity=false;
 struct StockAim {
     uintptr_t cut,cursor,anchor;
     unsigned valid,source; // 1 actual native marker; 2 calibrated terrain projection
@@ -206,8 +213,8 @@ struct PanTraceRow {
     PanInput raw,rawLast,output,outputLast;
     uint32_t screenWords[6],screenMask;
     StockAim aim;
-    unsigned pulse,pulseMs,pulseNeutral,misses,noMotion,actionStage,actionPress,actionRelease;
-    float gain;
+    unsigned pulse,pulseMs,pulseNeutral,misses,noMotion,actionStage,actionPress,actionRelease,smoothPhase;
+    float gain,smoothStrength,smoothVx,smoothVy;
     char targetName[25];
 };
 static constexpr unsigned panTraceMax=192;
@@ -928,6 +935,8 @@ static void capturePanTrace(const PanInput& raw,const PanInput& rawLast,
             a.aim=sampleStockAim(ui,stockPanTarget);
             a.pulse=stockPanPulseCount;a.pulseMs=stockPanPulseMs;a.pulseNeutral=stockPanNeutralTick!=0;
             a.misses=stockPanMisses;a.noMotion=stockPanNoMotion;a.gain=stockPanGain;
+            a.smoothPhase=stockSmoothPhase;a.smoothStrength=stockSmoothStrength;
+            a.smoothVx=stockSmoothVx;a.smoothVy=stockSmoothVy;
             strncpy(a.targetName,stockPanTarget.name,sizeof a.targetName-1);
             openMapGate.clear();
         }
@@ -2162,7 +2171,7 @@ static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.83 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.84 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -2173,7 +2182,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.83\n");
+    fprintf(out,"END NativeMapActions v0.0.84\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -2184,7 +2193,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.83 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.84 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -2198,10 +2207,12 @@ static bool writePanTrace() {
         fprintf(f," AIM valid=%u src=%u pulse=%u pulseMs=%u neutral=%u misses=%u noMotion=%u gain=%.5f name=%s cut=%08X cursor=%08X anchor=%08X xy=%.3f,%.3f targetXY=%.3f,%.3f playerResidual=%.3f",
             a.aim.valid,a.aim.source,a.pulse,a.pulseMs,a.pulseNeutral,a.misses,a.noMotion,double(a.gain),a.targetName,unsigned(a.aim.cut),unsigned(a.aim.cursor),unsigned(a.aim.anchor),
             double(a.aim.cursorXY[0]),double(a.aim.cursorXY[1]),double(a.aim.targetXY[0]),double(a.aim.targetXY[1]),double(a.aim.playerResidual));
-        fprintf(f," ACTION armed=%u sentA=%u releaseA=%u",a.actionStage,a.actionPress,a.actionRelease);
+        fprintf(f," SMOOTH phase=%u strength=%.3f velocity=%.4f,%.4f ACTION armed=%u sentA=%u releaseA=%u",
+            a.smoothPhase,double(a.smoothStrength),double(a.smoothVx),double(a.smoothVy),
+            a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.83\n");
+    fprintf(f,"END NativeMapPan v0.0.84\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static int writer(int,const char**) {
@@ -2266,6 +2277,7 @@ static bool requestStockMap() {
     // Retain the target across the stock Minus transition. A separate
     // release/re-hold of TV+R is required before any analog input is sent.
     stockActionState=0;stockPanTarget=target;stockPanRequestTick=now;
+    stockSmoothPhase=0;stockSmoothStrength=0;
     stockPanModeTick=stockPanHoldTick=stockPanPulseTick=stockPanNeutralTick=0;stockPanCheckError=0;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
     stockPanStickX=stockPanStickY=stockPanPrevDx=stockPanPrevDy=stockPanGain=0;
@@ -2279,6 +2291,94 @@ static void stopStockPan(const char* message=nullptr) {
     stockPanState=0;
     if(!stockActionState.load())stockPanFrameTick=0;
     if(message)note(message,3.0f);
+}
+static void completeStockAlignment(uint32_t now,float error) {
+    // The hardware-proven v83 single-use native action ticket is unchanged.
+    stockActionTick=now;stockActionEpoch=actionSelectionEpoch.load();
+    stockActionState=1;stockPanState=0;
+    char msg[112];snprintf(msg,sizeof msg,"Slate: cursor aligned (%.1f). Release TV+R; TV+A for action",double(error));
+    note(msg,3.0f);
+}
+static float smoothClamp(float v,float lo,float hi) {return v<lo?lo:v>hi?hi:v;}
+// Continuous normal stick input with live cursor-relative feedback. A
+// velocity estimate predicts the game's own remaining coast: it does not
+// set any camera/object position. The fixed 5s overall limit is unchanged.
+// Returns false only after a neutral settle, handing control to v83's
+// already hardware-proven pulse controller for precision recovery.
+static bool serviceSmoothApproach(VPADStatus& p,uint32_t now,float dx,float dy,float error,float tolerance) {
+    if(stockSmoothPhase==3)return false;
+    if(!stockSmoothPhase) {
+        if(error<=tolerance){completeStockAlignment(now,error);return true;}
+        stockSmoothPhase=1;stockSmoothStart=stockSmoothSample=stockSmoothProgress=now;
+        stockSmoothDx=dx;stockSmoothDy=dy;stockSmoothVx=stockSmoothVy=0;
+        stockSmoothBest=stockSmoothInitial=error;
+        stockSmoothStrength=0.90f;stockSmoothVelocity=false;
+        stockSmoothBrake=0;
+    }
+    // Units per millisecond. Estimate the displacement of target MINUS
+    // cursor, not camera bounds. Ignore implausibly old/short intervals.
+    const uint32_t elapsed=uint32_t(OSTicksToMilliseconds(uint32_t(now-stockSmoothSample)));
+    const float moveX=stockSmoothDx-dx,moveY=stockSmoothDy-dy;
+    const float movedSq=moveX*moveX+moveY*moveY;
+    const bool crossed=stockSmoothDx*dx+stockSmoothDy*dy<0.0f;
+    if(elapsed>=10&&elapsed<=150) {
+        const float vx=smoothClamp(moveX/float(elapsed),-4.0f,4.0f);
+        const float vy=smoothClamp(moveY/float(elapsed),-4.0f,4.0f);
+        if(stockSmoothVelocity) {
+            stockSmoothVx=0.60f*stockSmoothVx+0.40f*vx;
+            stockSmoothVy=0.60f*stockSmoothVy+0.40f*vy;
+        } else {
+            stockSmoothVx=vx;stockSmoothVy=vy;stockSmoothVelocity=true;
+        }
+        stockSmoothDx=dx;stockSmoothDy=dy;stockSmoothSample=now;
+    } else if(elapsed>150) {
+        stockSmoothVx=stockSmoothVy=0;stockSmoothVelocity=false;
+        stockSmoothDx=dx;stockSmoothDy=dy;stockSmoothSample=now;
+    }
+    if(stockSmoothPhase==2) {
+        const uint32_t quiet=now-stockSmoothBrake;
+        // Wait one final settle, rather than stop after every sweep.
+        if(quiet<uint32_t(OSMillisecondsToTicks(250))||
+           (movedSq>0.75f*0.75f&&quiet<uint32_t(OSMillisecondsToTicks(500))))return true;
+        if(error<=tolerance){completeStockAlignment(now,error);return true;}
+        stockSmoothPhase=3;stockSmoothStrength=0;
+        note("Slate: fine alignment",1.0f);
+        return false;
+    }
+    if(error+0.75f<stockSmoothBest) {
+        stockSmoothBest=error;stockSmoothProgress=now;
+    }
+    const float speed=std::sqrt(stockSmoothVx*stockSmoothVx+stockSmoothVy*stockSmoothVy);
+    const float closing=error>0?(dx*stockSmoothVx+dy*stockSmoothVy)/error:0;
+    const bool approaching=closing>0.005f&&closing>speed*0.60f;
+    // Allow a conservative 140 ms of coast in the approach direction;
+    // require directed live movement before predictive braking.
+    const float brakeDistance=approaching?smoothClamp(closing*140.0f,0.0f,160.0f):0.0f;
+    const uint32_t driving=now-stockSmoothStart;
+    const bool stalled=now-stockSmoothProgress>uint32_t(OSMillisecondsToTicks(400));
+    const bool diverged=error>stockSmoothInitial+smoothClamp(stockSmoothInitial*0.35f,12.0f,100.0f);
+    const bool closeUnobserved=stockSmoothInitial<=25.0f&&driving>=uint32_t(OSMillisecondsToTicks(100))&&
+                                 stockSmoothBest>=stockSmoothInitial-0.75f;
+    if(error<=tolerance||crossed||(approaching&&error<=tolerance+brakeDistance)||
+       stalled||diverged||closeUnobserved||driving>uint32_t(OSMillisecondsToTicks(2500))) {
+        stockSmoothPhase=2;stockSmoothBrake=now;stockSmoothStrength=0;
+        return true; // real neutral, let the stock camera decelerate
+    }
+    // Drive continuously across ordinary VPAD reads. Keep the v82 proven
+    // 0.90 magnitude until motion is observed, then gently taper toward
+    // 0.65 as the predicted remaining distance falls. Do not send tiny
+    // near-dead-zone values; the pulse fallback handles the last few units.
+    float desired=0.90f;
+    if(approaching&&driving>=uint32_t(OSMillisecondsToTicks(100))) {
+        const float remaining=error-tolerance-brakeDistance;
+        desired=0.65f+0.25f*smoothClamp(remaining/100.0f,0.0f,1.0f);
+    }
+    const float step=smoothClamp(float(elapsed)*0.0025f,0.025f,0.10f);
+    stockSmoothStrength+=smoothClamp(desired-stockSmoothStrength,-step,step);
+    if(stockPanState.load()==3&&error>0.0f) {
+        p.leftStick.x=dx/error*stockSmoothStrength;p.leftStick.y=dy/error*stockSmoothStrength;
+    }
+    return true;
 }
 static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     if(requestMinus||!stockPanState.load(std::memory_order_relaxed)||openMapGate.test_and_set())return;
@@ -2321,7 +2421,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     if(!holding) {
         if(stage==3)stockPanState=2;
         stockPanHoldTick=stockPanPulseTick=stockPanNeutralTick=0;
-        stockPanPulseMs=stockPanMisses=stockPanNoMotion=0;return;
+        stockPanPulseMs=stockPanMisses=stockPanNoMotion=0;stockSmoothPhase=0;stockSmoothStrength=0;return;
     }
     const auto aim=sampleStockAim(ui,stockPanTarget);
     if(!aim.valid) {
@@ -2334,12 +2434,14 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     if(stage==2) {
         stockPanState=3;stockPanHoldTick=now;stockPanPulseMs=stockPanNeutralTick=0;
         stockPanMisses=stockPanPulseCount=stockPanNoMotion=stockPanLastPulseMs=0;stockPanGain=0;
+        stockSmoothPhase=0;stockSmoothStrength=0;
         char msg[112];snprintf(msg,sizeof msg,"Slate: %s cursor distance %.1f",aim.source==1?"marker":"terrain",double(error));
         note(msg,2.0f);
     }
     if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(5000))) {
         stopStockPan("Slate: bounded pan finished; verify cursor");return;
     }
+    if(serviceSmoothApproach(p,now,dx,dy,error,tolerance))return;
     if(stockPanPulseMs) {
         if(!stockPanNeutralTick) {
             const auto elapsed=now-stockPanPulseTick;
@@ -2384,14 +2486,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             stopStockPan("Slate: cursor feedback stalled; manual control restored");return;
         }
     }
-    if(error<=tolerance) {
-        // Only a confirmed alignment can arm a single ordinary action.
-        // A release of TV+R is required before a different chord is accepted.
-        stockActionTick=now;stockActionEpoch=actionSelectionEpoch.load();
-        stockActionState=1;stockPanState=0;
-        char msg[112];snprintf(msg,sizeof msg,"Slate: cursor aligned (%.1f). Release TV+R; TV+A for action",double(error));
-        note(msg,3.0f);return;
-    }
+    if(error<=tolerance){completeStockAlignment(now,error);return;}
     if(stockPanPulseCount>=12){stopStockPan("Slate: bounded pan finished; verify cursor");return;}
     // Re-estimate duration from the actual relative cursor/marker response.
     // Start with >=100 ms at 0.90 (three or more ordinary reads observed
@@ -2583,11 +2678,12 @@ ON_APPLICATION_START() {
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
     stockPanNeutralTick=0;stockPanStickX=stockPanStickY=stockPanGain=0;
+    stockSmoothPhase=0;stockSmoothStrength=0;
     panTraceState=0;panTraceMessage=0;panTraceGate.clear();panTraceCount=panTraceRun=0;
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Native Map 83: native action after alignment; TV+ZR saves",3.0f);
+    note("Native Map 84: smooth native map approach; TV+ZR saves",3.0f);
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -2661,9 +2757,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(state==idle) {
             if(installDiagnostics()&&ensureWorker()) {
                 begin(0);
-                if(state==recording)note("Native Map 83: feature probe 10s - open map",3.0f);
-                else note("Native Map 83: probe unavailable - retry",3.0f);
-            } else note("Native Map 83: diagnostic unavailable",3.0f);
+                if(state==recording)note("Native Map 84: feature probe 10s - open map",3.0f);
+                else note("Native Map 84: probe unavailable - retry",3.0f);
+            } else note("Native Map 84: diagnostic unavailable",3.0f);
         } else if(state==recording&&liveRoute) {
             if(markerTrial.exchange(false)) {
                 clearIconTouch();note("Sheikah Slate U: markers OFF",2.0f);
