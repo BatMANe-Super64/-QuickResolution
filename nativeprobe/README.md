@@ -437,3 +437,7 @@ Preserve the hardware-confirmed 854x480 native target. Defer the replacement tar
 ## v0.0.106 — native confirmation state correction
 
 v104 direct travel succeeded manually again; AUTO_CONFIRM result=5 prompt=107324AC. The prompt guard was erroneously reading the screen vtable at +0x0C. The actual successful button trace reads its fourth screen word at +0xDC (confirmed value 10A3611C). Fix that offset, preserving all exact selected marker, native gate, input caller, manager and physical input safety checks. Emit and release the single authorized A on the same verified caller rather than also arming the older stock-action release. No repeated confirmation attempts. Result 9 indicates the final input sample could not be forwarded. The native confirmation may still briefly display. Keep the v105 854x480 cache-handoff path unchanged.
+
+## v0.0.107 — settled native confirmation pulse
+
+v106 reached AUTO_CONFIRM result=2 but manual A was still needed. Wait at least 650 ms from native confirmation and 200 ms from physical release. Forward one trigger with a bounded 100 ms hold across returned samples on the same verified reader, ending immediately if the matching native gate, prompt, selection, manager or neutral-input guard changes. No retries or eligibility bypass. Preserve the 854x480 native target and v105 cache reuse/fallback unchanged.
