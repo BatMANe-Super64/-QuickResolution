@@ -173,6 +173,8 @@ static uint32_t lastOpenMapTick=0;
 // Centering uses only the normal paused map's analog input, never a UI
 // event action or game/save write. Render observation is active only while
 // a selected target is pending; all steering state belongs to openMapGate.
+// Current WUT documents VPAD_BUTTON_REPEAT as bit 31; older CI headers omit the name.
+static constexpr uint32_t stockRepeatMask=0x80000000u;
 static std::atomic<unsigned> stockPanState{0}; // 0 idle, 1 wait/release, 2 ready, 3 steering
 static std::atomic<uint32_t> stockPanFrameTick{0};
 static ActionTarget stockPanTarget{};
@@ -2181,7 +2183,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     }
     // Any manual control, menu switch, touch, or exit cancels rather than
     // fighting the user. Never inject a stick into an unverified UI.
-    if((held&~(chord|VPAD_BUTTON_REPEAT))||std::fabs(p.leftStick.x)>0.15f||std::fabs(p.leftStick.y)>0.15f||
+    if((held&~(chord|stockRepeatMask))||std::fabs(p.leftStick.x)>0.15f||std::fabs(p.leftStick.y)>0.15f||
        std::fabs(p.rightStick.x)>0.15f||std::fabs(p.rightStick.y)>0.15f||
        p.tpNormal.touched||p.tpFiltered1.touched||p.tpFiltered2.touched) {
         stopStockPan();return;
@@ -2465,7 +2467,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         const uint32_t chord=VPAD_BUTTON_TV|VPAD_BUTTON_R;
         for(uint32_t i=1;i<numSamples;++i) {
             const auto& b=buffers[i];
-            if(((b.hold|b.trigger)&~(chord|VPAD_BUTTON_REPEAT))||
+            if(((b.hold|b.trigger)&~(chord|stockRepeatMask))||
                std::fabs(b.leftStick.x)>0.15f||std::fabs(b.leftStick.y)>0.15f||
                std::fabs(b.rightStick.x)>0.15f||std::fabs(b.rightStick.y)>0.15f||
                b.tpNormal.touched||b.tpFiltered1.touched||b.tpFiltered2.touched){manual=true;break;}
