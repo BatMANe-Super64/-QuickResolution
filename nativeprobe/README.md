@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.59
+# Native Map Probe v0.0.85
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -254,3 +254,21 @@ Hardware v82 was reported to reach the selected marker. Preserve that steering c
 ## v0.0.84 — smooth approach, predictive brake
 
 Hardware v83 successfully opened the native travel menu and completed confirmed fast travel; panning occurred in three distinct sweeps because the feedback controller deliberately stopped between pulses. Keep v83's entire action ticket, one-shot A edge, manual confirmation, and pulse controller as the recovery path. The first approach now forwards continuous ordinary analog input while measuring the cursor/marker relative vector. Start at the hardware-proven 0.90 magnitude and taper toward 0.65 only once movement is observed, using a filtered displacement estimate to predict a conservative 140 ms coast. Release into the game's normal damping once close enough, then check settled alignment. No timer-driven pauses during the main approach. If the cursor overshoots, stalls, diverges, or remains outside the six-unit tolerance after settling, use v83's proven bounded pulse feedback for fine correction. The overall five-second hold, safety checks and 15-second action ticket are unchanged. Trace SMOOTH phase, analog strength and relative velocity. The main continuous trajectory and brake distance are experimental until verified on hardware; earlier v83 remains the exact recovery artifact.
+
+
+## v0.0.85 — persistent selection and direct-travel research
+
+Hardware v84 still moved in noticeable steps. The desired UI is a persistent live GamePad selection while gameplay continues, followed by the game's actual travel request, not a forced full-map pan. This build deliberately does not claim that direct travel is implemented. It preserves v84's validated stock-map fallback (TV+R, release, hold TV+R, release, TV+A, ordinary A to confirm). No automatic menu opening or steering on touch.
+
+The existing marker hit-test now displays one persistent Aroma dynamic notice with a readable marker type, not the raw pane name. A fresh marker updates that handle; a terrain miss, ordinary A, stock menu cancel, invalidation, zoom reset or plugin/title exit finishes it. Travel-capable-looking categories show “Fast travel? (TV+R)” as a reference to the existing native-map fallback, not evidence that a specific destination is unlocked. Ordinary A in gameplay is not intercepted. Exact localized destination names require native marker record and text lookup, which are not validated yet.
+
+**One opt-in direct-travel capture:** Enable Slate (TV+Y), touch a known unlocked shrine or lab, press TV+R+ZR together (hold R and ZR before TV), then independently open the normal map with Minus and use the ordinary controls to confirm one fast-travel trip. After arrival press the same chord to save `native-map-travel.txt` at the SD root (within 60 seconds of arming). Do not use the automated pan for this capture. TV+L+R+ZR retains the earlier action-coordinate probe if needed. The notification should continue to display until the user confirms, cancels or selects elsewhere.
+
+Candidate native event dispatcher `0x031fb278` (one pointer, u32 return) and scene request `0x0338c5fc` (two SafeStrings, two u32 arguments) are identified in the Wii U v208 decompilation. Only install on explicit capture and after the title/version, original prologue and known relative call site verify. Each trampoline calls the original exactly once. Sample a bounded 64 rows of requests, guarded input edges and candidate SafeString fields for at most 60 seconds; no SD writes except explicit save. Never call either request on our own, write game/save data, or alter the native map's eligibility checks. The public map research explicitly documents that the real shrine travel gate remains unidentified. The actual request and its caller must be confirmed on Wii U before a live A-to-travel implementation.
+
+References:
+- [Native event request buffer and dispatch](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/UI/uiStraightLine13.cpp)
+- [Native ChangeScene dispatch](https://github.com/Producdevity/botw-wiiu-decomp/blob/1e0d1b1081d052ba998367a7e8c07dddded31c31/src/Game/Actor/Action/actionChangeScene.cpp)
+- [WiiXLaunch marker research (including the corrected shrine travel-gate assumption)](https://github.com/BladesawStudios/wiixlaunch-botw/blob/main/include/wiixlaunch/botw/game/map.hpp)
+
+No new map draw, texture copy, GPU readback, render path or pan algorithm change. Real hardware verification is required for the persistent notification and dispatch capture.
