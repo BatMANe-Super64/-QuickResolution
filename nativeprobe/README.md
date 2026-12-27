@@ -1,4 +1,4 @@
-# Native Map Probe v0.0.93
+# Native Map Probe v0.0.94
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -349,3 +349,12 @@ Test: TV+Y, tap a known unlocked shrine (prefer Dungeon039 or Dungeon119 if not 
 v92 scanned 9,315,260 instructions and confirmed the fixed-destination producer uses an update-form store at 0x02F53AB4 followed by a low-offset store at 0x02F53AB8. It calls 0x0305931C immediately after writing the destination fields. The preceding getters select fixed built-in strings, not dynamic shrine names; this is not a verified shrine setter. Verify the exact observed write/call signature as well as the known consumer, then trace direct callers of the possible finalizer and the fixed producer/wrapper. Include non-stack slot-address addi, stw, stwu and stmw references, flag nearby low-offset pairs and record bounded code windows and per-category scan coverage. No additional runtime hooks, game writes, candidate invocation, render operations or per-frame scanning.
 
 Test: enable Slate with TV+Y. Press TV+ZR to arm, release, then TV+ZR again to save. A stock-map trip is not required for this static investigation. Wait for the saved notification and upload native-map-travel.txt. The scan is restricted to the explicitly requested SD save on a verified title; the consumer signature is required, and the fixed-producer signature gates the caller search. Existing shrine selection and stock travel fallback are unchanged. Direct A travel and English shrine names remain outstanding.
+
+
+## v0.0.94 — observe dynamic destination getters
+
+v93 found three calls of 0x0305931C immediately following destination pointer stores. In the dynamic candidate at 0x02EDB8F4/0x02EDB8F8, native functions at 0x02E96B6C and 0x02E96CB8 return the two pointers. Their observed callers explicitly pass only the object in r3 and consume the r3 return. On explicit arm only, verify the full captured call/store sequence, exact branches, mapped function entries and conventional relocatable prologues before registering passive getter observers. Skip unsupported entries rather than guessing a trampoline. Each observer forwards the native call unchanged and logs a returned pointer/string and bounded receiver sample only for the exact observed caller. Compare the observed value and pointer to the native named warp. No direct travel, no extra GPU operations and no additional per-frame marker scanning.
+
+During SD save, record targeted code windows around the dynamic producer, both getter entries and the finalizer's verified tail branch (not a callable ABI assumption); scan for direct references to these and nearby conventional function-entry candidates. The previous broad field/root scan is superseded for this test. Observers may reject unfamiliar prologues; the static code is still recorded.
+
+Test: TV+Y, tap another unlocked shrine, TV+ZR to arm, then Minus and travel normally to the same shrine. Wait for the save notification or save with TV+ZR after arrival. Upload native-map-travel.txt. Relevant rows GETTER_CAPTURE, GETTER, DYNAMIC_PRODUCER, DYNAMIC_ENTRY_CANDIDATE, DYNAMIC_XREF_TOTAL, FINALIZER_TAIL. Do not invoke either getter directly or bypass eligibility.
