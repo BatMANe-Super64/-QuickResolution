@@ -457,3 +457,7 @@ The v109 hardware trace identifies shared GameSceneLayout receiver (not the dial
 ## v0.0.111 — hide native cancellation fade
 
 Retain the hardware-confirmed v110 dialog/capture suppression after a physical B cancellation only while the same native dialog and live-map mode remain active. End on dialog removal, mode change, new selection preparation or a two-second visual watchdog. Clear selection and pass physical B immediately, without adding any input delay or new GPU operations. Native full-map presentation remains unchanged. Preserve warp, zoom, native 854x480 and cache path.
+
+## v0.0.112 — native fast travel beyond shrines
+
+Exact non-shrine marker records can use the common native travel confirmation path if the game record carries the native 0x200 condition and is not one of the four special action classes (0x1c, 0x1d, 0x16, 0x1a) in the verified confirmation function. Revalidate the exact pool index, owner, vtable, reciprocal wrapper, type/class, native ID/key and current flags; call the original native confirmation routine and let its predicate and producer decide eligibility and destination. Do not synthesize coordinates, destinations, unlocks or inputs. Existing shrine checks, hidden confirmation and cancellation fade handling, zoom, resolution and cache path remain unchanged. Other travel categories require hardware confirmation.
