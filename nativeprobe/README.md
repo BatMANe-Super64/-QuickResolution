@@ -445,3 +445,7 @@ v106 reached AUTO_CONFIRM result=2 but manual A was still needed. Wait at least 
 ## v0.0.108 — selection prepares native confirmation
 
 Verified shrine touch queues native preparation after finger release. The real A and B inputs now confirm and cancel normally; remove the automatic confirmation pulse entirely. The native confirmation routine opens UI registry slot 0x3e. Suppress only an exact matching TV draw callback for this dialog while its selection remains pending. If the callback receiver is not the dialog object, preserve stock rendering and record at most 16 distinct receivers in the existing travel log. Keep the 854x480 target and cache handoff unchanged.
+
+## v0.0.109 — correct native confirmation screen lookup
+
+The v108 hardware trace shows the active dialog in verified AppMap UI manager slot 62 (slot 42 is the AppMap). Use that registry, not a separately translated global. Validate both slots before suppressing the exact matching TV draw. Preserve a bounded root-pane sample if the native dialog shares a layout callback. No warp, zoom, resolution or cache changes.
