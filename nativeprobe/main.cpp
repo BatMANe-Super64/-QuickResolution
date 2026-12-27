@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.107. Native confirmation settled input pulse.
+// Super64 Native Map Probe v0.0.108. Prepare native travel on selection; real A confirms.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -36,7 +36,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.107");
+WUPS_PLUGIN_VERSION("v0.0.108");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -241,17 +241,19 @@ struct DirectTrace {
     unsigned reason,id,epoch,thread,screen,receiver,wrapper,record,oldSelection,gateBefore,gateAfter,gateFinal,stateBefore,stateAfter;
 };
 static DirectTrace directTrace{}; // travelTraceGate
-// One physical A authorizes one matching native confirmation; never
-// synthesize an A for an unrelated menu, unverified selection, or stale ticket.
-struct AutoTravelTicket {
-    unsigned epoch,id,tick;uintptr_t screen,receiver,wrapper,record;
-    bool released;
-    uint32_t releaseTick,pressTick;
+// Selecting a verified shrine prepares the native dialog; only real game
+// input may confirm or cancel. Never synthesize A on this path.
+struct PromptTicket {
+    unsigned epoch,id;uintptr_t screen,receiver,wrapper,record;
 };
-static AutoTravelTicket autoTravel{};
-static std::atomic_flag autoTravelGate=ATOMIC_FLAG_INIT;
-static std::atomic<unsigned> autoTravelState{0},autoTravelResult{0}; // 1 pending, 2 holding
-static std::atomic<unsigned> autoTravelPrompt{0};
+static PromptTicket promptTicket{};
+static std::atomic_flag promptGate=ATOMIC_FLAG_INIT;
+static std::atomic<unsigned> promptState{0},promptId{0},prepareEpoch{0},promptEpoch{0};
+static std::atomic<uintptr_t> promptDialog{0};
+static std::atomic<unsigned> promptDrawSkipped{0},promptDrawAttempts{0};
+struct PromptDrawRow {unsigned caller,pass,w,h;uintptr_t user,dialog,first;};
+static PromptDrawRow promptDrawRows[16]{};
+static unsigned promptDrawCount=0; // promptGate
 static constexpr uintptr_t directUpdateSite=0x02f684d4u,directConfirmSite=0x02ee505cu;
 static std::atomic_flag openMapGate=ATOMIC_FLAG_INIT;
 static std::atomic<bool> stockMapRelease{false};
@@ -471,12 +473,12 @@ static void publishIconResult(unsigned status,const char* name=nullptr,unsigned 
 }
 static void clearIconTouch() {
     clearSelectionNotice();
-    ++actionSelectionEpoch;directRequestEpoch=0;stockPanState=0;stockActionState=0;stockPanFrameTick=0;
+    ++actionSelectionEpoch;prepareEpoch=0;directRequestEpoch=0;stockPanState=0;stockActionState=0;stockPanFrameTick=0;
     iconTouchRequest=0;iconPulsePane=0;iconPulseUntil=0;
 }
 static void requestIconTouch(unsigned x,unsigned y) {
     if(!markerTrial||x>=854||y>=480)return;
-    ++actionSelectionEpoch;directRequestEpoch=0;stockActionState=0;
+    ++actionSelectionEpoch;prepareEpoch=0;directRequestEpoch=0;stockActionState=0;
     // Replace the selection only after the new contact is resolved.
     iconPulsePane=0;iconPulseUntil=0;
     iconTouchTick=uint32_t(OSGetTime());
@@ -717,7 +719,7 @@ static void showSelectionNotice(const char* name,const ShrineIdentity* shrine=nu
     struct Unlock {~Unlock(){selectionNoticeGate.clear();}} unlock;
     char msg[96];
     if(shrine&&shrine->valid)
-        snprintf(msg,sizeof msg,directHookActive.load()?"Shrine %03u - A: Travel / TV+R":"Shrine %03u - Fast travel? (TV+R)",shrine->id);
+        snprintf(msg,sizeof msg,directHookActive.load()?(promptState.load()?"Shrine %03u - A: Travel / B: Cancel":"Shrine %03u - Preparing travel"):"Shrine %03u - Fast travel? (TV+R)",shrine->id);
     else snprintf(msg,sizeof msg,travelMarkerKind(name)?"%s - Fast travel? (TV+R)":"Selected: %s",nativeLabel&&nativeLabel[0]?nativeLabel:selectionLabel(name));
     if(selectionNoticeActive) {
         if(NotificationModule_UpdateDynamicNotificationText(selectionNotice,msg)==NOTIFICATION_MODULE_RESULT_SUCCESS)return;
@@ -1016,15 +1018,15 @@ static void routeSlateTouch(VPADStatus* data,uint32_t count) {
     const bool owns=slate&&touchZoomEnabled&&last&&
         uint32_t(OSGetTime())-last<uint32_t(OSMillisecondsToTicks(150));
     if(touchGate.test_and_set()) {
-        if(owns||touchDrain)clearTouchSamples(data,count);
+        if(owns||touchDrain||promptState.load())clearTouchSamples(data,count);
         return;
     }
     const auto raw=data[0].tpNormal;
     const bool down=raw.touched||data[0].tpFiltered1.touched||data[0].tpFiltered2.touched;
-    const bool consume=owns||touchDrain;
+    const bool consume=owns||touchDrain||promptState.load();
     // Drain an already owned contact through release, but permit subsequent
     // contacts once the game has replaced the live Slate with its own screen.
-    if(owns&&!touchDown&&raw.touched&&raw.validity==VPAD_VALID) {
+    if(owns&&!promptState.load()&&!directRequestEpoch.load()&&!touchDown&&raw.touched&&raw.validity==VPAD_VALID) {
         {
             VPADTouchData position{};
             VPADGetTPCalibratedPointEx(VPAD_CHAN_0,VPAD_TP_854X480,&position,&raw);
@@ -3221,7 +3223,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.107 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.108 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3305,7 +3307,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.107\n");
+    fprintf(f,"END NativeMapProbe v0.0.108\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3314,7 +3316,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.107 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.108 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3330,13 +3332,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.107\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.108\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.107 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.108 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3347,7 +3349,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.107\n");
+    fprintf(out,"END NativeMapActions v0.0.108\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3358,7 +3360,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.107 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.108 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3377,7 +3379,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.107\n");
+    fprintf(f,"END NativeMapPan v0.0.108\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3548,7 +3550,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.107 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.108 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3582,7 +3584,14 @@ static bool writeTravelTrace() {
     fprintf(f,"DIRECT_TRAVEL hook=%u reason=%u id=%u epoch=%u thread=%08X screen=%08X receiver=%08X wrapper=%08X record=%08X old=%08X gateBefore=%08X gateAfter=%08X gateFinal=%08X stateBefore=%u stateAfter=%u\n",
         unsigned(directHookActive.load()),d.reason,d.id,d.epoch,d.thread,d.screen,d.receiver,d.wrapper,d.record,d.oldSelection,d.gateBefore,d.gateAfter,d.gateFinal,d.stateBefore,d.stateAfter);
     fprintf(f,"DIRECT_CALLBACK count=%u caller=%08X\n",directCallbackCount.load(),directCallbackCaller.load());
-    fprintf(f,"AUTO_CONFIRM result=%u prompt=%08X state=%u\n",autoTravelResult.load(),autoTravelPrompt.load(),autoTravelState.load());
+    fprintf(f,"NATIVE_PROMPT state=%u id=%u dialog=%08X suppressed=%u\n",promptState.load(),promptId.load(),unsigned(promptDialog.load()),promptDrawSkipped.load());
+    if(!promptGate.test_and_set()){
+        for(unsigned i=0;i<promptDrawCount;++i){
+            const auto& r=promptDrawRows[i];
+            fprintf(f," PROMPT_DRAW user=%08X dialog=%08X first=%08X caller=%08X pass=%u target=%ux%u\n",unsigned(r.user),unsigned(r.dialog),unsigned(r.first),r.caller,r.pass,r.w,r.h);
+        }
+        promptGate.clear();
+    }
     for(unsigned i=0;i<pendingCount;++i) {
         const auto& row=pendingStates[i];
         fprintf(f,"PENDING t=%u kind=%u thread=%08X mgr=%08X mask=%03X",row.ms,row.kind,row.thread,unsigned(row.manager),row.mask);
@@ -3691,14 +3700,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.107\n");
+    fprintf(f,"END NativeMapTravel v0.0.108\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.107 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.108 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -4110,7 +4119,7 @@ static bool requestStockAction(const VPADStatus* b,unsigned count) {
     note("Slate: native map action; use the game's own menu to confirm or cancel",3.0f);
     return true;
 }
-// A single physical edge queues a ticket; only the native map-update
+// A verified touch selection queues a ticket; only the native map-update
 // thread may consume it. Do not emulate Minus or write request/eligibility state.
 static void recordDirectOutcome(unsigned reason,unsigned epoch,unsigned id,bool notifyUser) {
     if(!travelTraceGate.test_and_set()) {
@@ -4123,12 +4132,11 @@ static void recordDirectOutcome(unsigned reason,unsigned epoch,unsigned id,bool 
     if(notifyUser)directMessage=reason;
 }
 static bool queueDirectTravel(const VPADStatus* buffers,unsigned count) {
-    if(!directHookActive.load()||directRequestEpoch.load()||stockActionDrain.load()||!selectionNoticeActive||selectionInStock||!count||actionProbeGate.test_and_set())return false;
+    if(!prepareEpoch.load()||!directHookActive.load()||promptState.load()||directRequestEpoch.load()||stockActionDrain.load()||!selectionNoticeActive||selectionInStock||!count||actionProbeGate.test_and_set())return false;
     const auto target=actionTarget;actionProbeGate.clear();
-    if(!target.valid||!target.shrine.valid||target.epoch!=actionSelectionEpoch.load())return false;
-    if(!stockActionNeutral(buffers,count,VPAD_BUTTON_A,true)) {
-        recordDirectOutcome(12,target.epoch,target.shrine.id,true);return false;
-    }
+    if(!target.valid||!target.shrine.valid||target.epoch!=actionSelectionEpoch.load()||target.epoch!=prepareEpoch.load())return false;
+    // Prepare only after the selecting finger and any buttons are released.
+    if(!stockActionNeutral(buffers,count,0,true))return false;
     const auto ui=inspectUI();
     if(!freshZoomMap(ui)||ui.mapManager!=target.mapManager||ui.map.ptr!=target.mapPane) {
         recordDirectOutcome(13,target.epoch,target.shrine.id,true);return false;
@@ -4136,13 +4144,21 @@ static bool queueDirectTravel(const VPADStatus* buffers,unsigned count) {
     directCallbackCount=directCallbackCaller=0;
     recordDirectOutcome(15,target.epoch,target.shrine.id,false);
     directRequestTick=uint32_t(OSGetTime());
-    directRequestEpoch=target.epoch;stockActionDrain=true;
+    prepareEpoch=0;directRequestEpoch=target.epoch;
     return true;
 }
 static bool directSignature(uintptr_t link,const uint32_t* expected,unsigned n,bool patched=false) {
     const auto at=translateText(link);if(!at)return false;
     for(unsigned i=patched?1u:0u;i<n;++i){uint32_t w=0;if(!readWord(at+4*i,w)||w!=expected[i])return false;}
     return true;
+}
+// Confirm routine opens the object at native registry index 0x3e.
+static uintptr_t lookupPromptDialog() {
+    const auto global=translateData(0x10980850u),reg=global?readPtr(global):0;
+    uint32_t n=0;
+    if(!reg||!readWord(reg+0x14,n)||n<=0x3e||n>256)return 0;
+    const auto array=readPtr(reg+0x18);
+    return array?readPtr(array+0x3e*4):0;
 }
 static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
     const unsigned epoch=directRequestEpoch.load(std::memory_order_relaxed);
@@ -4166,10 +4182,10 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         static constexpr uint32_t confirm[]={0x9421FF68u,0xBF610084u,0x7C0802A6u,0x7C7E1B78u,0x9001009Cu,0x3F801098u,0x84DC0850u,0x81260014u};
         static constexpr uint32_t getter[]={0x818302A8u,0x2C0C0000u,0x4082000Cu,0x38600000u,0x4E800020u,0x806C0008u,0x4E800020u};
         static constexpr uint32_t producer[]={0x9421FFD8u,0xBF610014u,0x7C0802A6u,0x9001002Cu,0x7C7D1B78u,0x3D201098u,0x81290850u,0x81490014u};
-        const uint32_t callGetter[]={0x4BFF6579u},gateStore[]={0x98FE0230u};
+        const uint32_t callGetter[]={0x4BFF6579u},gateStore[]={0x98FE0230u},openDialog[]={0x3860003Eu,0x38800000u,0x4819B729u};
         if(!directSignature(directConfirmSite,confirm,8)||!directSignature(0x02edb66cu,getter,7)||
            !directSignature(0x02ee50f4u,callGetter,1)||!directSignature(0x02ee539cu,gateStore,1)||
-           !directSignature(0x02ee53c0u,gateStore,1)||
+           !directSignature(0x02ee53c0u,gateStore,1)||!directSignature(0x02ee52e4u,openDialog,3)||
            !directSignature(producerSite,producer,8,producerActive&&producerGuard.reason==8))return 4;
         // Revalidate actual pool slot, record type/ID, exact native name and
         // reciprocal selected-wrapper link. No invented unlock or mode bits.
@@ -4204,11 +4220,9 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         using NativeAction=void(*)(uintptr_t);
         reinterpret_cast<NativeAction>(translateText(directConfirmSite))(self);
         if(!readWord(self+0x230u,d.gateAfter))return 9;
-        // The game itself must set its eligibility/confirmation gate.
-        // Invoke the proven producer once only if native confirmation accepted.
-        // The producer independently performs the game's native checks.
-        if((d.gateAfter>>24)&&readPtr(self+0x2a8u)==wrapper)
-            reinterpret_cast<NativeAction>(translateText(producerSite))(self);
+        // Prepare the native dialog only. The game's regular producer
+        // owns confirmation, cancellation and eventual request dispatch.
+        // Never manually call the producer in response to touch alone.
         if(!readWord(self+0x230u,d.gateFinal)||!readWord(mgr+0x40808u,d.stateAfter))return 9;
         // Only undo our own temporary selection if the native gate is
         // clear and the native manager has not accepted a request. Never
@@ -4218,54 +4232,57 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         return (d.gateFinal>>24)?10:9;
     };
     d.reason=attempt();
-    if(d.reason==10&&d.gateFinal==0x01000000u&&d.stateAfter==0&&d.receiver&&d.record&&d.wrapper&&!autoTravelGate.test_and_set()) {
-        autoTravel={epoch,d.id,uint32_t(OSGetTime()),d.screen,d.receiver,d.wrapper,d.record,false,0,0};
-        autoTravelPrompt=0;autoTravelResult=1;autoTravelState=1;autoTravelGate.clear();
+    if(d.reason==10&&d.gateFinal==0x01000000u&&d.stateAfter==0&&d.receiver&&d.record&&d.wrapper&&!promptGate.test_and_set()) {
+        promptTicket={epoch,d.id,d.screen,d.receiver,d.wrapper,d.record};
+        promptId=d.id;promptEpoch=epoch;promptDialog=lookupPromptDialog();
+        promptDrawSkipped=0;promptDrawAttempts=0;promptDrawCount=0;
+        promptState=1;promptGate.clear();
     }
     if(!travelTraceGate.test_and_set()){const auto ts=travelTraceState.load();if(ts==0||ts==1||ts==4)directTrace=d;travelTraceGate.clear();}
     directMessage=d.reason;
 }
-static unsigned serviceAutoTravel(const VPADStatus* b,unsigned count,uintptr_t caller) {
-    if(!autoTravelState.load(std::memory_order_relaxed)||warpLink(caller)!=0x030D9F4Cu||!b||!count||autoTravelGate.test_and_set())return 0;
-    struct Unlock {~Unlock(){autoTravelGate.clear();}} unlock;
-    const auto phase=autoTravelState.load();
-    if(phase!=1&&phase!=2)return 0;
-    auto& t=autoTravel;
-    const uint32_t now=uint32_t(OSGetTime());
-    auto cancel=[&](unsigned reason){
-        autoTravelState=0;
-        if(phase==2)return 2u; // release our pulse if native state or input changes
-        autoTravelResult=reason;return 0u;
-    };
-    const uint32_t age=now-t.tick;
-    if(!enabled||!liveRoute||!markerTrial||t.epoch!=actionSelectionEpoch.load())return cancel(3);
-    if(age>uint32_t(OSMillisecondsToTicks(2200)))return cancel(4);
-    if(!stockActionNeutral(b,count,VPAD_BUTTON_A,true))return cancel(5);
-    bool physicalA=false;for(unsigned i=0;i<count;++i)if((b[i].hold|b[i].trigger)&VPAD_BUTTON_A)physicalA=true;
-    if(physicalA){if(t.released)return cancel(5);return 0;} // manual second A wins
-    if(!t.released){t.released=true;t.releaseTick=now;}
-    if(phase==2&&now-t.pressTick>=uint32_t(OSMillisecondsToTicks(100)))return cancel(0);
-    if(phase==1&&(stockActionDrain.load()||age<uint32_t(OSMillisecondsToTicks(650))||
-                 now-t.releaseTick<uint32_t(OSMillisecondsToTicks(200))))return 0;
+static void servicePendingTravel(uintptr_t caller) {
+    if(!promptState.load(std::memory_order_relaxed)||warpLink(caller)!=0x030D9F4Cu||promptGate.test_and_set())return;
+    struct Unlock {~Unlock(){promptGate.clear();}} unlock;
+    const auto& t=promptTicket;
     const auto ui=inspectUI();
-    if(!ui.modeOK||ui.mapMode!=0||ui.screen!=t.screen||readMapReceiver(t.screen)!=t.receiver)return cancel(6);
-    uint32_t gate=0,stateWord=0,flags=0,id=0;
-    if(!readWord(t.receiver+0x230u,gate)||gate!=0x01000000u||readPtr(t.receiver+0x2a8u)!=t.wrapper||
-       readPtr(t.wrapper+8)!=t.record||!readWord(t.record+0x54u,id)||id!=t.id||
-       !readWord(t.record+0x2cu,flags)||!(flags&0x00200000u))return cancel(7);
+    uint32_t gate=0,id=0,stage=0,mp=0,sp=0;
     const auto root=translateData(travelStateGlobal),mgr=root?readPtr(root):0;
-    uint32_t mode=0,mp=0,sp=0;
-    if(!mgr||!readWord(mgr+0x40808u,stateWord)||!readWord(mgr+0x40800u,mode)||
-       !readWord(mgr+0x40c70u,mp)||!readWord(mgr+0x40c74u,sp)||stateWord||mode||mp||sp)return cancel(8);
-    // The v103 trace of the actual second A saw this native screen state,
-    // at screen+0xDC (captureTravel offsets[3]), not the vtable at +0x0C.
-    // Wait for the verified state rather than sending an A into another menu.
-    const auto prompt=readPtr(t.screen+0xdcu);
-    autoTravelPrompt=unsigned(prompt);
-    const auto promptRelocated=translateData(0x10A3611Cu);
-    if(prompt!=0x10A3611Cu&&(!promptRelocated||prompt!=promptRelocated))return phase==2?cancel(6):0;
-    if(phase==2)return 3; // hold only; never repeat the trigger
-    t.pressTick=now;autoTravelResult=2;autoTravelState=2;return 1;
+    // Stop hiding as soon as the native prompt has closed or its exact
+    // destination ceases to match. A and B are passed through unchanged.
+    if(!enabled||!liveRoute||!markerTrial||t.epoch!=actionSelectionEpoch.load()||
+       !ui.modeOK||ui.mapMode!=0||ui.screen!=t.screen||
+       !readWord(t.receiver+0x230u,gate)||gate!=0x01000000u||
+       readPtr(t.receiver+0x2a8u)!=t.wrapper||readPtr(t.wrapper+8)!=t.record||
+       !readWord(t.record+0x54u,id)||id!=t.id||
+       !mgr||!readWord(mgr+0x40808u,stage)||!readWord(mgr+0x40c70u,mp)||
+       !readWord(mgr+0x40c74u,sp)||stage||mp||sp) {
+        promptState=0;clearIconTouch();return;
+    }
+    promptDialog=lookupPromptDialog();
+}
+// Skip only draw step 1 of the exact native dialog object, never its
+// update/input callback, another screen, or the live map. If the callback
+// uses a different receiver ABI, leave the stock dialog visible and capture
+// a bounded set of draw receiver identities for the next hardware trace.
+static bool hidePendingPrompt(void* userPtr,const int* step,uintptr_t caller) {
+    if(!enabled||!liveRoute||!markerTrial||!promptState.load(std::memory_order_relaxed)||promptEpoch.load()!=actionSelectionEpoch.load())return false;
+    const auto dlg=promptDialog.load(),user=reinterpret_cast<uintptr_t>(userPtr);
+    const auto ptr=reinterpret_cast<uintptr_t>(step);
+    if(!dlg||!user||!dataPtr(ptr))return false;
+    const bool match=user==dlg;
+    if(!match&&promptDrawAttempts.load(std::memory_order_relaxed)>=24)return false;
+    uint32_t drawStep=0,pass=0;
+    if(!readWord(ptr,drawStep)||drawStep!=1||!readWord(ptr+20,pass)||(pass!=8&&pass!=9))return false;
+    uintptr_t rb=0,color=0;const auto target=layoutTarget(ptr,drawStep,rb,color);
+    if(!target.image||target.w<1000||isPadSize(target))return false;
+    if(match&&lookupPromptDialog()==dlg){++promptDrawSkipped;return true;}
+    if(!match&&promptDrawAttempts.fetch_add(1)<24&&!promptGate.test_and_set()){
+        bool seen=false;for(unsigned i=0;i<promptDrawCount;++i)if(promptDrawRows[i].user==user&&promptDrawRows[i].pass==pass)seen=true;
+        if(!seen&&promptDrawCount<16)promptDrawRows[promptDrawCount++]={warpLink(caller),pass,target.w,target.h,user,dlg,readPtr(user)};
+        promptGate.clear();
+    }
+    return false;
 }
 static void drainStockActionA(VPADStatus* buffers,unsigned numSamples) {
     if(!stockActionDrain.load())return;
@@ -4433,7 +4450,7 @@ static void remove() {
     if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;controlDrawHookTried=false;}
 }
 static void finish() {
-    travelTraceState=0;resolutionState=0;autoTravelState=0;hdRequested=false;hdReadySource=0;
+    travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;hdRequested=false;hdReadySource=0;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
@@ -4467,7 +4484,7 @@ ON_APPLICATION_START() {
     actionProbeState=0;actionProbeMessage=0;actionProbeGate.clear();actionSampleCount=0;
     actionSelectionEpoch=1;actionTarget={};lastOpenMapTick=0;openMapGate.clear();stockMapRelease=false;
     stockActionState=0;stockActionDrain=false;stockActionRelease=false;stockActionTick=stockActionEpoch=0;
-    autoTravelState=0;autoTravelResult=0;autoTravelPrompt=0;autoTravelGate.clear();autoTravel={};
+    promptState=0;promptId=0;prepareEpoch=0;promptEpoch=0;promptDialog=0;promptDrawSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptGate.clear();promptTicket={};
     directHookActive=false;directHookTried=false;directRequestEpoch=directRequestTick=directMessage=0;directCallbackCount=directCallbackCaller=0;directTrace={};
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
@@ -4612,6 +4629,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             // a busy action-target lock cannot turn a verified ID into "Shrine".
             ShrineIdentity exact{};exact.valid=selection.shrineValid;exact.id=selection.shrineId;
             showSelectionNotice(selection.name,exact.valid?&exact:nullptr,selection.nativeLabel);
+            if(exact.valid&&directHookActive.load())prepareEpoch=selection.epoch;
         }
         else {
             clearSelectionNotice();
@@ -4629,7 +4647,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
-    const unsigned autoAction=serviceAutoTravel(buffers,numSamples,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    servicePendingTravel(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     const uint32_t travelConsumed=serviceTravelShortcut(buffers,numSamples)|serviceResolutionChord(held);
     if(travelTraceState.load(std::memory_order_relaxed)==1) {
         uint32_t edges=0;
@@ -4644,7 +4662,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const unsigned dm=directMessage.exchange(0);
     if(dm) {
         char msg[96];snprintf(msg,sizeof msg,dm==11?"Slate: native fast travel requested":dm==10?"Slate: native confirmation pending":"Slate: direct travel refused (guard %u); use TV+R",dm);
-        note(msg,3.0f);if(dm==10&&autoTravelState.load()==1){clearSelectionNotice();iconPulsePane=0;iconPulseUntil=0;}else clearIconTouch();
+        if(dm==10&&promptState.load()){
+            ShrineIdentity exact{};exact.valid=1;exact.id=promptId.load();showSelectionNotice("",&exact);
+        }else {note(msg,3.0f);clearIconTouch();}
     }
     if(directRequestEpoch.load()&&uint32_t(OSGetTime())-directRequestTick.load()>uint32_t(OSMillisecondsToTicks(700))) {
         const unsigned expired=directRequestEpoch.exchange(0);if(expired){
@@ -4652,8 +4672,8 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             note("Slate: native update not reached; use TV+R",3.0f);clearIconTouch();
         }
     }
-    const bool queuedDirect=directRequestEpoch.load()!=0||(!tv&&(p.trigger&VPAD_BUTTON_A)&&queueDirectTravel(buffers,numSamples));
-    if(selectionNoticeActive&&!tv&&((!queuedDirect&&(p.trigger&VPAD_BUTTON_A))||
+    const bool queuedDirect=directRequestEpoch.load()!=0||(!tv&&prepareEpoch.load()&&queueDirectTravel(buffers,numSamples));
+    if(selectionNoticeActive&&!promptState.load()&&!tv&&((!queuedDirect&&(p.trigger&VPAD_BUTTON_A))||
        (p.trigger&(VPAD_BUTTON_B|VPAD_BUTTON_MINUS|VPAD_BUTTON_PLUS))))clearIconTouch();
     if(selectionInStock&&!stockPanState.load()&&!stockActionState.load()) {
         const auto ui=inspectUI();
@@ -4784,32 +4804,12 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     // Exactly one ordinary A press after explicit TV+A, followed by one
     // release. Any native confirmation remains entirely manual.
     forwardStockActionA(buffers,numSamples,requestA,releaseA,requestMinus,sentA,sentReleaseA);
-    // The automatic ticket owns its release on the same verified input
-    // caller; do not also arm the stock-action release on another reader.
-    if((autoAction==1||autoAction==3)&&!requestMinus&&!requestA&&!((buffers[0].hold|buffers[0].trigger)&~stockRepeatMask)) {
-        for(unsigned i=0;i<numSamples;++i){
-            buffers[i].hold|=VPAD_BUTTON_A;
-            buffers[i].release&=~VPAD_BUTTON_A;
-        }
-        if(autoAction==1){
-            buffers[0].trigger|=VPAD_BUTTON_A;sentA=true;
-            note("Slate: native confirmation sent",2.0f);
-        }
-    } else if(autoAction==1||autoAction==3) {
-        autoTravelState=0;autoTravelResult=9;
-        if(autoAction==3&&!(buffers[0].hold&VPAD_BUTTON_A))buffers[0].release|=VPAD_BUTTON_A;
-        clearIconTouch();
-    } else if(autoAction==2) {
-        if(!((buffers[0].hold|buffers[0].trigger)&VPAD_BUTTON_A)){
-            buffers[0].release|=VPAD_BUTTON_A;sentReleaseA=true;
-        }
-        clearIconTouch();
-    }
     if(traceNow)capturePanTrace(rawFirst,rawLast,panInput(buffers[0]),panInput(buffers[numSamples-1]),
         numSamples,stageBefore,requestMinus,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),sentA,sentReleaseA);
     return result;
 }
 DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
+    if(native::hidePendingPrompt(userPtr,step,reinterpret_cast<uintptr_t>(__builtin_return_address(0))))return;
     native::LayoutToken token{};
     if(native::enabled&&native::state==native::recording)token=native::enterLayout(step);
     if(token.probeDrc)++native::drcInterest;

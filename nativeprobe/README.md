@@ -441,3 +441,7 @@ v104 direct travel succeeded manually again; AUTO_CONFIRM result=5 prompt=107324
 ## v0.0.107 — settled native confirmation pulse
 
 v106 reached AUTO_CONFIRM result=2 but manual A was still needed. Wait at least 650 ms from native confirmation and 200 ms from physical release. Forward one trigger with a bounded 100 ms hold across returned samples on the same verified reader, ending immediately if the matching native gate, prompt, selection, manager or neutral-input guard changes. No retries or eligibility bypass. Preserve the 854x480 native target and v105 cache reuse/fallback unchanged.
+
+## v0.0.108 — selection prepares native confirmation
+
+Verified shrine touch queues native preparation after finger release. The real A and B inputs now confirm and cancel normally; remove the automatic confirmation pulse entirely. The native confirmation routine opens UI registry slot 0x3e. Suppress only an exact matching TV draw callback for this dialog while its selection remains pending. If the callback receiver is not the dialog object, preserve stock rendering and record at most 16 distinct receivers in the existing travel log. Keep the 854x480 target and cache handoff unchanged.
