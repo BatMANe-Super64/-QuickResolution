@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.137. Step out once from initial automatic zoom.
+// Super64 Native Map Probe v0.0.138. Relative initial zoom and persistent manual level.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -43,7 +43,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.137");
+WUPS_PLUGIN_VERSION("v0.0.138");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -64,7 +64,9 @@ static std::atomic<uint32_t> latched{0};
 // Zoom is entirely event-driven. No polling, draw hook, or new startup allocation.
 static std::atomic_flag zoomGate=ATOMIC_FLAG_INIT;
 static std::atomic<uintptr_t> zoomManager{0};
-static std::atomic<int> zoomExpected{-1};
+static std::atomic<int> zoomExpected{-1},savedZoom{-1};
+static std::atomic<bool> zoomRestorePending{false};
+static std::atomic_flag zoomStorageGate=ATOMIC_FLAG_INIT;
 static constexpr uintptr_t zoomActionSite=0x02136C20u,zoomSetterSite=0x02E17504u;
 static constexpr uintptr_t zoomGetterSite=0x0320FADCu,gdtManagerGlobal=0x1046D5B0u,safeStringVtable=0x10263910u;
 static constexpr char zoomFlagName[]="App_Map_ForceSetScaleLevelWhenMiniMap";
@@ -1003,6 +1005,59 @@ static bool freshZoomMap(const UI& ui) {
     routeSourceLock.clear();
     return fresh;
 }
+static bool sampleActionVector(uintptr_t at,float* out,unsigned count);
+// v76 hardware measured the native level widths, from widest to closest.
+// Choose the adjacent level on the requested side of the actual view,
+// not the forced-scale flag (-1 merely means the game chooses the scale).
+static bool relativeAutoZoom(const UI& ui,int direction,int& wanted) {
+    float b[4]{};
+    if(!ui.mapManager||!sampleActionVector(ui.mapManager+0x4d4,b,4))return false;
+    const float w=b[2]-b[0],h=b[3]-b[1];
+    static constexpr float widths[]={16444.444f,7400.0f,2642.857f,740.0f};
+    if(w<widths[3]*0.9f||w>widths[0]*1.1f||h<=0||
+       std::fabs(w/h-740.0f/460.0f)>0.02f)return false;
+    // Ignore tiny numerical deviations from a settled level.
+    if(direction<0){
+        wanted=0;
+        for(int i=3;i>=0;--i)if(widths[i]>w*1.02f){wanted=i;break;}
+    }else{
+        wanted=3;
+        for(int i=0;i<4;++i)if(widths[i]<w*0.98f){wanted=i;break;}
+    }
+    return true;
+}
+static void rememberZoom(int level) {
+    zoomRestorePending=false;
+    if(savedZoom.load()==level)return;
+    savedZoom=level;
+    // Write only on an explicit changed preference, never on a draw or
+    // when turning Slate off. Encode AUTO as 0, levels 0..3 as 1..4.
+    if(!zoomStorageGate.test_and_set()){
+        if(WUPSStorageAPI_StoreU32(nullptr,"mapZoom",uint32_t(level+1))==WUPS_STORAGE_ERROR_SUCCESS)
+            WUPSStorageAPI_SaveStorage(false);
+        zoomStorageGate.clear();
+    }
+}
+static void restoreSavedZoom() {
+    if(!zoomRestorePending.load()||!liveRoute||state!=recording||
+       promptState.load()||loadingMirrorState.load())return;
+    const auto now=uint32_t(OSGetTime()),last=touchMapTick.load();
+    if(!last||now-last>uint32_t(OSMillisecondsToTicks(120)))return;
+    if(zoomGate.test_and_set())return;
+    struct Unlock { ~Unlock(){zoomGate.clear();} } unlock;
+    const auto ui=inspectUI();
+    if(!freshZoomMap(ui))return;
+    if(!zoomRestorePending.exchange(false))return;
+    const int wanted=savedZoom.load();
+    if(wanted<0||wanted>3)return;
+    uintptr_t manager=0;int current=-99;
+    const auto setter=verifyZoomSetter();
+    // Respect any native mission override. Do not retry or force it.
+    if(!setter||!readZoomLevel(ui,manager,current)||current!=-1)return;
+    using SetScale=void(*)(int,uint32_t);
+    reinterpret_cast<SetScale>(setter)(wanted,0);
+    zoomManager=manager;zoomExpected=wanted;
+}
 static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=false) {
     // direction +1/-1 steps the game's documented level values; 0 restores
     // automatic scale only if this plugin owns the current non-default value.
@@ -1014,7 +1069,7 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
         return false;
     }
     if(!direction&&!zoomManager) {
-        if(!quiet)note("Native zoom: no plugin override owned",2.0f);
+        if(!quiet){rememberZoom(-1);note("Native zoom: no plugin override owned",2.0f);}
         return true;
     }
     const uintptr_t setter=verifyZoomSetter();
@@ -1033,14 +1088,17 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     }
     int wanted=-1;
     if(touchStep&&direction) {
-        // Initial AUTO normally presents the close gameplay map (level 3).
-        // Step down once on minus instead of jumping to the widest level.
-        // Plus still selects the closest level; TV+A restores native AUTO.
-        wanted=current==-1?(direction<0?2:3):current+direction;
+        if(current==-1){
+            if(!relativeAutoZoom(ui,direction,wanted)){
+                if(!quiet)note("Native zoom: live scale unavailable; retry",2.0f);
+                return false;
+            }
+        }else wanted=current+direction;
         if(wanted<0)wanted=0;if(wanted>3)wanted=3;
     } else if(direction>0)wanted=current<3?current+1:3;
     else if(direction<0)wanted=current==-1?3:current-1;
     if(wanted==current) {
+        if(!quiet)rememberZoom(wanted);
         if(!quiet) {
             char msg[64];
             if(wanted==-1)snprintf(msg,sizeof msg,"Native zoom: automatic");
@@ -1054,6 +1112,7 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     using SetScale=void(*)(int,uint32_t);
     reinterpret_cast<SetScale>(setter)(wanted,0);
     zoomManager=wanted==-1?0:manager;zoomExpected=wanted;
+    if(!quiet)rememberZoom(wanted);
     if(!quiet) {
         int observed=-99;uintptr_t observedMgr=0;
         const bool confirmed=readZoomLevel(ui,observedMgr,observed)&&observedMgr==manager&&observed==wanted;
@@ -3620,7 +3679,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.137 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.138 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3704,7 +3763,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.137\n");
+    fprintf(f,"END NativeMapProbe v0.0.138\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3713,7 +3772,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.137 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.138 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3729,13 +3788,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.137\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.138\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.137 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.138 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3746,7 +3805,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.137\n");
+    fprintf(out,"END NativeMapActions v0.0.138\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3757,7 +3816,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.137 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.138 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3776,7 +3835,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.137\n");
+    fprintf(f,"END NativeMapPan v0.0.138\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3947,7 +4006,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.137 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.138 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -4106,14 +4165,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.137\n");
+    fprintf(f,"END NativeMapTravel v0.0.138\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.137 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.138 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -5025,11 +5084,13 @@ static void activateSlate(bool manual) {
                 // Default to the fixed 480x270 native target at every zoom level.
                 const bool hdDefault=markers&&installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu;
                 if(hdDefault){hdCachePrevious=0;hdRequested=true;}
+                zoomRestorePending=savedZoom.load()>=0;
                 activationNotice=true;
             } else if(manual)note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
  }
 static void deactivateSlate() {
     if(state!=recording||!liveRoute)return;
+            zoomRestorePending=false;
             // Restore auto only if we still own a native level, before
             // shutting off the live route. The flag itself is non-save.
             if(zoomManager&&!nativeZoomCommand(0,true))
@@ -5117,6 +5178,8 @@ static void finish() {
 INITIALIZE_PLUGIN() {
     uint32_t value=0;
     native::configuredSlate=WUPSStorageAPI_GetU32(nullptr,"enabled",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value==1;
+    value=0;
+    native::savedZoom=WUPSStorageAPI_GetU32(nullptr,"mapZoom",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value<=4?int(value)-1:-1;
     WUPSConfigAPIOptionsV1 options={.name="Sheikah Slate U"};
     (void)WUPSConfigAPI_Init(options,native::slateConfigOpen,native::slateConfigClose);
 }
@@ -5136,7 +5199,7 @@ ON_APPLICATION_START() {
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
     hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
-    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
+    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomRestorePending=false;zoomGate.clear();zoomStorageGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
     loadingMirrorReady=false;loadingMirrorState=0;loadingArmTick=0;loadingMirrorTick=0;loadingActiveTick=0;loadingTvMapTick=0;loadingHandoffTick=0;loadingSawGap=false;loadingArms=0;loadingCopies=0;loadingReturns=0;loadingDepartures=0;loadingHandoffs=0;
@@ -5298,7 +5361,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto sceneNotice=interiorNotice.exchange(0);
     if(sceneNotice&&slateWanted.load()){char label[48]{},msg[80]{};interiorLabel(sceneNotice,label,sizeof label);snprintf(msg,sizeof msg,"Sheikah Slate U : %s",label);note(msg,3.0f);}
     const bool activationWasPending=activationNotice.load();
-    timeout();settleLiveStop();serviceDefaultSlate();
+    timeout();settleLiveStop();serviceDefaultSlate();restoreSavedZoom();
     const unsigned cm=hdCacheNotice.exchange(0);if(cm&&!activationWasPending&&!activationNotice.load())note(cm==1?"Slate: native map cache reused":cm==2?"Slate: native color flush reused":"Slate: safe cache fallback",3.0f);
     const unsigned hm=hdMessage.exchange(0);if(hm&&(hm!=1||(!activationWasPending&&!activationNotice.load()))){
         if(hm==1){const auto size=hdSizes[hdCompletedTier.load()];char msg[64]{};snprintf(msg,sizeof msg,"Slate: %ux%u native target active",size.width,size.height);note(msg,3.0f);}

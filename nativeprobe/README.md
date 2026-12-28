@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.137
+# Native Map Probe / Sheikah Slate U v0.0.138
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -573,3 +573,7 @@ The v135 hardware trace confirms dialog and slot-37 suppression each occurred 21
 ## v0.0.137 — first minus zoom step
 
 From native automatic scale (-1), the first minus input now sets manual level 2 instead of jumping to the widest level 0. Assume the normal initial close view corresponds to level 3; the native automatic effective level is not exposed by the override flag. Plus continues to select level 3, subsequent manual steps remain clamped to levels 0..3, and TV+A restores automatic mode. Retain the game-owned override guard and all v136 travel, rendering and loading behavior. No additional reads or rendering. Hardware retest required.
+
+## v0.0.138 — relative initial zoom and persistent zoom preference
+
+Replace the assumed initial level with an event-driven measurement of the actual live native world bounds (+0x4D4). The v76 hardware captures measured widths 16444.44, 7400, 2642.857 and 740 (levels 0 through 3). Select the next wider or closer level relative to that observed extent, with a settled-level tolerance and range/aspect validation; refuse rather than guess if the scale is unavailable. Store explicitly changed manual levels (or TV+A automatic mode) in the existing WUPS storage, and restore the saved manual level once a fresh live map is available after activation. Do not override game-owned forced zoom or erase the preference when disabling Slate. No new GPU operations, per-frame map scans, or background worker. A storage save occurs only when the preference changes. Hardware confirmation pending.
