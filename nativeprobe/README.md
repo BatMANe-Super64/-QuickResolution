@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.132
+# Native Map Probe / Sheikah Slate U v0.0.133
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Aroma Adaptive map resolution (experimental) is ON by default and uses 426x240 / 456x256 / 480x270 / 512x288 from nearest to widest manual level while automatic zoom remains 426x240; switching adaptive OFF retains 426x240 at all levels. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -553,3 +553,7 @@ Hardware confirmed improved appearance at all adaptive levels, but a glitch at z
 ## v0.0.132 — default adaptive resolution
 
 Enable adaptive resolution by default when no valid saved preference exists; preserve explicit saved ON/OFF. The primary Slate activation setting remains opt-in. Hardware confirmed improved clarity at all tiers, but a transient single-layer glitch remains during zoom. Use the hardware-confirmed 426x240 target throughout the existing 650 ms zoom-settle interval rather than keeping the previous (possibly larger) target. Apply the selected higher-detail tier after settling. This targets the observed regression during native zoom interpolation without additional game-data reads or rendering passes. Hardware retest required.
+
+## v0.0.133 — same native target and published generation for terrain and markers
+
+Latch the adaptive tier once per TV layout pass. Rebinds of the exact existing verified map color buffer preserve the native HD target instead of ending its composite. Map full-target viewport/scissor state consistently through scalar and register-based setters; within the already verified map target only, scale bounded logical subrect scissors after full-target setup. Other state remains guarded. Capture the exact texture tier sampled by the native TV picture and publish that descriptor with its existing source ticket, rather than re-resolving the mutable global HD tier during DRC rendering. No extra render pass or texture-image copy. The actual source of the single-layer zoom glitch remains unconfirmed until hardware testing.
