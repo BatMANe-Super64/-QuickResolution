@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.145
+# Native Map Probe / Sheikah Slate U v0.0.146
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -605,3 +605,7 @@ Hardware v143 reported an inventory crash after a tap. Remove both experimental 
 ## v0.0.145 — original native shrine eligibility and optional menu layout trace
 
 Hardware confirmed Shrine 033 is normally travelable despite the plugin-only 0x00200000 flag requirement; earlier native pool samples show the exact Dungeon033 type/class 2 record without that flag. Remove the redundant shrine-only flag test; retain exact pool/wrapper/ID/type/class/name, native signature and idle manager guards. Verify the original native predicate and availability check for all travel categories. The native routine decides whether a prompt opens: clean refusal is displayed as Travel unavailable. No eligibility flags or warp gates are changed. Hardware also confirmed both mirrored touch coordinates register in v144. Keep that safe input path and add an optional bounded, touch-triggered actual PaneDraw geometry capture only when the existing TV+ZR trace is explicitly armed. Capture live cursor/terrain/item names, model, size and parent in the established native-map-travel.txt. No synthetic menu input or additional GPU operations. Hardware retest pending.
+
+## v0.0.146 — automatic full-map geometry
+
+The v145 hardware trace confirmed inventory item-grid geometry, but no full-map panes were captured. When armed, capture the known native full-map terrain and cursor hierarchy directly at the completed TV layout, automatically on opening and again on arbitrary map taps. Inventory trace records distinct tap generations and parent names to compare focus before and after manual navigation. This is a diagnostic build, not yet native touchscreen selection. No generated input, changes to travel, GPU work or additional unarmed marker scanning.
