@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.160
+# Native Map Probe / Sheikah Slate U v0.0.161
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -665,3 +665,7 @@ Hardware v158 reports mode 1 while walking in Pro HUD, zero native 192x192 targe
 ## v0.0.160 — scoped Pro HUD map-state query trial
 
 Compare existing captures: native manager +0x47c is 0 during Normal gameplay, 2 during Pro gameplay, and 0x11 in the full map. The +0x640 readiness field alone cannot distinguish Pro from the full map. When Slate is enabled, allow activation on the verified Pro pane identity and flags. Hook the hardware-captured mode predicate at 02EA3F34 only when its complete comparison signature and the exact 02F60244 call match. Only on that map screen call with mode 0 and verified Pro receiver, return the normal predicate result true, without changing the saved HUD setting or writing manager flags. Permit native map source capture; treat Pro as gameplay for input only after a fresh native publication. No plugin-added draw calls, but native map production must run for Pro. Experimental; TV minimap may reappear or source may remain absent. Diagnostics report native flags, predicate hits/overrides and source counts. Sensor delay remains 100 ms.
+
+## v0.0.161 — Pro HUD cold-start activation and mirror handoff
+
+The v160 Pro cold-start trace showed raw mode 0, flags 0, all named map ancestry visible, but Slate never activated (live=0, query=0, GPU source count 0). Preserve normal bind-based startup and add a fallback requiring two stable checks of the exact visible gameplay map and icon ancestry. A successful non-frozen native DRC map substitution now establishes touch readiness even if the stock text is not drawn; this lets existing startup mirroring release on the actual live map. No additional GPU draw calls or per-frame marker scans. The native Pro source recovery and sensor timing are unchanged; hardware test required.
