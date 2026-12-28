@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.133
+# Native Map Probe / Sheikah Slate U v0.0.134
 
-Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Aroma Adaptive map resolution (experimental) is ON by default and uses 426x240 / 456x256 / 480x270 / 512x288 from nearest to widest manual level while automatic zoom remains 426x240; switching adaptive OFF retains 426x240 at all levels. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -557,3 +557,7 @@ Enable adaptive resolution by default when no valid saved preference exists; pre
 ## v0.0.133 — same native target and published generation for terrain and markers
 
 Latch the adaptive tier once per TV layout pass. Rebinds of the exact existing verified map color buffer preserve the native HD target instead of ending its composite. Map full-target viewport/scissor state consistently through scalar and register-based setters; within the already verified map target only, scale bounded logical subrect scissors after full-target setup. Other state remains guarded. Capture the exact texture tier sampled by the native TV picture and publish that descriptor with its existing source ticket, rather than re-resolving the mutable global HD tier during DRC rendering. No extra render pass or texture-image copy. The actual source of the single-layer zoom glitch remains unconfirmed until hardware testing.
+
+## v0.0.134 — one fixed native map target
+
+Replace adaptive tiers with one fixed 480x270 native render target at every manual and automatic zoom level. Remove the adaptive Aroma setting and its zoom timing logic; preserve the primary saved Slate enable setting and existing stock emergency fallback. The old adaptive setting is ignored. No new resolution allocations or target-size switches on zoom; 26.8% more map pixels than the 426x240 baseline. Keep the v133 target-rebind, viewport/scissor, and exact published texture synchronization, as well as all map/menu/loading/retained-frame routes. Hardware clarity and smoothness test pending.
