@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.141
+# Native Map Probe / Sheikah Slate U v0.0.142
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -589,3 +589,7 @@ Remove ordinary native zoom request/confirmation, automatic-reset and limit noti
 ## v0.0.141 — guarded mirrored menu touch trial
 
 On a new contact only, allow original VPAD touchscreen samples through when a recent actual TV-to-DRC menu copy corroborates the named native fullscreen map (mode 1) or the existing validated Plus-armed inventory receiver. Revalidate held contacts and drain after a menu exit; exclude startup, loading, live Slate touch, pending native travel, and retained map. Confirm whether the stock game actually routes such touches to menu controls or switches displays; this is input passthrough, not implemented touch-to-slot selection. No synthetic presses, added draw calls or new continuous menu scanning. Hardware test required.
+
+## v0.0.142 — restore v140 touch isolation
+
+Hardware v141 found neither stock mirrored menu accepts the passed-through touch input, and reported a native selection-busy refusal after returning to the live map. Remove the entire v141 touch passthrough experiment, restoring the last good v140 input path. Do not bypass or clear the native selection gate. Retest normal map/inventory exit and live fast travel before implementing custom menu touch selection.
