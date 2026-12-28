@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.129. Hold the last frozen scan through the live-map handoff.
+// Super64 Native Map Probe v0.0.130. Opt-in adaptive native map resolution.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -43,7 +43,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.129");
+WUPS_PLUGIN_VERSION("v0.0.130");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -53,7 +53,8 @@ enum State : unsigned { idle, recording, ready, saving, stopping };
 static std::atomic<unsigned> state{idle}, message{0}, drops{0};
 static std::atomic<bool> enabled{false}, stop{false}, liveRoute{false};
 static std::atomic<bool> configuredSlate{false},slateWanted{false},configMenuOpen{false},preGameMirror{false},activationNotice{false},launchNoticeShown{false};
-static bool pendingSlate=false;
+static bool pendingSlate=false,pendingAdaptive=false;
+static std::atomic<bool> configuredAdaptive{false};
 static std::atomic<uintptr_t> autoProbeCaller{0};
 static std::atomic<uint32_t> autoMapTick{0},autoCheckTick{0},preGameHoldTick{0},placeholderTick{0};
 static bool diagTried=false,diagReady=false,targetTried=false,targetReady=false,geoHooksTried=false;
@@ -113,14 +114,33 @@ struct ResolutionTrace {
 };
 static ResolutionTrace resolutionTrace{};
 // Separate GPU allocation. The original game's 192x192 storage never grows.
-static constexpr unsigned hdWidth=426,hdHeight=240;
+struct HDSize { unsigned width,height; };
+// Baseline, moderate intermediate tiers, widest manual view. Auto remains baseline.
+static constexpr HDSize hdSizes[]={{426,240},{456,256},{480,270},{512,288}};
+static constexpr unsigned hdTierCount=sizeof(hdSizes)/sizeof(hdSizes[0]);
+static unsigned hdDesiredTier() {
+    const int level=zoomExpected.load(std::memory_order_relaxed);
+    return configuredAdaptive.load(std::memory_order_relaxed)&&level>=0&&level<3?unsigned(3-level):0u;
+}
+static bool hdSupportedSize(unsigned width,unsigned height) {
+    for(const auto& size:hdSizes)if(width==size.width&&height==size.height)return true;
+    return false;
+}
 static std::atomic<bool> hdRequested{false},hdFrameValid{false};
 static std::atomic<uintptr_t> hdReadySource{0};
 static std::atomic<unsigned> hdMessage{0};
-static GX2Surface hdAllocation{};
-alignas(64) static GX2ColorBuffer hdColor{};
-alignas(64) static GX2Texture hdTexture{};
-static bool hdAllocated=false,hdBound=false,hdVP=false,hdSC=false,hdFault=false;
+struct alignas(64) HDTarget {
+    GX2Surface allocation{};
+    alignas(64) GX2ColorBuffer color{};
+    alignas(64) GX2Texture texture{};
+    bool allocated=false,failed=false;
+};
+// Each tier stays allocated until quiescent title teardown, avoiding reuse/free of
+// any texture still referenced by queued native rendering or the retained shrine map.
+static HDTarget hdTargets[hdTierCount]{};
+static unsigned hdFrameTier=0; // native render owner only
+static std::atomic<unsigned> hdCompletedTier{0};
+static bool hdBound=false,hdVP=false,hdSC=false,hdFault=false;
 static uintptr_t hdFrameSource=0,hdPendingSource=0;
 static constexpr unsigned hdCacheColor=unsigned(GX2_INVALIDATE_MODE_COLOR_BUFFER),hdCacheTexture=unsigned(GX2_INVALIDATE_MODE_TEXTURE);
 static constexpr unsigned hdCacheBoth=hdCacheColor|hdCacheTexture;
@@ -1547,26 +1567,29 @@ static bool hdStockSurface(const GX2Surface& x) {
         unsigned(x.format)==0x19&&unsigned(x.aa)==0&&unsigned(x.tileMode)==4&&
         x.pitch==192&&x.imageSize==0x24000u&&x.image;
 }
-static bool hdAllocate(const GX2ColorBuffer* b,const GX2Texture& t) {
-    if(hdAllocated)return true;
-    hdAllocation=b->surface;
-    hdAllocation.width=hdWidth;hdAllocation.height=hdHeight;hdAllocation.pitch=0;
-    hdAllocation.image=nullptr;hdAllocation.imageSize=0;hdAllocation.mipmaps=nullptr;hdAllocation.mipmapSize=0;
-    hdAllocation.use=GX2SurfaceUse(3);
+static bool hdAllocate(unsigned tier,const GX2ColorBuffer* b,const GX2Texture& t) {
+    if(tier>=hdTierCount)return false;
+    auto& target=hdTargets[tier];auto& allocation=target.allocation;const auto size=hdSizes[tier];
+    if(target.allocated)return true;
+    if(target.failed&&tier)return false;
+    allocation=b->surface;
+    allocation.width=size.width;allocation.height=size.height;allocation.pitch=0;
+    allocation.image=nullptr;allocation.imageSize=0;allocation.mipmaps=nullptr;allocation.mipmapSize=0;
+    allocation.use=GX2SurfaceUse(3);
     const auto flags=GX2RResourceFlags(GX2R_RESOURCE_BIND_TEXTURE|GX2R_RESOURCE_BIND_COLOR_BUFFER|
         GX2R_RESOURCE_USAGE_GPU_READ|GX2R_RESOURCE_USAGE_GPU_WRITE|GX2R_RESOURCE_USAGE_CPU_WRITE);
-    if(!GX2RCreateSurface(&hdAllocation,flags))return false;
-    if(!hdAllocation.image||hdAllocation.width!=hdWidth||hdAllocation.height!=hdHeight||
-       hdAllocation.pitch<hdWidth||hdAllocation.imageSize<hdWidth*hdHeight*4u||
-       unsigned(hdAllocation.tileMode)!=4||!hdAllocation.alignment||
-       (reinterpret_cast<uintptr_t>(hdAllocation.image)&(hdAllocation.alignment-1))) {
-        GX2RDestroySurfaceEx(&hdAllocation,GX2R_RESOURCE_BIND_NONE);hdAllocation={};return false;
+    if(!GX2RCreateSurface(&allocation,flags)){target.failed=true;allocation={};return false;}
+    if(!allocation.image||allocation.width!=size.width||allocation.height!=size.height||
+       allocation.pitch<size.width||allocation.imageSize<size.width*size.height*4u||
+       unsigned(allocation.tileMode)!=4||!allocation.alignment||
+       (reinterpret_cast<uintptr_t>(allocation.image)&(allocation.alignment-1))) {
+        GX2RDestroySurfaceEx(&allocation,GX2R_RESOURCE_BIND_NONE);allocation={};target.failed=true;return false;
     }
-    hdColor=*b;hdColor.surface=hdAllocation;hdColor.surface.use=GX2SurfaceUse(2);
-    hdTexture=t;hdTexture.surface=hdAllocation;hdTexture.surface.use=GX2SurfaceUse(1);
-    GX2InitColorBufferRegs(&hdColor);GX2InitTextureRegs(&hdTexture);
-    memset(hdAllocation.image,0,hdAllocation.imageSize);DCFlushRange(hdAllocation.image,hdAllocation.imageSize);
-    hdAllocated=true;return true;
+    target.color=*b;target.color.surface=allocation;target.color.surface.use=GX2SurfaceUse(2);
+    target.texture=t;target.texture.surface=allocation;target.texture.surface.use=GX2SurfaceUse(1);
+    GX2InitColorBufferRegs(&target.color);GX2InitTextureRegs(&target.texture);
+    memset(allocation.image,0,allocation.imageSize);DCFlushRange(allocation.image,allocation.imageSize);
+    target.allocated=true;target.failed=false;return true;
 }
 static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot,uintptr_t caller) {
     if(!hdOwner()||!b||slot)return b;
@@ -1588,10 +1611,12 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
        !hdStockSurface(sourceDesc.surface)||sourceDesc.surface.image!=b->surface.image||
        b->viewMip||b->viewFirstSlice||b->viewNumSlices!=1||b->aaBuffer||b->aaSize||
        sourceDesc.compMap!=0x00010205u)return b;
-    if(!hdAllocate(b,sourceDesc)){hdRequested=false;hdReadySource=0;hdMessage=2;return b;}
-    hdFrameValid=false;
+    unsigned tier=hdDesiredTier();
+    if(tier&&!hdAllocate(tier,b,sourceDesc))tier=0;
+    if(!hdAllocate(tier,b,sourceDesc)){hdRequested=false;hdReadySource=0;hdMessage=2;return b;}
+    hdFrameTier=tier;hdFrameValid=false;
     hdFrameSource=image;hdPendingSource=0;hdCacheMask=0;hdBound=true;hdVP=hdSC=hdFault=false;
-    return &hdColor;
+    return &hdTargets[hdFrameTier].color;
 }
 static bool hdViewport(float x,float y,float w,float h,float n,float z,uintptr_t caller) {
     if(!hdOwner()||!hdBound)return false;
@@ -1608,13 +1633,14 @@ static bool hdScissor(uint32_t x,uint32_t y,uint32_t w,uint32_t h,uintptr_t call
 // Only redirect cache operations that belong to this exact map image
 // after the last map draw. Never alter other surfaces or CPU cache modes.
 static bool hdNativeCache(GX2InvalidateMode mode,void* buffer,uint32_t size,void*& replacement,uint32_t& bytes) {
-    if(!hdRequested||!hdOwner()||hdBound||!hdPendingSource||!hdAllocated||
+    if(!hdRequested||!hdOwner()||hdBound||!hdPendingSource||!hdTargets[hdFrameTier].allocated||
        reinterpret_cast<uintptr_t>(buffer)!=hdPendingSource||size!=0x24000u)return false;
     const unsigned bits=unsigned(mode);
     if(bits!=hdCacheBoth&&bits!=hdCacheColor&&bits!=hdCacheTexture)return false;
     // Texture invalidation must follow color flush, not precede it.
     if(bits==hdCacheTexture&&!(hdCacheMask&hdCacheColor))return false;
-    replacement=hdAllocation.image;bytes=hdAllocation.imageSize;
+    const auto& allocation=hdTargets[hdFrameTier].allocation;
+    replacement=allocation.image;bytes=allocation.imageSize;
     if(bits&hdCacheColor)hdCacheMask=0;
     hdCacheMask|=bits;return true;
 }
@@ -1627,16 +1653,20 @@ static void hdCompleteCache(const GX2Texture& t) {
         // Safe fallback matching the confirmed v104 cache handoff. If a
         // native color flush was already redirected, only texture is missing.
         const unsigned missing=(nativeMask&hdCacheColor)?hdCacheTexture:hdCacheBoth;
-        GX2Invalidate(GX2InvalidateMode(missing),hdAllocation.image,hdAllocation.imageSize);
+        const auto& allocation=hdTargets[hdFrameTier].allocation;
+        GX2Invalidate(GX2InvalidateMode(missing),allocation.image,allocation.imageSize);
     }
     const unsigned mode=nativeMask==hdCacheBoth?1u:nativeMask?2u:3u;
     if(mode!=hdCachePrevious){hdCachePrevious=mode;hdCacheNotice=mode;}
-    if(hdReadySource.exchange(hdPendingSource)!=hdPendingSource)hdMessage=1;
+    const bool tierChanged=hdCompletedTier.exchange(hdFrameTier)!=hdFrameTier;
+    if(hdReadySource.exchange(hdPendingSource)!=hdPendingSource||tierChanged)hdMessage=1;
     hdFrameValid=true;
     hdPendingSource=0;hdCacheMask=0;
 }
-static bool hdSampling(const GX2Texture& tex) {
-    return interiorScene.load()<2&&hdRequested.load()&&hdReadySource.load()==reinterpret_cast<uintptr_t>(tex.surface.image)&&hdStockSurface(tex.surface)&&tex.compMap==0x00010205u;
+static const GX2Texture* hdSampling(const GX2Texture& tex) {
+    if(interiorScene.load()>=2||!hdRequested.load()||hdReadySource.load()!=reinterpret_cast<uintptr_t>(tex.surface.image)||!hdStockSurface(tex.surface)||tex.compMap!=0x00010205u)return nullptr;
+    const auto tier=hdCompletedTier.load();
+    return tier<hdTierCount?&hdTargets[tier].texture:nullptr;
 }
 static bool resolutionActive() {
     return resolutionState.load(std::memory_order_relaxed)==2&&
@@ -2921,8 +2951,10 @@ static bool prepareFrozenInterior(uintptr_t owner,uintptr_t info,const UI& ui) {
     // The HD texture descriptor is initialized before hdFrameValid is published;
     // its allocation remains plugin-owned. A new HD render invalidates the
     // retained-frame ticket before writing and publishes it on cache completion.
-    swapDesc=hdTexture;
-    if(!swapDesc.surface.image||swapDesc.surface.width!=hdWidth||swapDesc.surface.height!=hdHeight)return false;
+    const auto tier=hdCompletedTier.load();
+    if(tier>=hdTierCount)return false;
+    swapDesc=hdTargets[tier].texture;
+    if(!swapDesc.surface.image||!hdSupportedSize(swapDesc.surface.width,swapDesc.surface.height))return false;
     pad.info=info;pad.used=true;pad.swapped=false;pad.frozen=true;
     controlQuad={};didBind=false;++swapPrepared;swapOwner=owner;replayOwner=owner;
     return true;
@@ -2964,7 +2996,7 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     const uintptr_t sourcePane=published.pane;
     const unsigned serial=published.serial;
     swapDesc=published.desc;
-    if(hdSampling(swapDesc))swapDesc=hdTexture;
+    if(const auto* sample=hdSampling(swapDesc))swapDesc=*sample;
     routeSourceLock.clear();
     // Fresh source identity and exact native picture; do not retain stale pointers on title/UI transitions.
     if(!named(sourcePane,"P_MapCapture_00")||!visiblePane(sourcePane)||
@@ -3002,7 +3034,7 @@ static const GX2Texture* chooseBackgroundTexture(const GX2Texture* tex,uint32_t 
     originalImage=reinterpret_cast<uintptr_t>(tex->surface.image);originalCaller=caller;
     if(controlScope())controlQuad.bound=tex->surface.width==854&&tex->surface.height==480&&
         unsigned(tex->surface.format)==52&&tex->compMap==0x00000005u&&
-        ((swapDesc.surface.width==192&&swapDesc.surface.height==192)||(swapDesc.surface.width==hdWidth&&swapDesc.surface.height==hdHeight))&&
+        ((swapDesc.surface.width==192&&swapDesc.surface.height==192)||hdSupportedSize(swapDesc.surface.width,swapDesc.surface.height))&&
         swapDesc.compMap==0x00010205u;
     didBind=true;++swapBinds;
     return &swapDesc;
@@ -3563,7 +3595,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.129 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.130 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3647,7 +3679,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.129\n");
+    fprintf(f,"END NativeMapProbe v0.0.130\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3656,7 +3688,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.129 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.130 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3672,13 +3704,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.129\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.130\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.129 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.130 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3689,7 +3721,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.129\n");
+    fprintf(out,"END NativeMapActions v0.0.130\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3700,7 +3732,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.129 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.130 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3719,7 +3751,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.129\n");
+    fprintf(f,"END NativeMapPan v0.0.130\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3890,7 +3922,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.129 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.130 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -4049,14 +4081,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.129\n");
+    fprintf(f,"END NativeMapTravel v0.0.130\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.129 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.130 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -4904,7 +4936,7 @@ static uint32_t serviceResolutionChord(uint32_t held) {
     else if(!(held&VPAD_BUTTON_L)) {
         if(hdRequested.exchange(false)){hdReadySource=0;hdFrameValid=false;note("Slate: native 192x192",3.0f);}
         else if(installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu) {
-            hdCachePrevious=0;hdRequested=true;note("Slate: 426x240 native trial",3.0f);
+            hdCachePrevious=0;hdRequested=true;note(configuredAdaptive.load()?"Slate: adaptive native resolution":"Slate: 426x240 native trial",3.0f);
         } else note("Slate: resolution hooks unavailable",3.0f);
     } else if(resolutionState.load())note("Resolution probe already pending",2.0f);
     else if(!installResolutionHooks()||!ensureWorker())note("Resolution probe unavailable",3.0f);
@@ -5020,20 +5052,27 @@ static void serviceDefaultSlate() {
     if(ui.modeOK&&ui.mapMode==0&&ui.icon.nameOK&&ui.map.nameOK&&visiblePane(ui.map.ptr))activateSlate(false);
 }
 static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
+static void adaptiveSettingChanged(ConfigItemBoolean*,bool value){pendingAdaptive=value;}
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
-    configMenuOpen=true;pendingSlate=configuredSlate.load();
+    configMenuOpen=true;pendingSlate=configuredSlate.load();pendingAdaptive=configuredAdaptive.load();
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
+        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("adaptive"),"Adaptive map resolution (experimental)",false,pendingAdaptive,adaptiveSettingChanged));
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
 static void slateConfigClose(){
+    bool stored=false;
     if(pendingSlate!=configuredSlate.load()){
         configuredSlate=pendingSlate;slateWanted=pendingSlate;
-        if(WUPSStorageAPI_StoreU32(nullptr,"enabled",pendingSlate?1u:0u)==WUPS_STORAGE_ERROR_SUCCESS)
-            WUPSStorageAPI_SaveStorage(false);
+        if(WUPSStorageAPI_StoreU32(nullptr,"enabled",pendingSlate?1u:0u)==WUPS_STORAGE_ERROR_SUCCESS)stored=true;
     }
+    if(pendingAdaptive!=configuredAdaptive.load()){
+        configuredAdaptive=pendingAdaptive;
+        if(WUPSStorageAPI_StoreU32(nullptr,"adaptive",pendingAdaptive?1u:0u)==WUPS_STORAGE_ERROR_SUCCESS)stored=true;
+    }
+    if(stored)WUPSStorageAPI_SaveStorage(false);
     configMenuOpen=false;
 }
 static void finish() {
@@ -5048,7 +5087,10 @@ static void finish() {
     // Do not reclaim a table still owned by a native callback during title teardown.
     if(!featureOwner.load())releaseFeatureBuffer();
     if(!markerOwner.load())releaseGeoTrace();
-    if(hdAllocated&&!markerOwner.load()&&!routeDrcOwner.load()){GX2RDestroySurfaceEx(&hdAllocation,GX2R_RESOURCE_BIND_NONE);hdAllocated=false;hdAllocation={};}
+    if(!markerOwner.load()&&!routeDrcOwner.load())for(auto& target:hdTargets){
+        if(target.allocated)GX2RDestroySurfaceEx(&target.allocation,GX2R_RESOURCE_BIND_NONE);
+        target={};
+    }
     if(notifyReady)NotificationModule_DeInitLibrary();
     notifyReady=false;
 }
@@ -5057,6 +5099,7 @@ static void finish() {
 INITIALIZE_PLUGIN() {
     uint32_t value=0;
     native::configuredSlate=WUPSStorageAPI_GetU32(nullptr,"enabled",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value==1;
+    value=0;native::configuredAdaptive=WUPSStorageAPI_GetU32(nullptr,"adaptive",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value==1;
     WUPSConfigAPIOptionsV1 options={.name="Sheikah Slate U"};
     (void)WUPSConfigAPI_Init(options,native::slateConfigOpen,native::slateConfigClose);
 }
@@ -5074,7 +5117,7 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
-    hdRequested=false;hdReadySource=0;hdFrameValid=false;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
+    hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
@@ -5130,7 +5173,8 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
         native::observeIconTexture(t,unit);
         actual=native::chooseBackgroundTexture(t,unit,caller);
         native::texture(actual,unit,caller);
-        if(!unit&&actual==t&&t&&native::hdOwner()&&native::warpLink(caller)==0x03C58160u&&native::hdSampling(*t))actual=&native::hdTexture;
+        if(!unit&&actual==t&&t&&native::hdOwner()&&native::warpLink(caller)==0x03C58160u)
+            if(const auto* sample=native::hdSampling(*t))actual=sample;
     }
     real_GX2SetPixelTexture(actual,unit);
 }
@@ -5239,7 +5283,10 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool activationWasPending=activationNotice.load();
     timeout();settleLiveStop();serviceDefaultSlate();
     const unsigned cm=hdCacheNotice.exchange(0);if(cm&&!activationWasPending&&!activationNotice.load())note(cm==1?"Slate: native map cache reused":cm==2?"Slate: native color flush reused":"Slate: safe cache fallback",3.0f);
-    const unsigned hm=hdMessage.exchange(0);if(hm&&(hm!=1||(!activationWasPending&&!activationNotice.load())))note(hm==1?"Slate: 426x240 native target active":hm==2?"Slate: HD allocation failed; 192x192":"Slate: HD state guard; 192x192",3.0f);
+    const unsigned hm=hdMessage.exchange(0);if(hm&&(hm!=1||(!activationWasPending&&!activationNotice.load()))){
+        if(hm==1){const auto size=hdSizes[hdCompletedTier.load()];char msg[64]{};snprintf(msg,sizeof msg,"Slate: %ux%u native target active",size.width,size.height);note(msg,3.0f);}
+        else note(hm==2?"Slate: HD allocation failed; 192x192":"Slate: HD state guard; 192x192",3.0f);
+    }
     const unsigned rm=resolutionMessage.exchange(0);if(rm)note(rm==1?"native-map-resolution.txt saved":rm==2?"Resolution report SD write failed":"Resolution probe: no live map frame",4.0f);
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
     const unsigned am=actionProbeMessage.exchange(0);if(am)note(am==1?"Slate: native-map-actions.txt saved":"Slate: action report SD write failed",4.0f);
@@ -5523,7 +5570,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
 }
 DECL_FUNCTION(void,GX2SetViewport,float x,float y,float w,float h,float n,float z) {
     native::resolutionViewport(x,y,w,h,n,z,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    native::geoViewport(x,y,w,h,n,z);if(native::hdViewport(x,y,w,h,n,z,reinterpret_cast<uintptr_t>(__builtin_return_address(0)))){w=native::hdWidth;h=native::hdHeight;}real_GX2SetViewport(x,y,w,h,n,z);
+    native::geoViewport(x,y,w,h,n,z);if(native::hdViewport(x,y,w,h,n,z,reinterpret_cast<uintptr_t>(__builtin_return_address(0)))){w=native::hdSizes[native::hdFrameTier].width;h=native::hdSizes[native::hdFrameTier].height;}real_GX2SetViewport(x,y,w,h,n,z);
 }
 DECL_FUNCTION(void,GX2SetViewportReg,const GX2ViewportReg* reg) {
     if(reg&&(native::geoActive()||native::resolutionActive())) {
@@ -5534,7 +5581,7 @@ DECL_FUNCTION(void,GX2SetViewportReg,const GX2ViewportReg* reg) {
 }
 DECL_FUNCTION(void,GX2SetScissor,uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
     native::resolutionScissor(x,y,w,h,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    native::geoScissor(x,y,w,h);if(native::hdScissor(x,y,w,h,reinterpret_cast<uintptr_t>(__builtin_return_address(0)))){w=native::hdWidth;h=native::hdHeight;}real_GX2SetScissor(x,y,w,h);
+    native::geoScissor(x,y,w,h);if(native::hdScissor(x,y,w,h,reinterpret_cast<uintptr_t>(__builtin_return_address(0)))){w=native::hdSizes[native::hdFrameTier].width;h=native::hdSizes[native::hdFrameTier].height;}real_GX2SetScissor(x,y,w,h);
 }
 DECL_FUNCTION(void,GX2SetScissorReg,const GX2ScissorReg* reg) {
     if(reg&&(native::geoActive()||native::resolutionActive())) {
@@ -5602,12 +5649,12 @@ DECL_FUNCTION(void,GX2SetDepthBuffer,const GX2DepthBuffer* b) {
 }
 DECL_FUNCTION(void,GX2ClearColor,GX2ColorBuffer* b,float r,float g,float bl,float a) {
     native::resolutionClear(b,nullptr,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),10,reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
-    if(b&&native::hdOwner()&&native::hdBound&&reinterpret_cast<uintptr_t>(b->surface.image)==native::hdFrameSource)b=&native::hdColor;
+    if(b&&native::hdOwner()&&native::hdBound&&reinterpret_cast<uintptr_t>(b->surface.image)==native::hdFrameSource)b=&native::hdTargets[native::hdFrameTier].color;
     real_GX2ClearColor(b,r,g,bl,a);
 }
 DECL_FUNCTION(void,GX2ClearBuffersEx,GX2ColorBuffer* b,GX2DepthBuffer* d,float r,float g,float bl,float a,float depth,uint8_t stencil,GX2ClearFlags mode) {
     native::resolutionClear(b,d,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),11,reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
-    if(b&&native::hdOwner()&&native::hdBound&&reinterpret_cast<uintptr_t>(b->surface.image)==native::hdFrameSource){b=&native::hdColor;if(d)native::hdFault=true;}
+    if(b&&native::hdOwner()&&native::hdBound&&reinterpret_cast<uintptr_t>(b->surface.image)==native::hdFrameSource){b=&native::hdTargets[native::hdFrameTier].color;if(d)native::hdFault=true;}
     real_GX2ClearBuffersEx(b,d,r,g,bl,a,depth,stencil,mode);
 }
 namespace native {

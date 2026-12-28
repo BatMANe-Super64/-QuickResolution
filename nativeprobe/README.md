@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.129
+# Native Map Probe / Sheikah Slate U v0.0.130
 
-Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; optional Aroma Adaptive map resolution (experimental) uses 426x240 / 456x256 / 480x270 / 512x288 from nearest to widest manual level while automatic zoom remains 426x240; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -541,3 +541,7 @@ Hardware reported Hyrule, mode 0, source no, draw no, mirror yes inside a shrine
 ## v0.0.129 — clean frozen-to-live scan handoff
 
 Hardware confirmed the retained shrine map but observed a single TV frame on exit. Record the last normal DRC scan of the frozen map. For up to 500 ms after it, suppress ambiguous TV fallback and skip only a replacement DRC scan that lacks a fresh map, retaining the existing GamePad scan buffer. Release immediately on an actual live native texture substitution, explicit menu intent/receiver, or loading takeover. No extra GPU copy, rendering pass or allocation. Title and fast-travel loading logic unchanged; hardware confirmation pending.
+
+## v0.0.130 — opt-in adaptive native map resolution
+
+The established 426x240 baseline remains default. New persisted Aroma setting Adaptive map resolution (experimental) selects 426x240 at manual level 3 and automatic mode, 456x256 at level 2, 480x270 at level 1, and 512x288 at level 0. Only the existing event-driven manual zoom selection is used; no per-frame game-data query or extra draw pass. Lazy plugin-owned render targets stay alive until title exit, with allocation failure falling back to the baseline, and the most recently cache-completed tier remains available to the shrine fallback. Preserve the projection, logical hit testing, existing native cache handoff and menu/loading scan routes. Maximum adaptive target is 44% more pixels than the baseline, still 64% fewer than 854x480. This is a visual/performance experiment, not a guarantee of sharper terrain or unchanged frame rate.
