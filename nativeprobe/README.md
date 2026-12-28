@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.135
+# Native Map Probe / Sheikah Slate U v0.0.136
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -565,3 +565,7 @@ Replace adaptive tiers with one fixed 480x270 native render target at every manu
 ## v0.0.135 — remaining confirmation focus brackets
 
 The hardware photo confirms the native selection corner highlights remain visible with the dialog hidden. Extend the guarded slot-37 focus suppression to both the exact observed root and its independently dispatched N_All_00 child, including draws outside the TV map pass. Require the same native dialog, gameplay mode, registry identity, draw-info pointer, pane names and callers. Native confirmation and cancellation are unchanged, as are the fixed 480x270 map target and loading routes. An explicitly armed bounded travel trace can now capture remaining focus candidates outside the TV map pass if this candidate is not the actual bracket renderer. Hardware verification is still required.
+
+## v0.0.136 — standalone confirmation cursor
+
+The v135 hardware trace confirms dialog and slot-37 suppression each occurred 210 times while the four brackets remained visible. It identifies an independent Pa_Cursor_00 at 43DCD5E8, parent/root 43DCD540, drawInfo 43DCD34C and caller 03C4ABA4; registry slot 68 at 43DCD188 gives relative offsets +0x460, +0x3B8 and +0x1C4. Restore slot 37's ordinary draws and suppress only the standalone cursor child matching those offsets, root/child names and parent link, caller, current registry and Slate-owned prompt, including its existing cancellation fade. Do not hide AppMap's separate cursor or ordinary fullscreen menu focus. No changes to input, travel, resolution, or loading paths. Hardware confirmation required.
