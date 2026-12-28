@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.127
+# Native Map Probe / Sheikah Slate U v0.0.128
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -533,3 +533,7 @@ Observe exact native SafeString scene requests through the already verified scen
 ## v0.0.127 — retain the last outdoor map
 
 When the verified native scene request recognizes a shrine or dungeon, stop rendering into the existing plugin-owned 426x240 HD target. Keep the last cache-completed map allocation intact until return to Hyrule. Prefer an actually available native live map; if its normal source guards fail, the verified DRC background can sample the retained allocation instead. Frozen frames do not grant touch/selection/travel or draw zoom controls, and emit one last-outdoor-map notice. Existing full map, explicit menu intent, inventory receiver and loading routes take precedence. Resume normal HD rendering on a recognized Hyrule request. No copied scene-owned pointers, new allocations, GPU copies or new render passes. Requires observed scene identity and a previously completed HD map; no retained frame is available on a cold boot directly into an interior. Hardware confirmation required.
+
+## v0.0.128 — mapless-mode fallback independent of scene name
+
+Hardware reported Hyrule, mode 0, source no, draw no, mirror yes inside a shrine. Permit the retained HD target in a verified mode-zero native DRC background after the previously live source is absent for 250 ms, even if the scene request did not expose the interior name. Keep explicit menu input, confirmed map/inventory receivers and existing loading states ahead of fallback; clear the menu intent on return of a real live map or ordinary closing input. The HD frame ticket is invalidated before a new native HD render. Existing capture and texture ownership unchanged. TV+Minus additionally reports retained and frozen. Other unclassified mapless gameplay scenes may also show the last map; cold starts with no retained HD texture cannot. Hardware test pending.
