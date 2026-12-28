@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.140
+# Native Map Probe / Sheikah Slate U v0.0.141
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -585,3 +585,7 @@ Remove v138 zoom preference storage and automatic restoration. The live native m
 ## v0.0.140 — silent zoom controls
 
 Remove ordinary native zoom request/confirmation, automatic-reset and limit notifications, including the extra getter used only to format confirmation text. Keep guard failure notices and the exact v139 native relative zoom behavior, touch controls, travel and rendering paths. Hardware confirmation pending.
+
+## v0.0.141 — guarded mirrored menu touch trial
+
+On a new contact only, allow original VPAD touchscreen samples through when a recent actual TV-to-DRC menu copy corroborates the named native fullscreen map (mode 1) or the existing validated Plus-armed inventory receiver. Revalidate held contacts and drain after a menu exit; exclude startup, loading, live Slate touch, pending native travel, and retained map. Confirm whether the stock game actually routes such touches to menu controls or switches displays; this is input passthrough, not implemented touch-to-slot selection. No synthetic presses, added draw calls or new continuous menu scanning. Hardware test required.
