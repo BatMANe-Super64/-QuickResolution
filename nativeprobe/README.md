@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.125
+# Native Map Probe / Sheikah Slate U v0.0.126
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -525,3 +525,7 @@ Show Sheikah Slate U : active on BOTW launch when the saved Aroma setting is ON.
 ## v0.0.125 — native opacity-cycle handoff
 
 A successful map texture substitution remains a map frame even if the text callback is absent during the native breathing opacity cycle. Reject ambiguous placeholder mirroring while the existing gameplay source is freshly published, except for genuine armed inventory intent. Preserve confirmed world-map, inventory and fast-travel routes. Retain raw-touch suppression through a short dark frame without granting new map hit testing. No extra render pass, marker enumeration or logging. Hardware test pending.
+
+## v0.0.126 — native interior availability trial
+
+Observe exact native SafeString scene requests through the already verified scene hook. Identify CDungeon/DungeonNNN and MainFieldDungeon/Remains* without guessing from overworld travel markers. Announce recognized interior requests once and keep all existing map/menu/fast-travel rendering guards. TV+Minus reports scene, native map mode, fresh source, actual live draw and TV mirror state; no SD writes. Test from Hyrule, enter a shrine, wait for gameplay, then sample once and separately open its native Minus map if available. A distinct AppMapDungeon_00 layout exists in the public Cemu GUI research; its actual Wii U receiver and any live dungeon texture are not yet established. No invented dungeon map or compass fallback.
