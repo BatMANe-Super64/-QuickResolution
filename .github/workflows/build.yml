@@ -45,6 +45,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: NativeMapProbe-v0.0.157
+          name: NativeMapProbe-v0.0.158
           path: MapProbe.wps
           if-no-files-found: error
