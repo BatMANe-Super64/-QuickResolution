@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.149
+# Native Map Probe / Sheikah Slate U v0.0.150
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -621,3 +621,7 @@ Hardware v147 correctly distinguished inventory and map taps and captured the re
 ## v0.0.149 — native inventory touch selection
 
 Hardware v148 confirmed the standalone focus cursor four model uploads center on (-476,97) before physical movement and (-280,97) afterward, while the tapped live item pane centered on (-378,97). A Plus-menu tap now collects actual grid cells and validates that four-corner native focus against those cells. A bounded series of normal D-pad presses advances toward the touched item after release, with fresh render-feedback and stop on manual input, menu exit, stale focus, no progress or timeout. No auto-confirm/equip/use, no game object reads on VPAD input or additional GPU calls. The map touch-to-center path is unchanged. Hardware test required.
+
+## v0.0.150 — touch refinements
+
+Full-map taps now search the actual marker draw groups on one completed post-touch native map pass and snap to the nearest visible icon within 36 layout units (about 24 GamePad pixels), excluding the player. Empty terrain still pans normally. Snapped positions use bounded fine alignment pulses. An empty live Slate touch during a pending travel prompt reuses the existing verified marker hit test without changing the selection epoch; only a verified miss queues one ordinary native B and release, preserving the existing fade handling and travel guards. Inventory navigation advances on fresh native focus progress after a short release instead of a fixed 240 ms wait between cells. This speeds up traversal, not a direct native slot setter. No additional GPU operations. Hardware retest required.
