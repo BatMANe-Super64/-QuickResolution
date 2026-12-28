@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.116
+# Native Map Probe / Sheikah Slate U v0.0.117
 
-Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring (hardware test pending). TV+Y enables or disables the Slate; TV+X+Y toggles the native HD target. Install only MapProbe.wps.
+Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring. TV+Y enables or disables the Slate with native 854x480 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -483,3 +483,8 @@ The native selection updater at 02EE3120/3224 replaces the selected wrapper at +
 ## v0.0.116 — departure and arrival handoff
 
 Use the signature-checked native finalizer and exact producer caller 02EDB904 to begin TV mirroring only after a committed destination (native stage 4 with map/spawn pointers), covering the departure animation. The existing verified scene request continues mirroring through loading. After the live map has disappeared, detect the first new native TV map source publication, stop copying TV frames to DRC and retain the last submitted loading scan buffers until the first fresh Slate DRC draw. Bound the hold to two seconds and the departure/loading phases to watchdogs; no stored framebuffer pointer, new render pass, or extra gameplay copy. Hardware test required for departure/arrival transitions.
+
+
+## v0.0.117 — native HD default
+
+Enable the existing guarded 854x480 target automatically when Slate is enabled with TV+Y and marker and resolution hooks are available. No zoom-level condition is added. TV+X+Y retains the manual toggle and existing allocation/state guards retain the 192x192 fallback. Preserve current geographic coverage, logical projection, touch hit testing, cache handoff and loading transition. Hardware confirmation at all zoom levels remains pending.
