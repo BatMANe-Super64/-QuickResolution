@@ -1,4 +1,10 @@
-# Native Map Probe v0.0.95
+# Native Map Probe / Sheikah Slate U v0.0.113
+
+Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring (hardware test pending). TV+Y enables or disables the Slate; TV+X+Y toggles the native HD target. Install only MapProbe.wps.
+
+## Historical diagnostics and implementation notes
+
+The following research notes and capture instructions are retained from earlier diagnostic versions; they do not describe the current live-map feature set.
 
 This separate diagnostic does not change the recovery branch or alter the game's map presentation.
 It validates two Wii U v208 instruction signatures from the Cemu GUI patch before sampling screen 42 from the research-documented UI manager. It also observes the known 192x192 map candidate binds, last slot-0 GX2 color target, and scan-out buffers. Texture-bind target association is only a proxy: display lists can delay execution.
@@ -461,3 +467,7 @@ Retain the hardware-confirmed v110 dialog/capture suppression after a physical B
 ## v0.0.112 — native fast travel beyond shrines
 
 Exact non-shrine marker records can use the common native travel confirmation path if the game record carries the native 0x200 condition and is not one of the four special action classes (0x1c, 0x1d, 0x16, 0x1a) in the verified confirmation function. Revalidate the exact pool index, owner, vtable, reciprocal wrapper, type/class, native ID/key and current flags; call the original native confirmation routine and let its predicate and producer decide eligibility and destination. Do not synthesize coordinates, destinations, unlocks or inputs. Existing shrine checks, hidden confirmation and cancellation fade handling, zoom, resolution and cache path remain unchanged. Other travel categories require hardware confirmation.
+
+## v0.0.113 — mirror native scene loading to GamePad
+
+When Slate is enabled, install only the existing scan-copy hook and signature-checked native scene request hook (no diagnostic session). Arm on the verified scene caller 02138828 with flags 2/mode 0, wait until the live Slate draw is no longer fresh, then mirror the original wide TV scan source to DRC using the native GX2 scan transfer. Skip a subsequent stock DRC transfer only while a recent mirrored frame exists. Restore regular DRC output as soon as the live map draw returns; bounded safety timeout and Slate-off reset. No cached TV colorbuffer pointers, no per-frame marker lookup, no extra GPU operations during gameplay. Loading may add a scan transfer; source-size scaling and scene timing require hardware confirmation. Other scene-request shapes are not yet enabled.
