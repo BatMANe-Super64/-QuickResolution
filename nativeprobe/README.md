@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.121
+# Native Map Probe / Sheikah Slate U v0.0.122
 
-Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. TV+Y enables or disables the Slate with native 426x240 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is enabled by default via a persistent Aroma setting; TV+Y is a temporary session toggle. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -508,3 +508,8 @@ Retain the hardware-confirmed 426x240 target and restore the exact v116 fast-tra
 ## v0.0.121 — inventory scan-time detection
 
 Full-screen map mirroring passed hardware; inventory stayed on the stock GamePad placeholder. Keep map and fast-travel paths unchanged. An ordinary Plus edge from a fresh Slate or mirrored map now arms a four-second inventory receiver check on final TV scan submissions, independently of map layout pass 8. Restrict to the documented native inventory/shop slots 0x20 and 0x21 of the same registry, with mapped native vtables and a layout pointer; accept the known pause-menu class or a newly allocated receiver following that physical input. Stop on missing receiver, live-map return or loading takeover. If the initial receiver check times out, emit one short on-screen type report for the two candidates; no SD logging, no marker enumeration, no new rendering pass. The second route remains hardware-experimental.
+
+
+## v0.0.122 — default-enabled Slate and placeholder fallback
+
+Add an Aroma configuration Boolean, saved independently from Quick Resolution, default ON. Install the existing scan-copy hook only after verifying the running v208 executable, then mirror TV before gameplay and during save loading; leave the native map renderer inactive until the known game map texture bind and valid gameplay map UI appear. Automatically activate the existing Slate path, announce Sheikah Slate U : active after the first fresh map draw, and keep TV+Y as a temporary session toggle. The observed native DRC background placeholder now permits TV fallback when no Slate draw is available, independent of menu class. Keep touchscreen contacts available to Slate and consume contacts on mirrored placeholder/transition screens so they cannot accidentally toggle the native display. Live-map touch controls remain unchanged; native mirrored-map/inventory hit testing is not implemented here. Normal unmirrored game menus retain stock input. Initial TV mirroring, placeholder fallback, timing/performance and Aroma persistence require hardware tests.

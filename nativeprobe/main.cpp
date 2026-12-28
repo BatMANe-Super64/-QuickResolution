@@ -1,9 +1,15 @@
-// Super64 Native Map Probe v0.0.121. Inventory mirror at native scan submission.
+// Super64 Native Map Probe v0.0.122. Persistent default Slate, title and placeholder mirroring.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
 // Guarded opt-in replay in the game's own GamePad UI draw context. No manual GPU state or pane writes.
 #include <wups.h>
+#include <wups/storage.h>
+#include <wups/config_api.h>
+#include <wups/config/WUPSConfigCategory.h>
+#include <wups/config/WUPSConfigItemBoolean.h>
+#include <optional>
+#include <string>
 #undef DECL_FUNCTION
 #include <function_patcher/function_patching.h>
 #include <coreinit/memorymap.h>
@@ -34,9 +40,10 @@
 #include <new>
 #include <cmath>
 
-WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
+WUPS_PLUGIN_NAME("Sheikah Slate U");
+WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.121");
+WUPS_PLUGIN_VERSION("v0.0.122");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -45,6 +52,10 @@ namespace native {
 enum State : unsigned { idle, recording, ready, saving, stopping };
 static std::atomic<unsigned> state{idle}, message{0}, drops{0};
 static std::atomic<bool> enabled{false}, stop{false}, liveRoute{false};
+static std::atomic<bool> configuredSlate{true},slateWanted{true},configMenuOpen{false},preGameMirror{false},activationNotice{false};
+static bool pendingSlate=true;
+static std::atomic<uintptr_t> autoProbeCaller{0};
+static std::atomic<uint32_t> autoMapTick{0},autoCheckTick{0},preGameHoldTick{0},placeholderTick{0};
 static bool diagTried=false,diagReady=false,targetTried=false,targetReady=false,geoHooksTried=false;
 static unsigned geoHooksMask=0;
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
@@ -1045,13 +1056,17 @@ static void routeSlateTouch(VPADStatus* data,uint32_t count) {
     // Do not swallow the normal GamePad touchscreen in the stock menu.
     const bool owns=slate&&touchZoomEnabled&&last&&
         uint32_t(OSGetTime())-last<uint32_t(OSMillisecondsToTicks(150));
+    const auto now=uint32_t(OSGetTime()),placeholder=placeholderTick.load(),mirrored=menuCopyTick.load();
+    const bool mirrorOwns=slateWanted.load()&&(preGameMirror.load()||loadingMirrorState.load()||
+        (placeholder&&now-placeholder<uint32_t(OSMillisecondsToTicks(150)))||
+        (mirrored&&now-mirrored<uint32_t(OSMillisecondsToTicks(150))));
     if(touchGate.test_and_set()) {
-        if(owns||touchDrain||promptState.load())clearTouchSamples(data,count);
+        if(owns||mirrorOwns||touchDrain||promptState.load())clearTouchSamples(data,count);
         return;
     }
     const auto raw=data[0].tpNormal;
     const bool down=raw.touched||data[0].tpFiltered1.touched||data[0].tpFiltered2.touched;
-    const bool consume=owns||touchDrain||promptState.load();
+    const bool consume=owns||mirrorOwns||touchDrain||promptState.load();
     // Drain an already owned contact through release, but permit subsequent
     // contacts once the game has replaced the live Slate with its own screen.
     if(owns&&!promptState.load()&&!directRequestEpoch.load()&&!touchDown&&raw.touched&&raw.validity==VPAD_VALID) {
@@ -3320,17 +3335,36 @@ static bool inventoryScanReady(uint32_t now) {
     return false;
 }
 static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
-    if(!menuMirrorReady.load(std::memory_order_relaxed)||!enabled||!liveRoute||state!=recording||
-       loadingMirrorState.load(std::memory_order_relaxed)){
+    if(!menuMirrorReady.load(std::memory_order_relaxed)||!enabled||!slateWanted.load()||
+       (!preGameMirror.load()&&(!liveRoute||state!=recording))||loadingMirrorState.load(std::memory_order_relaxed)){
         if(menuFrameTick.load(std::memory_order_relaxed))menuFrameTick=0;
         if(menuCopyTick.load(std::memory_order_relaxed))menuCopyTick=0;
         return 0;
     }
     const auto now=uint32_t(OSGetTime());
+    if(preGameMirror.load()&&slateWanted.load()){
+        const auto map=touchMapTick.load();
+        if(map&&now-map<=uint32_t(OSMillisecondsToTicks(150))){
+            preGameMirror=false;preGameHoldTick=0;menuCopyTick=0;
+        } else {
+            const auto nativeMap=autoMapTick.load(),copied=menuCopyTick.load();
+            auto hold=preGameHoldTick.load();
+            if(!hold&&nativeMap&&now-nativeMap<=uint32_t(OSMillisecondsToTicks(1000))&&copied&&state==recording) {
+                preGameHoldTick=hold=now;
+            }
+            if(hold&&now-hold<=uint32_t(OSMillisecondsToTicks(2000)))return dst==GX2_SCAN_TARGET_DRC?1u:0u;
+            if(dst==GX2_SCAN_TARGET_DRC)return copied&&now-copied<=uint32_t(OSMillisecondsToTicks(150))?1u:0u;
+            if(dst==GX2_SCAN_TARGET_TV&&b&&b->surface.image&&b->surface.width>=1000&&b->surface.width<=1920&&
+               b->surface.height>=560&&b->surface.height<=1080)return 2;
+            return 0;
+        }
+    }
+    if(state!=recording||!liveRoute)return 0;
     if(dst==GX2_SCAN_TARGET_TV){
-        const auto frame=menuFrameTick.exchange(0);
+        const auto frame=menuFrameTick.exchange(0),placeholder=placeholderTick.load();
         const bool mapMenu=frame&&now-frame<=uint32_t(OSMillisecondsToTicks(150));
-        if((!mapMenu&&!inventoryScanReady(now))||!b||!b->surface.image||
+        const bool fallback=placeholder&&now-placeholder<=uint32_t(OSMillisecondsToTicks(150))&&!touchMapTick.load();
+        if((!mapMenu&&!fallback&&!inventoryScanReady(now))||!b||!b->surface.image||
            b->surface.width<1000||b->surface.width>1920||b->surface.height<560||b->surface.height>1080){
             menuCopyTick=0;return 0;
         }
@@ -3420,7 +3454,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.121 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.122 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3504,7 +3538,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.121\n");
+    fprintf(f,"END NativeMapProbe v0.0.122\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3513,7 +3547,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.121 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.122 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3529,13 +3563,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.121\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.122\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.121 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.122 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3546,7 +3580,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.121\n");
+    fprintf(out,"END NativeMapActions v0.0.122\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3557,7 +3591,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.121 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.122 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3576,7 +3610,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.121\n");
+    fprintf(f,"END NativeMapPan v0.0.122\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3747,7 +3781,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.121 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.122 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3906,14 +3940,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.121\n");
+    fprintf(f,"END NativeMapTravel v0.0.122\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.121 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.122 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -3984,6 +4018,7 @@ static int writer(int,const char**) {
 }
 static bool install();
 static bool installDiagnostics();
+static bool installScanHook();
 static bool installTargetHook();
 static bool installMarkerModelHook();
 static bool installControlDrawHook();
@@ -4804,8 +4839,97 @@ static void remove() {
     while(n)handles[hookCount++]=retry[--n];
     if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;controlDrawHookTried=false;}
 }
+static void activateSlate(bool manual) {
+    if(state!=idle||!slateWanted.load())return;
+            // Install the two proven marker hooks only on demand, never during Aroma boot.
+            const bool markers=installTargetHook()&&installMarkerModelHook();
+            markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
+            markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
+            touchZoomEnabled=true;touchMapTick=0;controlsDrawn=0;clearIconTouch();
+            visualControls=installMarkerModelHook()&&installControlDrawHook();
+            begin(textureRouteMode);
+            if(state==recording) {
+                markerTrial=markers;
+                if(markers)installDirectHook();
+                // Keep native fast travel exactly on the hardware-proven route.
+                const bool scanReady=installDiagnostics();
+                loadingMirrorReady=scanReady&&installTravelSceneHook();
+                menuMirrorReady=scanReady;
+                menuFrameTick=0;if(!preGameMirror.load())menuCopyTick=0;
+                if(loadingMirrorReady)installLoadingFinalizerHook();
+                // Default to the reduced native target at every native zoom level.
+                const bool hdDefault=markers&&installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu;
+                if(hdDefault){hdCachePrevious=0;hdRequested=true;}
+                activationNotice=true;
+            } else if(manual)note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
+ }
+static void deactivateSlate() {
+    if(state!=recording||!liveRoute)return;
+            // Restore auto only if we still own a native level, before
+            // shutting off the live route. The flag itself is non-save.
+            if(zoomManager&&!nativeZoomCommand(0,true))
+                note("Native scale could not be restored; game owns it or flag unavailable",3.0f);
+            stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
+            touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
+            hdRequested=false;hdReadySource=0;markerTrial=false;previewMode=0;state=stopping;
+            activationNotice=false;preGameMirror=false;placeholderTick=0;note("Sheikah Slate U: OFF",2.0f);
+ }
+static void serviceDefaultSlate() {
+    if(configMenuOpen.load())return;
+    if(!slateWanted.load()){
+        preGameMirror=false;preGameHoldTick=0;placeholderTick=0;
+        if(state==recording&&liveRoute)deactivateSlate();
+        return;
+    }
+    const auto now=uint32_t(OSGetTime()),map=touchMapTick.load();
+    if(activationNotice.load()&&map&&now-map<=uint32_t(OSMillisecondsToTicks(150))){
+        if(activationNotice.exchange(false))note("Sheikah Slate U : active",3.0f);
+        preGameMirror=false;preGameHoldTick=0;
+    }
+    if(state!=idle)return;
+    const auto last=autoCheckTick.load();
+    if(last&&now-last<uint32_t(OSMillisecondsToTicks(500)))return;
+    autoCheckTick=now;
+    if(!autoProbeCaller.load()){
+        collectModules();
+        uint32_t sw=0,cr=0;
+        verified=readWord(translateText(switchSite),sw)&&readWord(translateText(creationSite),cr)&&sw==switchExpected&&cr==creationExpected;
+        if(!verified)return;
+        selectDataRoots();
+        const auto caller=translateText(0x03C5815Cu);
+        if(!caller)return;
+        autoProbeCaller=caller+4;
+    }
+    if(!preGameMirror.load()){
+        menuMirrorReady=installScanHook();
+        preGameMirror=menuMirrorReady.load();
+        preGameHoldTick=0;
+    }
+    const auto seen=autoMapTick.load();
+    if(!seen||now-seen>uint32_t(OSMillisecondsToTicks(1000)))return;
+    const auto ui=inspectUI();
+    if(ui.modeOK&&ui.mapMode==0&&ui.icon.nameOK&&ui.map.nameOK&&visiblePane(ui.map.ptr))activateSlate(false);
+}
+static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
+static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
+    configMenuOpen=true;pendingSlate=configuredSlate.load();
+    WUPSConfigCategory root(handle);
+    try {
+        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",true,pendingSlate,slateSettingChanged));
+    }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
+    return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
+}
+static void slateConfigClose(){
+    if(pendingSlate!=configuredSlate.load()){
+        configuredSlate=pendingSlate;slateWanted=pendingSlate;
+        if(WUPSStorageAPI_StoreU32(nullptr,"enabled",pendingSlate?1u:0u)==WUPS_STORAGE_ERROR_SUCCESS)
+            WUPSStorageAPI_SaveStorage(false);
+    }
+    configMenuOpen=false;
+}
 static void finish() {
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
+    preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
     travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
     remove();
@@ -4821,12 +4945,22 @@ static void finish() {
 }
 }
 
+INITIALIZE_PLUGIN() {
+    uint32_t value=1;
+    if(WUPSStorageAPI_GetU32(nullptr,"enabled",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value<=1)native::configuredSlate=value!=0;
+    WUPSConfigAPIOptionsV1 options={.name="Sheikah Slate U"};
+    (void)WUPSConfigAPI_Init(options,native::slateConfigOpen,native::slateConfigClose);
+}
+
 ON_APPLICATION_START() {
     using namespace native;
     auto id=OSGetTitleID();
     if(id!=0x00050000101C9300ULL&&id!=0x00050000101C9400ULL&&id!=0x00050000101C9500ULL)return;
     if(session)return;
     session=true;
+    slateWanted=configuredSlate.load();configMenuOpen=false;preGameMirror=false;activationNotice=false;
+    autoProbeCaller=0;autoMapTick=0;autoCheckTick=0;preGameHoldTick=0;placeholderTick=0;
+    verified=false;
     titleID=unsigned(id);
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){note("Native Map: hook setup failed");finish();return;}
@@ -4858,7 +4992,7 @@ ON_APPLICATION_START() {
     layoutReason="not-attempted";layoutOriginalWord=0;layoutPatchResult=0;
     paneReason="not-attempted";paneOriginalWord=0;panePatchResult=0;
     enabled=true;
-    note("Sheikah Slate U 106: TV+ZR travel capture",3.0f);
+
 }
 ON_APPLICATION_REQUESTS_EXIT(){native::enabled=false;}
 ON_APPLICATION_ENDS(){native::finish();}
@@ -4878,6 +5012,9 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const GX2Texture* actual=t;
     if(native::enabled) {
+        if(native::slateWanted.load(std::memory_order_relaxed)&&native::state==native::idle&&!unit&&t&&
+           caller==native::autoProbeCaller.load(std::memory_order_relaxed)&&native::hdStockSurface(t->surface))
+            native::autoMapTick=uint32_t(OSGetTime());
         native::resolutionTexture(t,unit,caller);
         if(native::hdRequested.load(std::memory_order_relaxed)&&!unit&&t&&caller==native::captureTextureCaller)native::hdCompleteCache(*t);
         native::observeIconTexture(t,unit);
@@ -4984,9 +5121,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(!enabled||chan!=VPAD_CHAN_0||result<=0||!buffers||(error&&*error!=VPAD_READ_SUCCESS))return result;
     unsigned msg=message.exchange(0);
     if(msg)note(msg==1?"Native Map: native-map-probe.txt saved":"Native Map: SD write failed");
-    timeout();settleLiveStop();
-    const unsigned cm=hdCacheNotice.exchange(0);if(cm)note(cm==1?"Slate: native map cache reused":cm==2?"Slate: native color flush reused":"Slate: safe cache fallback",3.0f);
-    const unsigned hm=hdMessage.exchange(0);if(hm)note(hm==1?"Slate: 426x240 native target active":hm==2?"Slate: HD allocation failed; 192x192":"Slate: HD state guard; 192x192",3.0f);
+    if(configMenuOpen.load())return result;
+    const bool activationWasPending=activationNotice.load();
+    timeout();settleLiveStop();serviceDefaultSlate();
+    const unsigned cm=hdCacheNotice.exchange(0);if(cm&&!activationWasPending&&!activationNotice.load())note(cm==1?"Slate: native map cache reused":cm==2?"Slate: native color flush reused":"Slate: safe cache fallback",3.0f);
+    const unsigned hm=hdMessage.exchange(0);if(hm&&(hm!=1||(!activationWasPending&&!activationNotice.load())))note(hm==1?"Slate: 426x240 native target active":hm==2?"Slate: HD allocation failed; 192x192":"Slate: HD state guard; 192x192",3.0f);
     const unsigned rm=resolutionMessage.exchange(0);if(rm)note(rm==1?"native-map-resolution.txt saved":rm==2?"Resolution report SD write failed":"Resolution probe: no live map frame",4.0f);
     const unsigned gm=geoMessage.exchange(0);if(gm)note(gm==1?"Native map geometry saved":"Native map geometry SD write failed",4.0f);
     const unsigned am=actionProbeMessage.exchange(0);if(am)note(am==1?"Slate: native-map-actions.txt saved":"Slate: action report SD write failed",4.0f);
@@ -5092,36 +5231,10 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
     } else if((pressed&VPAD_BUTTON_Y)&&!(action&VPAD_BUTTON_X)) {
         if(state==idle) {
-            // Install the two proven marker hooks only on demand, never during Aroma boot.
-            const bool markers=installTargetHook()&&installMarkerModelHook();
-            markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
-            markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
-            touchZoomEnabled=true;touchMapTick=0;controlsDrawn=0;clearIconTouch();
-            visualControls=installMarkerModelHook()&&installControlDrawHook();
-            begin(textureRouteMode);
-            if(state==recording) {
-                markerTrial=markers;
-                if(markers)installDirectHook();
-                // Keep native fast travel exactly on the hardware-proven route.
-                const bool scanReady=installDiagnostics();
-                loadingMirrorReady=scanReady&&installTravelSceneHook();
-                menuMirrorReady=scanReady;
-                menuFrameTick=0;menuCopyTick=0;
-                if(loadingMirrorReady)installLoadingFinalizerHook();
-                // Default to the reduced native target at every native zoom level.
-                const bool hdDefault=markers&&installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu;
-                if(hdDefault){hdCachePrevious=0;hdRequested=true;}
-                note(hdDefault?"Sheikah Slate U: native 426x240 ON":markers?"Sheikah Slate U: native 192x192 fallback":"Sheikah Slate U: compass ON (markers unavailable)",2.0f);
-            } else note("Sheikah Slate U: not ready - retry in gameplay",3.0f);
+            if(configuredSlate.load()){slateWanted=true;activateSlate(true);}
+            else note("Sheikah Slate U: disabled in Aroma",2.0f);
         } else if(state==recording&&liveRoute) {
-            // Restore auto only if we still own a native level, before
-            // shutting off the live route. The flag itself is non-save.
-            if(zoomManager&&!nativeZoomCommand(0,true))
-                note("Native scale could not be restored; game owns it or flag unavailable",3.0f);
-            stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
-            touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
-            hdRequested=false;hdReadySource=0;markerTrial=false;previewMode=0;state=stopping;
-            note("Sheikah Slate U: OFF",2.0f);
+            slateWanted=false;deactivateSlate();
         }
     } else if(state==recording&&liveRoute&&(pressed&zoomButtons)&&!(action&(VPAD_BUTTON_X|VPAD_BUTTON_Y))) {
         if((action&(VPAD_BUTTON_R|VPAD_BUTTON_ZR))==(VPAD_BUTTON_R|VPAD_BUTTON_ZR)) {
@@ -5219,6 +5332,8 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
             else if(++native::bgMisses>=4){native::routeBgPane=0;native::routeTextPane=0;native::bgMisses=0;}
             if(native::pad.swapped)native::routeTextPane=0;
             if(!native::pad.touchMapReady)native::touchMapTick=0;
+            if(native::pad.seenBg&&!native::pad.touchMapReady)native::placeholderTick=uint32_t(OSGetTime());
+            else native::placeholderTick=0;
         }
         native::routeDrcOwner=0;
     }
@@ -5692,15 +5807,16 @@ static bool installTargetHook() {
     if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
     ++hookCount;targetReady=active;return active;
 }
-static bool installDiagnostics() {
+static bool installScanHook() {
     if(diagTried)return diagReady;
     diagTried=true;
-    if(!installTargetHook()||hookCount>=sizeof handles/sizeof handles[0])return false;
+    if(hookCount>=sizeof handles/sizeof handles[0])return false;
     function_replacement_data_t h=REPLACE_FUNCTION_FOR_PROCESS(GX2CopyColorBufferToScanBuffer,LIBRARY_GX2,GX2CopyColorBufferToScanBuffer,FP_TARGET_PROCESS_GAME);
     bool active=false;
     if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
     ++hookCount;diagReady=active;return active;
 }
+static bool installDiagnostics() {return installTargetHook()&&installScanHook();}
 static bool installMarkerModelHook() {
     if(geoHooksTried)return (geoHooksMask&(1u<<5))!=0;
     geoHooksTried=true;
