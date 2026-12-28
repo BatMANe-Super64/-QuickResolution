@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.119
+# Native Map Probe / Sheikah Slate U v0.0.120
 
-Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring for fast travel and additional native scene/save-load requests. TV+Y enables or disables the Slate with native 426x240 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. TV+Y enables or disables the Slate with native 426x240 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -498,3 +498,8 @@ Preserve the proven fast-travel departure and arrival path. Also arm on direct, 
 ## v0.0.119 — reduced raster workload
 
 Use a 426x240 native capture target by default at all zoom levels (102,240 pixels versus 409,920; 75.06% fewer target pixels). Keep the physical 854x480 GamePad output, original logical projection, texture guards, input mapping, native cache handoff, 192x192 toggle/fallback, and v118 loading mirror unchanged. The hardware trace sampled 90x90 terrain textures; the precise visible texel density at closest zoom remains unmeasured. This is an experimental performance target, not a measured optimum.
+
+
+## v0.0.120 — native paused-menu mirror
+
+Retain the hardware-confirmed 426x240 target and restore the exact v116 fast-travel loading trigger after the title-load slowdown report; remove general scene/save-load mirroring so initial/title loads use stock behavior. The cause of the title-load report is not established. Mirror only a fresh native paused TV map frame (known map mode 1 and visible named panes), or a TV layout frame with an allocated slot 0x20 pause-menu receiver matching the v208 class vtables and a live layout pointer while the live Slate is absent. The inventory candidate derives from uiLowBranch18.cpp and uiLowBranch14.cpp in the v208 decompilation. It is unconfirmed on hardware. Never mirror on map absence alone, never enumerate markers or menu items, and never modify native pause/menu input. Separate bounded scan state yields immediately to fast-travel loading or a fresh live Slate frame. No extra scan transfer during ordinary gameplay; one native scan transfer during a confirmed menu. Test inventory, full map, fast travel and initial load independently.
