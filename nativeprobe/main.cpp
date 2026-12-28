@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.130. Opt-in adaptive native map resolution.
+// Super64 Native Map Probe v0.0.131. Settle native zoom before changing adaptive map resolution.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -43,7 +43,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.130");
+WUPS_PLUGIN_VERSION("v0.0.131");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -66,6 +66,7 @@ static std::atomic<uint32_t> latched{0};
 static std::atomic_flag zoomGate=ATOMIC_FLAG_INIT;
 static std::atomic<uintptr_t> zoomManager{0};
 static std::atomic<int> zoomExpected{-1};
+static std::atomic<uint32_t> zoomChangeTick{0};
 static constexpr uintptr_t zoomActionSite=0x02136C20u,zoomSetterSite=0x02E17504u;
 static constexpr uintptr_t zoomGetterSite=0x0320FADCu,gdtManagerGlobal=0x1046D5B0u,safeStringVtable=0x10263910u;
 static constexpr char zoomFlagName[]="App_Map_ForceSetScaleLevelWhenMiniMap";
@@ -118,10 +119,6 @@ struct HDSize { unsigned width,height; };
 // Baseline, moderate intermediate tiers, widest manual view. Auto remains baseline.
 static constexpr HDSize hdSizes[]={{426,240},{456,256},{480,270},{512,288}};
 static constexpr unsigned hdTierCount=sizeof(hdSizes)/sizeof(hdSizes[0]);
-static unsigned hdDesiredTier() {
-    const int level=zoomExpected.load(std::memory_order_relaxed);
-    return configuredAdaptive.load(std::memory_order_relaxed)&&level>=0&&level<3?unsigned(3-level):0u;
-}
 static bool hdSupportedSize(unsigned width,unsigned height) {
     for(const auto& size:hdSizes)if(width==size.width&&height==size.height)return true;
     return false;
@@ -140,6 +137,16 @@ struct alignas(64) HDTarget {
 static HDTarget hdTargets[hdTierCount]{};
 static unsigned hdFrameTier=0; // native render owner only
 static std::atomic<unsigned> hdCompletedTier{0};
+static unsigned hdDesiredTier() {
+    if(!configuredAdaptive.load(std::memory_order_relaxed))return 0;
+    auto tick=zoomChangeTick.load(std::memory_order_relaxed);
+    // Keep the last completed target during native zoom interpolation. Repeated
+    // presses restart the settle interval and only the final level allocates.
+    if(tick&&(uint32_t(OSGetTime())-tick<uint32_t(OSMillisecondsToTicks(650))||
+       !zoomChangeTick.compare_exchange_strong(tick,0)))return hdCompletedTier.load(std::memory_order_relaxed);
+    const int level=zoomExpected.load(std::memory_order_relaxed);
+    return level>=0&&level<3?unsigned(3-level):0u;
+}
 static bool hdBound=false,hdVP=false,hdSC=false,hdFault=false;
 static uintptr_t hdFrameSource=0,hdPendingSource=0;
 static constexpr unsigned hdCacheColor=unsigned(GX2_INVALIDATE_MODE_COLOR_BUFFER),hdCacheTexture=unsigned(GX2_INVALIDATE_MODE_TEXTURE);
@@ -1030,6 +1037,7 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     }
     // Never replace a game-driven forced level (e.g. a mission) that we did not own.
     if(zoomManager!=manager||current!=zoomExpected) {
+        if(zoomExpected.load()!=-1)zoomChangeTick=uint32_t(OSGetTime());
         zoomManager=0;zoomExpected=-1;
     }
     if(current!=-1&&!zoomManager) {
@@ -1056,6 +1064,7 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     // The original action passes precisely (s32 level, false). The flag's
     // game-data declaration allows -1..3, is non-save and defaults to -1.
     using SetScale=void(*)(int,uint32_t);
+    zoomChangeTick=uint32_t(OSGetTime());
     reinterpret_cast<SetScale>(setter)(wanted,0);
     zoomManager=wanted==-1?0:manager;zoomExpected=wanted;
     if(!quiet) {
@@ -3595,7 +3604,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.130 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.131 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3679,7 +3688,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.130\n");
+    fprintf(f,"END NativeMapProbe v0.0.131\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3688,7 +3697,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.130 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.131 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3704,13 +3713,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.130\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.131\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.130 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.131 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3721,7 +3730,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.130\n");
+    fprintf(out,"END NativeMapActions v0.0.131\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3732,7 +3741,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.130 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.131 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3751,7 +3760,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.130\n");
+    fprintf(f,"END NativeMapPan v0.0.131\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3922,7 +3931,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.130 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.131 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -4081,14 +4090,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.130\n");
+    fprintf(f,"END NativeMapTravel v0.0.131\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.130 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.131 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -5119,7 +5128,7 @@ ON_APPLICATION_START() {
     state=idle;message=0;latched=0;stop=false;liveRoute=false;
     hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
-    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
+    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomChangeTick=0;zoomGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
     loadingMirrorReady=false;loadingMirrorState=0;loadingArmTick=0;loadingMirrorTick=0;loadingActiveTick=0;loadingTvMapTick=0;loadingHandoffTick=0;loadingSawGap=false;loadingArms=0;loadingCopies=0;loadingReturns=0;loadingDepartures=0;loadingHandoffs=0;

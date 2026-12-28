@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.130
+# Native Map Probe / Sheikah Slate U v0.0.131
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; optional Aroma Adaptive map resolution (experimental) uses 426x240 / 456x256 / 480x270 / 512x288 from nearest to widest manual level while automatic zoom remains 426x240; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -545,3 +545,7 @@ Hardware confirmed the retained shrine map but observed a single TV frame on exi
 ## v0.0.130 — opt-in adaptive native map resolution
 
 The established 426x240 baseline remains default. New persisted Aroma setting Adaptive map resolution (experimental) selects 426x240 at manual level 3 and automatic mode, 456x256 at level 2, 480x270 at level 1, and 512x288 at level 0. Only the existing event-driven manual zoom selection is used; no per-frame game-data query or extra draw pass. Lazy plugin-owned render targets stay alive until title exit, with allocation failure falling back to the baseline, and the most recently cache-completed tier remains available to the shrine fallback. Preserve the projection, logical hit testing, existing native cache handoff and menu/loading scan routes. Maximum adaptive target is 44% more pixels than the baseline, still 64% fewer than 854x480. This is a visual/performance experiment, not a guarantee of sharper terrain or unchanged frame rate.
+
+## v0.0.131 — adaptive zoom settling
+
+Hardware confirmed improved appearance at all adaptive levels, but a glitch at zoom initiation. Stamp the existing native zoom command before calling the setter. Keep the prior cache-completed render target for 650 ms after the most recent zoom edge, then choose only the final requested tier at the existing guarded target bind. Repeated zoom inputs postpone the resolution change, avoiding simultaneous native zoom interpolation and target-size changes. No new game-data reads, GPU copies or render passes. Baseline and adaptive tier dimensions unchanged. Test whether the visual glitch moves to target activation or disappears.
