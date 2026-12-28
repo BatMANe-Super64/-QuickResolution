@@ -1,4 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.172
+# Native Map Probe / Sheikah Slate U v0.0.173
+
+Experimental inventory equip evidence build: arm TV+ZR in gameplay, open inventory, tap an unequipped weapon, wait for the cursor, press A to open the native action menu, wait one second, press A to equip, wait one second. Optionally select food and open its action menu without consuming it. Save with TV+ZR. The bounded EQUIP_TRACE records native receiver/registry snapshots and visible pane identities after physical A edges; it does not inject input or equip anything automatically. The v0.1 RC remains unchanged on experiment/native-map-route.
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
