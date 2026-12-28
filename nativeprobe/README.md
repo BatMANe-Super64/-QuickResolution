@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.153
+# Native Map Probe / Sheikah Slate U v0.0.154
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -637,3 +637,7 @@ A B press in the full map may merely dismiss a native submenu; preserve a separa
 ## v0.0.153 — native sensor and map breathing evidence
 
 Only when the existing TV+ZR trace is explicitly armed, find the documented MainScreen Pa_Sensor_00 subtree in actual TV layout calls and capture bounded animation/opacity/transform samples. Also record existing vertex and pixel uniform uploads during the verified live DRC map picture, along with its native breathing alpha. The optional pixel-register hook forwards the original upload unchanged. This identifies real detection animation and a safe tint input rather than guessing sensor events or changing the map renderer. No additional GPU draws, no shader changes, no unarmed sensor traversal. Test with sensor quiet then detecting a shrine, ideally in Pro HUD mode. Preserve v152 behavior.
+
+## v0.0.154 — compile fix
+
+Move the sensor probe reset after the complete native guard if/else. No functional changes to v153.
