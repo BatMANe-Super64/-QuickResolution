@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.147
+# Native Map Probe / Sheikah Slate U v0.0.148
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -613,3 +613,7 @@ The v145 hardware trace confirmed inventory item-grid geometry, but no full-map 
 ## v0.0.147 — explicit menu ownership and full-map touch trial
 
 Hardware v146 misclassified an inventory tap as map because the map object remained live. Explicit physical Plus ownership now overrides background map evidence for touch classification and trace. A touch inside a deliberate Minus-opened full map projects into the confirmed terrain transform on the native completed TV layout. Only numeric feedback crosses to VPAD; bounded ordinary left-stick panning starts after touch release, stops on physical input, menu change, stale copy/geometry, divergence or timeout; never sends A or changes native travel. Inventory stays diagnostic until the actual focus is identified. Hardware test required.
+
+## v0.0.148 — inventory focus evidence
+
+Hardware v147 correctly distinguished inventory and map taps and captured the real inventory grid. The standalone cursor pane has a zero model origin even when it draws actual selection highlights. When armed, record the verified native cursor receiver, its projection and existing drawing uniforms on the tapped inventory, plus a delayed sample automatically after physical D-pad movement. Report actual item hit locations from live slot geometry. No GPU work, no generated inventory inputs, no changes to fast travel or the map touch trial.
