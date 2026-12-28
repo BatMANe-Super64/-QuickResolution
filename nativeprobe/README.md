@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.113
+# Native Map Probe / Sheikah Slate U v0.0.114
 
 Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring (hardware test pending). TV+Y enables or disables the Slate; TV+X+Y toggles the native HD target. Install only MapProbe.wps.
 
@@ -471,3 +471,7 @@ Exact non-shrine marker records can use the common native travel confirmation pa
 ## v0.0.113 — mirror native scene loading to GamePad
 
 When Slate is enabled, install only the existing scan-copy hook and signature-checked native scene request hook (no diagnostic session). Arm on the verified scene caller 02138828 with flags 2/mode 0, wait until the live Slate draw is no longer fresh, then mirror the original wide TV scan source to DRC using the native GX2 scan transfer. Skip a subsequent stock DRC transfer only while a recent mirrored frame exists. Restore regular DRC output as soon as the live map draw returns; bounded safety timeout and Slate-off reset. No cached TV colorbuffer pointers, no per-frame marker lookup, no extra GPU operations during gameplay. Loading may add a scan transfer; source-size scaling and scene timing require hardware confirmation. Other scene-request shapes are not yet enabled.
+
+## v0.0.114 — hide shared confirmation focus candidate
+
+The v109 trace records a separate root in UI registry slot 37, RootPane at +0x2628, N_All_00 at +0x26D0 and drawInfo at +0x2240. Treat it as the candidate shared menu focus highlight reported still visible after dialog suppression. Suppress its exact observed visual root only while the matching Slate dialog is active or finishing its cancellation fade, with registry slots, names, parents, caller and gameplay mode checked. Do not change A/B or native focus input. Fullscreen stock map, loading mirror and native map rendering unchanged. Hardware confirmation required for the candidate focus layer.
