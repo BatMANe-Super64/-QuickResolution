@@ -1,4 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.173
+# Native Map Probe / Sheikah Slate U v0.0.174
+
+v0.0.174: remove the unnecessary mirror-receiver prerequisite from the armed A-edge trace; capture both inventory registry candidates on TV submission.
 
 Experimental inventory equip evidence build: arm TV+ZR in gameplay, open inventory, tap an unequipped weapon, wait for the cursor, press A to open the native action menu, wait one second, press A to equip, wait one second. Optionally select food and open its action menu without consuming it. Save with TV+ZR. The bounded EQUIP_TRACE records native receiver/registry snapshots and visible pane identities after physical A edges; it does not inject input or equip anything automatically. The v0.1 RC remains unchanged on experiment/native-map-route.
 
