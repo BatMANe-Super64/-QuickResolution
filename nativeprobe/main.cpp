@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.183. Native Sheikah sensor adaptive blue breathing.
+// Super64 Native Map Probe v0.0.184. Native Sheikah sensor adaptive blue breathing.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -40,11 +40,12 @@
 #include <cstring>
 #include <new>
 #include <cmath>
+#include <algorithm>
 
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("0.1.11");
+WUPS_PLUGIN_VERSION("0.1.12");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -85,6 +86,22 @@ static std::atomic<uint32_t> latched{0};
 static std::atomic_flag zoomGate=ATOMIC_FLAG_INIT;
 static std::atomic<uintptr_t> zoomManager{0};
 static std::atomic<int> zoomExpected{-1};
+// Opening the actual world map is independent of the native minimap flag.
+// Only a deliberate Minus edge arms a bounded stock zoom input.
+static std::atomic<uint32_t> worldZoomRequest{0},worldZoomFrame{0};
+static std::atomic<float> worldZoomScale{0.0f};
+static uint32_t worldZoomStarted=0,worldZoomProgress=0,worldZoomSeen=0;
+static float worldZoomLastScale=0.0f;
+static int worldZoomDirection=1;
+static bool worldZoomReversed=false;
+static void cancelWorldOpenZoom(){
+    worldZoomRequest=0;worldZoomFrame=0;
+    worldZoomStarted=worldZoomProgress=worldZoomSeen=0;
+    worldZoomLastScale=0.0f;worldZoomDirection=1;worldZoomReversed=false;
+}
+static void armWorldOpenZoom(uint32_t now){
+    cancelWorldOpenZoom();worldZoomRequest=now;
+}
 static constexpr uintptr_t zoomActionSite=0x02136C20u,zoomSetterSite=0x02E17504u;
 static constexpr uintptr_t zoomGetterSite=0x0320FADCu,gdtManagerGlobal=0x1046D5B0u,safeStringVtable=0x10263910u;
 static constexpr char zoomFlagName[]="App_Map_ForceSetScaleLevelWhenMiniMap";
@@ -3983,6 +4000,20 @@ static bool holdFrozenScan(uint32_t now) {
         !(intent&&now-intent<=uint32_t(OSMillisecondsToTicks(4000)))&&
         !(menu&&now-menu<=uint32_t(OSMillisecondsToTicks(1500)));
 }
+static void sampleWorldOpenZoom(uint32_t now){
+    const auto request=worldZoomRequest.load();
+    if(!request||retainedMenuButton.load()!=VPAD_BUTTON_MINUS||
+       now-request>uint32_t(OSMillisecondsToTicks(2400)))return;
+    const auto ui=inspectUI();
+    if(!ui.modeOK||ui.mapMode!=1||!ui.map.nameOK||!ui.icon.nameOK||!visiblePane(ui.map.ptr))return;
+    const auto field=stockChild(ui.map.ptr,"N_Field_00");
+    const auto sr=field?stockChild(field,"N_MapSR_00"):0;
+    const auto terrain=sr?stockChild(sr,"N_MapT_00"):0;
+    float m[12]{};
+    if(!terrain||!readAffine(terrain+0x48,m)||m[0]<0.005f||m[0]>8.0f||
+       std::fabs(m[0]-m[5])>0.002f||std::fabs(m[1])+std::fabs(m[4])>0.01f)return;
+    worldZoomScale=m[0];worldZoomFrame=now;
+}
 static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     if(!menuMirrorReady.load(std::memory_order_relaxed)||!enabled||!slateWanted.load()||
        (!preGameMirror.load()&&(!liveRoute||state!=recording))||loadingMirrorState.load(std::memory_order_relaxed)){
@@ -4010,6 +4041,7 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     }
     if(state!=recording||!liveRoute)return 0;
     if(dst==GX2_SCAN_TARGET_TV){
+        if(worldZoomRequest.load())sampleWorldOpenZoom(now);
         captureEquipSnapshot(now);
         const bool liveInventory=inventoryScanReady(now);
         if(equipAutoPhase.load()==1||equipAutoPhase.load()==3)sampleEquipAuto(now);
@@ -4131,7 +4163,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.183 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.184 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -4215,7 +4247,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.183\n");
+    fprintf(f,"END NativeMapProbe v0.0.184\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -4224,7 +4256,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.183 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.184 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -4240,13 +4272,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.183\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.184\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.183 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.184 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -4257,7 +4289,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.183\n");
+    fprintf(out,"END NativeMapActions v0.0.184\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -4268,7 +4300,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.183 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.184 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -4287,7 +4319,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.183\n");
+    fprintf(f,"END NativeMapPan v0.0.184\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -4473,7 +4505,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.183 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.184 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"PRO_HUD samples=%u\n",proHudCount);
@@ -4750,14 +4782,14 @@ static bool writeTravelTrace() {
     }
     writeRouteResearch(f);
     fprintf(f,"SLATE_PRO enabled=%u hudSkipped=%u mapSkipped=%u\n",unsigned(configuredSlatePro.load()),slateProHudHidden.load(),slateProMapHidden.load());
-    fprintf(f,"END NativeMapTravel v0.0.183\n");
+    fprintf(f,"END NativeMapTravel v0.0.184\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.183 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.184 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -5706,6 +5738,51 @@ static void applyMenuAimDrive(VPADStatus* b,unsigned count,uint32_t packed) {
     const float y=float(int16_t(packed&0xffffu))/32767.0f;
     for(unsigned i=0;i<count;++i){b[i].leftStick.x=x;b[i].leftStick.y=y;}
 }
+static void serviceWorldOpenZoom(VPADStatus* b,unsigned count){
+    const auto request=worldZoomRequest.load();
+    if(!request||!count)return;
+    const auto now=uint32_t(OSGetTime()),frame=worldZoomFrame.load(),copy=menuCopyTick.load();
+    if(!slateWanted.load()||!liveRoute||state!=recording||retainedMenuButton.load()!=VPAD_BUTTON_MINUS||
+       preGameMirror.load()||loadingMirrorState.load()||promptState.load()||directRequestEpoch.load()||
+       stockPanState.load()||menuAimActive.load()||now-request>uint32_t(OSMillisecondsToTicks(2400))){
+        cancelWorldOpenZoom();return;
+    }
+    bool openingHeld=false;
+    for(unsigned i=0;i<count;++i){
+        const auto& p=b[i];
+        const auto keys=(p.hold|p.trigger)&~stockRepeatMask;
+        openingHeld|=bool(keys&VPAD_BUTTON_MINUS);
+        if((keys&~VPAD_BUTTON_MINUS)||std::fabs(p.leftStick.x)>0.15f||std::fabs(p.leftStick.y)>0.15f||
+           std::fabs(p.rightStick.x)>0.15f||std::fabs(p.rightStick.y)>0.15f||
+           p.tpNormal.touched||p.tpFiltered1.touched||p.tpFiltered2.touched){cancelWorldOpenZoom();return;}
+    }
+    if(openingHeld||!frame||now-frame>uint32_t(OSMillisecondsToTicks(120))||
+       !copy||now-copy>uint32_t(OSMillisecondsToTicks(150))||menuTouchKind.load()!=1)return;
+    const float scale=worldZoomScale.load();
+    if(!worldZoomSeen){worldZoomSeen=now;return;}
+    if(now-worldZoomSeen<uint32_t(OSMillisecondsToTicks(100)))return;
+    if(!worldZoomStarted){worldZoomStarted=worldZoomProgress=now;worldZoomLastScale=scale;}
+    else {
+        const float delta=scale-worldZoomLastScale;
+        const float tolerance=std::max(0.0004f,std::fabs(worldZoomLastScale)*0.004f);
+        if(delta>tolerance){worldZoomProgress=now;worldZoomLastScale=scale;}
+        else if(delta<-tolerance&&!worldZoomReversed){
+            // Determine direction from actual native scale rather than
+            // assuming a control polarity on every controller setup.
+            worldZoomDirection=-worldZoomDirection;worldZoomReversed=true;
+            worldZoomProgress=now;worldZoomLastScale=scale;
+        }else if(delta<-tolerance&&worldZoomReversed){
+            // A moving opening animation may briefly change scale;
+            // stop rather than keep issuing a direction that zooms out.
+            cancelWorldOpenZoom();return;
+        }
+    }
+    if(now-worldZoomProgress>uint32_t(OSMillisecondsToTicks(420))||
+       now-worldZoomStarted>uint32_t(OSMillisecondsToTicks(1600))){
+        cancelWorldOpenZoom();return;
+    }
+    for(unsigned i=0;i<count;++i)b[i].rightStick.y=float(worldZoomDirection);
+}
 static void serviceMenuAim(VPADStatus* b,unsigned count) {
     if(!menuAimActive.load(std::memory_order_relaxed)||!count)return;
     const auto now=uint32_t(OSGetTime()),copied=menuCopyTick.load();
@@ -6510,7 +6587,7 @@ static void toggleTravelProbe() {
         }
         for(auto& n:equipDiagCount)n=0;
         travelTraceState=1;travelTraceGate.clear();
-        showLaunchNotice("Inventory trace v0.0.183: RECORDING",4.0f);
+        showLaunchNotice("Inventory trace v0.0.184: RECORDING",4.0f);
     } else if(mode==1) {
         if(travelTraceGate.test_and_set()){showLaunchNotice("Inventory trace: busy, retry TV+ZR",2.0f);return;}
         travelSaveReason=1;travelTraceState=2;travelTraceGate.clear();
@@ -6852,6 +6929,7 @@ ON_APPLICATION_START() {
     hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
+    cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
     loadingMirrorReady=false;loadingMirrorState=0;loadingArmTick=0;loadingMirrorTick=0;loadingActiveTick=0;loadingTvMapTick=0;loadingHandoffTick=0;loadingSawGap=false;loadingArms=0;loadingCopies=0;loadingReturns=0;loadingDepartures=0;loadingHandoffs=0;
@@ -7100,10 +7178,15 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         const auto menuEdge=p.trigger&(VPAD_BUTTON_MINUS|VPAD_BUTTON_PLUS);
         if(menuEdge){
+            const auto previous=retainedMenuButton.load();
+            cancelWorldOpenZoom();
+            if(menuEdge==VPAD_BUTTON_MINUS&&previous==0&&map&&now-map<=uint32_t(OSMillisecondsToTicks(180)))
+                armWorldOpenZoom(now);
             fullMapCancelOwner=false;menuAimActive=false;inventoryNavActive=false;inventoryNavCollect=false;
             retainedMenuButton=retainedMenuButton.load()==menuEdge?0u:menuEdge;interiorMenuTick=now;resetEquipAuto();
             if(retainedMenuButton.load()!=VPAD_BUTTON_PLUS)clearInventoryMirror();
         } else if((p.trigger&VPAD_BUTTON_B)&&(retainedMenuButton.load()||fullMapCancelOwner.load())){
+            cancelWorldOpenZoom();
             fullMapCancelOwner=fullMapTouchOwned();menuAimActive=false;inventoryNavActive=false;inventoryNavCollect=false;
             // B may close a native inventory action popup, not the inventory.
             if(retainedMenuButton.load()!=VPAD_BUTTON_PLUS||!currentInventoryDraw(now))retainedMenuButton=0;
@@ -7258,6 +7341,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             }
         }
     }
+    serviceWorldOpenZoom(buffers,numSamples);
     serviceMenuAim(buffers,numSamples);
     serviceInventoryNav(buffers,numSamples);
     serviceEquipAuto(buffers,numSamples);
