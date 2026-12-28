@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.142
+# Native Map Probe / Sheikah Slate U v0.0.143
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -593,3 +593,7 @@ On a new contact only, allow original VPAD touchscreen samples through when a re
 ## v0.0.142 — restore v140 touch isolation
 
 Hardware v141 found neither stock mirrored menu accepts the passed-through touch input, and reported a native selection-busy refusal after returning to the live map. Remove the entire v141 touch passthrough experiment, restoring the last good v140 input path. Do not bypass or clear the native selection gate. Retest normal map/inventory exit and live fast travel before implementing custom menu touch selection.
+
+## v0.0.143 — native menu touch navigation trial
+
+Keep raw touchscreen isolation. In the verified freshly mirrored full map, project a tapped pixel into the native terrain model, then steer ordinary stick input toward that terrain-local point using the real native cursor. In the validated mirrored inventory, try bounded ordinary D-pad focus steps toward a tap within the left item grid using the native standalone focus pane. Both are experimental geometry assumptions, stop on physical input, stale mirror, modal, menu change, no progress or timeout, and never synthesize A/equip/travel. For an idle manager with the exact active native confirmation and gate value 0x01000000, issue one ordinary B to recover a stale selection, and reprepare once only if the game clears the gate itself. Do not write the gate. Silence guard-6 rejection notifications while retaining native eligibility restrictions. No additional GPU operations or continuous marker scans. Hardware test required.
