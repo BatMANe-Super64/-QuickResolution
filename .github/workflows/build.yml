@@ -42,9 +42,16 @@ jobs:
           if fl&0x8000000: names=zlib.decompress(names[4:])
           assert b'.wups.hooks' in names and b'.wups.load' not in names
           PY
+      - name: Read plugin version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^WUPS_PLUGIN_VERSION("\([^"]*\)");$/\1/p' nativeprobe/main.cpp)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: SheikahSlateU-v0.1.7-equip-probe
+          name: SheikahSlateU-v${{ steps.version.outputs.version }}-equip-probe
           path: MapProbe.wps
           if-no-files-found: error
