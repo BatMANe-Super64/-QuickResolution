@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.151
+# Native Map Probe / Sheikah Slate U v0.0.152
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -629,3 +629,7 @@ Full-map taps now search the actual marker draw groups on one completed post-tou
 ## v0.0.151 — continuous full-map panning
 
 Replace v150 stop/start fine-alignment pulses with continuous eased analog steering, render-measured velocity, predictive braking, native coast and at most one continuous residual correction. Retain the one-touch marker snap radius, normal manual input cancellation, and fresh native map/mirror validation. A brief render-lock collision may reuse only the recent validated numeric command in the same retained Minus session; no pointer reads in the input path. No changes to inventory selection or live fast travel. No additional GPU operations or continuous marker scanning. Hardware retest required.
+
+## v0.0.152 — cancel and immediate reselection
+
+A B press in the full map may merely dismiss a native submenu; preserve a separate touch-ownership ticket until actual live gameplay returns or the user switches screens. This ticket is never used to force mirroring. On live Slate, raw release rearms contact detection while filtered samples remain drained. A new tap during the prior native B cancellation is retained and replayed only after the same prompt is confirmed closed and the live map is fresh; normal native eligibility/selection guards remain. Briefly defer new native prompt preparation for 180 ms after closure. Preserve v151 pan and v150 inventory navigation. Hardware retest required.
