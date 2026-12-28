@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.131
+# Native Map Probe / Sheikah Slate U v0.0.132
 
-Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; optional Aroma Adaptive map resolution (experimental) uses 426x240 / 456x256 / 480x270 / 512x288 from nearest to widest manual level while automatic zoom remains 426x240; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Aroma Adaptive map resolution (experimental) is ON by default and uses 426x240 / 456x256 / 480x270 / 512x288 from nearest to widest manual level while automatic zoom remains 426x240; switching adaptive OFF retains 426x240 at all levels. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -549,3 +549,7 @@ The established 426x240 baseline remains default. New persisted Aroma setting Ad
 ## v0.0.131 — adaptive zoom settling
 
 Hardware confirmed improved appearance at all adaptive levels, but a glitch at zoom initiation. Stamp the existing native zoom command before calling the setter. Keep the prior cache-completed render target for 650 ms after the most recent zoom edge, then choose only the final requested tier at the existing guarded target bind. Repeated zoom inputs postpone the resolution change, avoiding simultaneous native zoom interpolation and target-size changes. No new game-data reads, GPU copies or render passes. Baseline and adaptive tier dimensions unchanged. Test whether the visual glitch moves to target activation or disappears.
+
+## v0.0.132 — default adaptive resolution
+
+Enable adaptive resolution by default when no valid saved preference exists; preserve explicit saved ON/OFF. The primary Slate activation setting remains opt-in. Hardware confirmed improved clarity at all tiers, but a transient single-layer glitch remains during zoom. Use the hardware-confirmed 426x240 target throughout the existing 650 ms zoom-settle interval rather than keeping the previous (possibly larger) target. Apply the selected higher-detail tier after settling. This targets the observed regression during native zoom interpolation without additional game-data reads or rendering passes. Hardware retest required.
