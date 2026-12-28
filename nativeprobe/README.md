@@ -1,4 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.177
+# Native Map Probe / Sheikah Slate U v0.0.178
+
+v0.0.178: v177 identified exact selected PouchItem at the inventory receiver +0x1B80; record the pre-A focus and allow the exact hardware-confirmed equip flag wrapper signature and caller. Preserve forwarding and capture only while manually armed.
 
 v0.0.177: restore recording, saving and save-result notifications for the experimental trace only. A fresh TV+ZR after a successful save arms the next recording directly.
 

@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.177. Native Sheikah sensor adaptive blue breathing.
+// Super64 Native Map Probe v0.0.178. Native Sheikah sensor adaptive blue breathing.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -44,7 +44,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("0.1.5");
+WUPS_PLUGIN_VERSION("0.1.6");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -219,6 +219,9 @@ static EquipPress equipPresses[equipPressMax]{};
 static std::atomic<unsigned> equipTraceActive{0};
 static std::atomic_flag equipTraceGate=ATOMIC_FLAG_INIT;
 static unsigned equipPressCount=0;
+struct EquipFocusRow {uint32_t tick;unsigned xy,type,flag;uintptr_t receiver,item;char name[64];};
+static EquipFocusRow equipFocusRows[12]{};
+static unsigned equipFocusCount=0;
 static std::atomic<bool> equipTraceSession{false};
 static std::atomic<unsigned> inventoryMiss{0};
 static std::atomic<uint32_t> inventoryType32{0},inventoryType33{0};
@@ -3705,6 +3708,17 @@ static uintptr_t inventorySlot(const UI& ui,unsigned slot) {
     const auto array=readPtr(ui.manager+0x18);
     return array?readPtr(array+slot*4):0;
 }
+static void captureEquipFocus(uint32_t tick,unsigned xy) {
+    if(travelTraceState.load(std::memory_order_relaxed)!=1||equipTraceGate.test_and_set())return;
+    struct Unlock {~Unlock(){equipTraceGate.clear();}} unlock;
+    if(travelTraceState.load()!=1||equipFocusCount>=12||
+       (equipFocusCount&&equipFocusRows[equipFocusCount-1].tick==tick))return;
+    auto& row=equipFocusRows[equipFocusCount++];row={};row.tick=tick;row.xy=xy;
+    const auto ui=inspectUI();row.receiver=inventorySlot(ui,0x2e);
+    if(!row.receiver)return;
+    row.item=readPtr(row.receiver+0x1b80);
+    if(row.item){readWord(row.item+8,row.type);readWord(row.item+0x14,row.flag);traceCString(readPtr(row.item+0x18),row.name);}
+}
 static void captureEquipPouch(EquipSnapshot& snap) {
     // WiiXLaunch v208 PauseMenuDataMgr list and PouchItem offsets.
     const auto global=translateData(0x10469978u);
@@ -3994,7 +4008,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.177 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.178 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -4078,7 +4092,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.177\n");
+    fprintf(f,"END NativeMapProbe v0.0.178\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -4087,7 +4101,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.177 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.178 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -4103,13 +4117,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.177\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.178\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.177 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.178 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -4120,7 +4134,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.177\n");
+    fprintf(out,"END NativeMapActions v0.0.178\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -4131,7 +4145,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.177 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.178 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -4150,7 +4164,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.177\n");
+    fprintf(f,"END NativeMapPan v0.0.178\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -4336,7 +4350,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.177 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.178 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"PRO_HUD samples=%u\n",proHudCount);
@@ -4447,12 +4461,19 @@ static bool writeTravelTrace() {
     if(!equipTraceGate.test_and_set()){
         fprintf(f,"EQUIP_TRACE presses=%u native=%u actorHook=%u flagHook=%u\n",equipPressCount,equipNativeCount,unsigned(equipActorActive),unsigned(equipFlagActive));
         writeTravelGuard(f,"equip-actor",equipActorGuard);writeTravelGuard(f,"equip-flag",equipFlagGuard);
+        for(unsigned i=0;i<equipFocusCount;++i){
+            const auto& r=equipFocusRows[i];
+            fprintf(f," EQUIP_FOCUS tick=%u touch=%u,%u receiver=%08X item=%08X type=%u flag=%08X name=%s\n",r.tick,r.xy&0xffff,r.xy>>16,unsigned(r.receiver),unsigned(r.item),r.type,r.flag,r.name);
+        }
         for(unsigned i=0;i<equipNativeCount;++i){
             const auto& n=equipNativeEvents[i];
             fprintf(f," EQUIP_NATIVE kind=%u ms=%u press=%u caller=%08X thread=%08X args=",n.kind,n.ms,n.serial,n.caller,n.thread);
             for(unsigned j=0;j<n.argc;++j)fprintf(f," %08X",n.args[j]);
             fprintf(f," name=%s stack=",n.name);for(unsigned j=0;j<n.stackCount;++j)fprintf(f," %08X",n.stack[j]);fputc('\n',f);
-            if(mainModule>=0&&n.caller&&i<12)requestCodeWindow(f,modules[mainModule],translateText(n.caller),40,40,"EQUIP_CODE");
+            if(mainModule>=0&&n.caller&&i<12){
+                requestCodeWindow(f,modules[mainModule],translateText(n.caller),64,64,"EQUIP_CODE");
+                if(n.stackCount&&n.stack[0])requestCodeWindow(f,modules[mainModule],translateText(n.stack[0]),32,32,"EQUIP_PARENT_CODE");
+            }
         }
         for(unsigned i=0;i<equipPressCount;++i){
             const auto& p=equipPresses[i];
@@ -4603,14 +4624,14 @@ static bool writeTravelTrace() {
     }
     writeRouteResearch(f);
     fprintf(f,"SLATE_PRO enabled=%u hudSkipped=%u mapSkipped=%u\n",unsigned(configuredSlatePro.load()),slateProHudHidden.load(),slateProMapHidden.load());
-    fprintf(f,"END NativeMapTravel v0.0.177\n");
+    fprintf(f,"END NativeMapTravel v0.0.178\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.177 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.178 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -5646,10 +5667,15 @@ static void captureEquipPane(void* panePtr,void* infoPtr,uintptr_t caller) {
     EquipPane r{};r.pane=pane;r.info=info;r.parent=readPtr(pane+0xc);r.caller=warpLink(caller);
     copyPaneName(r.name,pane);if(!r.name[0])return;
     if(dataPtr(r.parent))copyPaneName(r.parentName,r.parent);
+    unsigned sameInfo=0;
     for(unsigned i=0;i<press.paneCount;++i){
         const auto& prior=press.panes[i];
-        if(prior.info==info&&!strcmp(prior.name,r.name)&&!strcmp(prior.parentName,r.parentName))return;
+        if(prior.info==info){
+            ++sameInfo;
+            if(!strcmp(prior.name,r.name)&&!strcmp(prior.parentName,r.parentName))return;
+        }
     }
+    if(sameInfo>=48)return;
     if(!readAffine(pane+0x48,r.model)||!sampleActionVector(pane+0x3c,r.size,2)||
        std::fabs(r.model[3])>700.0f||std::fabs(r.model[7])>400.0f)return;
     r.root=pane;
@@ -5759,6 +5785,8 @@ static void publishInventoryFocus() {
         a.ready=true;inventoryNavCollect=false;
     }
     a.currentX=sx;a.currentY=sy;a.frame=uint32_t(OSGetTime());
+    if(a.released&&std::fabs(a.targetX-sx)<2.0f&&std::fabs(a.targetY-sy)<2.0f)
+        captureEquipFocus(a.start,a.xy);
 }
 struct InventoryNavScope {
     bool active=false;
@@ -6209,10 +6237,10 @@ static void toggleTravelProbe() {
             menuTraceKind=0;menuMapSamples=0;menuTraceCount[0]=menuTraceCount[1]=0;menuTraceAttempts=0;menuTraceSerial=0;menuTraceDelay=0;menuFocusCount=0;menuFocusOwner=0;menuTraceGate.clear();
         }
         if(!equipTraceGate.test_and_set()){
-            equipTraceActive=0;equipPressCount=0;equipNativeCount=0;equipTraceSession=false;equipTraceGate.clear();
+            equipTraceActive=0;equipPressCount=0;equipNativeCount=0;equipFocusCount=0;equipTraceSession=false;equipTraceGate.clear();
         }
         travelTraceState=1;travelTraceGate.clear();
-        showLaunchNotice("Inventory trace v0.0.177: RECORDING",4.0f);
+        showLaunchNotice("Inventory trace v0.0.178: RECORDING",4.0f);
     } else if(mode==1) {
         if(travelTraceGate.test_and_set()){showLaunchNotice("Inventory trace: busy, retry TV+ZR",2.0f);return;}
         travelSaveReason=1;travelTraceState=2;travelTraceGate.clear();
@@ -6571,7 +6599,7 @@ ON_APPLICATION_START() {
     stockSmoothPhase=0;stockSmoothStrength=0;
     panTraceState=0;panTraceMessage=0;panTraceGate.clear();panTraceCount=panTraceRun=0;
     travelTraceState=0;travelTraceMessage=0;travelTraceGate.clear();travelTraceCount=travelTraceDropped=0;
-    equipTraceActive=0;equipPressCount=0;equipNativeCount=0;equipTraceSession=false;equipTraceGate.clear();
+    equipTraceActive=0;equipPressCount=0;equipNativeCount=0;equipFocusCount=0;equipTraceSession=false;equipTraceGate.clear();
     travelChordDrain=0;travelSnapshotCount=0;for(auto& g:travelGuard)g={};
     equipActorTried=equipActorActive=equipFlagTried=equipFlagActive=false;equipActorGuard={};equipFlagGuard={};
     travelEventTried=travelSceneTried=travelEventActive=travelSceneActive=false;
@@ -7298,7 +7326,7 @@ static void installEquipHooks() {
     if(!patcherReady)return;
     if(!equipActorTried){
         equipActorTried=true;
-        if(travelResearchCall(0x02a15e44u,0x02eb8180u,256,equipActorGuard)&&hookCount<sizeof handles/sizeof handles[0]){
+        if(travelResearchCall(0x02a15e44u,0x02eb8180u,1024,equipActorGuard)&&hookCount<sizeof handles/sizeof handles[0]){
             function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(NativeEquipActor,ids,3,"U-King.rpx",0x02a15e44u-0x02000000u,208,208);
             bool active=false;auto rc=FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active);equipActorGuard.patchResult=int(rc);
             if(rc==FUNCTION_PATCHER_RESULT_SUCCESS){++hookCount;equipActorActive=active;equipActorGuard.reason=active?8:7;}else equipActorGuard.reason=6;
@@ -7306,7 +7334,16 @@ static void installEquipHooks() {
     }
     if(!equipFlagTried){
         equipFlagTried=true;
-        if(travelResearchCall(0x02e1a6c8u,0x02eb7988u,160,equipFlagGuard)&&hookCount<sizeof handles/sizeof handles[0]){
+        // The v177 hardware trace identified a frameless three-argument
+        // wrapper. Replay only its exact first mr r0,r4 instruction; do not
+        // generalize the existing conventional-prologue guard.
+        travelResearchCall(0x02e1a6c8u,0x02eb7988u,160,equipFlagGuard);
+        constexpr uint32_t words[]={0x7C802378u,0x7CA62B78u,0x3C801097u,0x80849970u,
+            0x7C050378u,0x4BFFE0ECu,0x7C601B78u,0x3C601097u};
+        bool match=equipFlagGuard.reason==3&&equipFlagGuard.entryMask==0xffu&&
+            equipFlagGuard.matchPC==equipFlagGuard.caller+0xa4u&&equipFlagGuard.matchWord==0x4BF62C9Du;
+        for(unsigned i=0;i<8;++i)match=match&&equipFlagGuard.entryWords[i]==words[i];
+        if(match&&hookCount<sizeof handles/sizeof handles[0]){
             function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(NativeEquipFlag,ids,3,"U-King.rpx",0x02e1a6c8u-0x02000000u,208,208);
             bool active=false;auto rc=FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active);equipFlagGuard.patchResult=int(rc);
             if(rc==FUNCTION_PATCHER_RESULT_SUCCESS){++hookCount;equipFlagActive=active;equipFlagGuard.reason=active?8:7;}else equipFlagGuard.reason=6;
