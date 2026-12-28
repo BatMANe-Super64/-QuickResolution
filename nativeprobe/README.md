@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.124
+# Native Map Probe / Sheikah Slate U v0.0.125
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -521,3 +521,7 @@ Default the persistent Aroma setting to OFF on first use or missing/invalid stor
 ## v0.0.124 — launch notification
 
 Show Sheikah Slate U : active on BOTW launch when the saved Aroma setting is ON. Suppress the duplicate notification on the first live map frame; manual reactivation remains announced. No render-path or loading changes.
+
+## v0.0.125 — native opacity-cycle handoff
+
+A successful map texture substitution remains a map frame even if the text callback is absent during the native breathing opacity cycle. Reject ambiguous placeholder mirroring while the existing gameplay source is freshly published, except for genuine armed inventory intent. Preserve confirmed world-map, inventory and fast-travel routes. Retain raw-touch suppression through a short dark frame without granting new map hit testing. No extra render pass, marker enumeration or logging. Hardware test pending.
