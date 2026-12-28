@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.117. Native 854x480 Slate by default.
+// Super64 Native Map Probe v0.0.118. General native loading-screen mirroring.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -36,7 +36,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.117");
+WUPS_PLUGIN_VERSION("v0.0.118");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -65,7 +65,8 @@ static std::atomic<bool> touchDrain{false};
 static std::atomic<bool> touchZoomEnabled{false};
 static std::atomic<uint32_t> touchMapTick{0};
 // Transition-only scan handoff: 0 normal, 1 waiting for loading,
-// 2 loading mirror, 3 confirmed departure, 4 arrival handoff hold.
+// 2 loading mirror, 3 confirmed departure, 4 arrival handoff hold,
+// 5 accepted general load, waiting for both map paths to go quiet.
 // No saved colorbuffer pointers and no gameplay copies.
 static std::atomic<bool> loadingMirrorReady{false};
 static std::atomic<unsigned> loadingMirrorState{0},loadingArms{0},loadingCopies{0},loadingReturns{0},loadingDepartures{0},loadingHandoffs{0};
@@ -2370,7 +2371,7 @@ static void previewFinishTV(const LayoutToken& token) {
                     published.desc=sourceDesc;published.pane=picture;published.map=map;published.icon=icon;
                     published.tick=preview.finished;published.epoch=generation;published.serial=++publishSerial;
                     ++publishedCount;routeSourceLock.clear();
-                    if(loadingMirrorState.load(std::memory_order_relaxed))
+                    if(loadingMirrorReady.load(std::memory_order_relaxed))
                         loadingTvMapTick=uint32_t(preview.finished);
                 }
             }
@@ -3194,9 +3195,32 @@ static void armDepartureMirror(uintptr_t caller,uintptr_t mgr) {
 }
 // The v106/v109 travel logs identify this exact scene-request caller,
 // flags=2, mode=0 after the game commits a real native destination.
-static void armLoadingMirror(uintptr_t caller,uint32_t flags,uint32_t mode) {
+// Accept additional native scene requests only from a direct BL in the
+// verified executable, with its real scene receiver present. Never infer
+// loading solely from a missing minimap (pause/menu/cutscene can hide it).
+static bool nativeSceneCaller(uintptr_t caller) {
+    if(!warpLink(caller)||caller<4||!warpLink(caller-4))return false;
+    uint32_t w=0;
+    if(!readWord(caller-4,w)||(w&0xfc000003u)!=0x48000001u)return false;
+    const uint32_t bits=w&0x03fffffcu;
+    const int32_t disp=int32_t((bits&0x02000000u)?(bits|0xfc000000u):bits);
+    const auto entry=translateText(travelSceneSite);
+    const auto receiver=translateData(0x109702F8u);
+    return entry&&uintptr_t(int64_t(caller-4)+disp)==entry&&receiver&&readPtr(receiver);
+}
+static void armGeneralLoadingMirror() {
     if(!enabled||!liveRoute||state!=recording||!loadingMirrorReady.load()||
-       warpLink(caller)!=0x02138828u||flags!=2u||mode!=0u)return;
+       loadingMirrorState.load())return;
+    loadingArmTick=uint32_t(OSGetTime());loadingActiveTick=0;loadingMirrorTick=0;
+    loadingSawGap=false;loadingHandoffTick=0;
+    ++loadingArms;loadingMirrorState=5;
+}
+static void armLoadingMirror(uintptr_t caller,uint32_t flags,uint32_t mode) {
+    if(!enabled||!liveRoute||state!=recording||!loadingMirrorReady.load())return;
+    if(warpLink(caller)!=0x02138828u||flags!=2u||mode!=0u) {
+        if(nativeSceneCaller(caller))armGeneralLoadingMirror();
+        return;
+    }
     const uint32_t now=uint32_t(OSGetTime());
     const bool departing=loadingMirrorState.load()==3;
     loadingArmTick=now;loadingActiveTick=departing?now:0;loadingTvMapTick=0;
@@ -3219,6 +3243,12 @@ static unsigned loadingScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     const uint32_t now=uint32_t(OSGetTime()),mapTick=touchMapTick.load(),tvTick=loadingTvMapTick.load();
     const bool mapFresh=mapTick&&now-mapTick<=uint32_t(OSMillisecondsToTicks(150));
     const bool tvFresh=tvTick&&now-tvTick<=uint32_t(OSMillisecondsToTicks(150));
+    if(phase==5){
+        const auto elapsed=now-loadingArmTick.load();
+        if(elapsed>uint32_t(OSMillisecondsToTicks(12000))){stopLoadingMirror();return 0;}
+        if(dst!=GX2_SCAN_TARGET_TV||mapFresh||tvFresh||elapsed<uint32_t(OSMillisecondsToTicks(200)))return 0;
+        loadingActiveTick=now;loadingSawGap=true;loadingMirrorState=phase=2;
+    }
     if(phase==1){
         if(now-loadingArmTick.load()>uint32_t(OSMillisecondsToTicks(12000))){stopLoadingMirror();return 0;}
         if(dst!=GX2_SCAN_TARGET_TV||mapFresh)return 0;
@@ -3332,7 +3362,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.117 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.118 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3416,7 +3446,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.117\n");
+    fprintf(f,"END NativeMapProbe v0.0.118\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3425,7 +3455,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.117 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.118 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3441,13 +3471,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.117\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.118\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.117 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.118 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3458,7 +3488,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.117\n");
+    fprintf(out,"END NativeMapActions v0.0.118\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3469,7 +3499,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.117 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.118 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3488,7 +3518,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.117\n");
+    fprintf(f,"END NativeMapPan v0.0.118\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3659,7 +3689,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.117 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.118 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3818,14 +3848,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.117\n");
+    fprintf(f,"END NativeMapTravel v0.0.118\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.117 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.118 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -3901,6 +3931,7 @@ static bool installMarkerModelHook();
 static bool installControlDrawHook();
 static bool installResolutionHooks();
 static bool installTravelHooks();
+static bool installTravelPollHook();
 static bool installTravelSceneHook();
 static bool installLoadingFinalizerHook();
 static bool installDirectHook();
@@ -4812,6 +4843,10 @@ DECL_FUNCTION(uint32_t,NativeTravelEvent,void* request) {
     if(native::enabled&&native::travelTraceState.load(std::memory_order_relaxed)==1)
         native::captureTravel(1,caller,reinterpret_cast<uintptr_t>(request));
     const auto result=real_NativeTravelEvent(request);
+    // requestLoadSlot_033ca304 retains its request flag only on nonzero
+    // native dispatch result. No synthetic events or changes to the result.
+    if(result&&native::loadingMirrorReady.load(std::memory_order_relaxed)&&
+       native::warpLink(caller)==0x033CA39Cu)native::armGeneralLoadingMirror();
     if(native::enabled&&native::directRequestEpoch.load(std::memory_order_relaxed)&&native::warpLink(caller)==native::travelPollCaller) {
         const auto ui=native::inspectUI();
         if(ui.modeOK&&ui.mapMode==0&&ui.screen)native::serviceDirectTravel(ui.screen,caller);
@@ -4999,10 +5034,12 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             if(state==recording) {
                 markerTrial=markers;
                 if(markers)installDirectHook();
-                // These two independently guarded hooks are sufficient:
-                // no travel tracing, worker, or research hooks are armed.
-                loadingMirrorReady=installDiagnostics()&&installTravelSceneHook();
-                if(loadingMirrorReady)installLoadingFinalizerHook();
+                // Guarded native scene/save-load hooks; no trace or worker is armed.
+                const bool scanReady=installDiagnostics();
+                const bool sceneReady=scanReady&&installTravelSceneHook();
+                const bool loadReady=scanReady&&installTravelPollHook();
+                loadingMirrorReady=scanReady&&(sceneReady||loadReady);
+                if(sceneReady)installLoadingFinalizerHook();
                 // Default to the proven native HD target at every native zoom level.
                 const bool hdDefault=markers&&installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu;
                 if(hdDefault){hdCachePrevious=0;hdRequested=true;}

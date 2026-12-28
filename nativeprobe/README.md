@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.117
+# Native Map Probe / Sheikah Slate U v0.0.118
 
-Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring. TV+Y enables or disables the Slate with native 854x480 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring for fast travel and additional native scene/save-load requests. TV+Y enables or disables the Slate with native 854x480 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -488,3 +488,8 @@ Use the signature-checked native finalizer and exact producer caller 02EDB904 to
 ## v0.0.117 — native HD default
 
 Enable the existing guarded 854x480 target automatically when Slate is enabled with TV+Y and marker and resolution hooks are available. No zoom-level condition is added. TV+X+Y retains the manual toggle and existing allocation/state guards retain the 192x192 fallback. Preserve current geographic coverage, logical projection, touch hit testing, cache handoff and loading transition. Hardware confirmation at all zoom levels remains pending.
+
+
+## v0.0.118 — extend loading mirroring
+
+Preserve the proven fast-travel departure and arrival path. Also arm on direct, validated native scene-wrapper calls with non-null map/destination and a live receiver, or on a successful native requestLoadSlot dispatch (caller 033CA39C). For these new routes wait until both TV map publication and DRC map drawing are quiet before copying; preserve the loading-only arrival hold and watchdog. No mirroring based solely on a missing map, no new map render pass or gameplay scan copy. Active only when Slate is enabled. Entrances/exits, reloads and other loading types must be tested on hardware; routes that bypass both verified native hooks are not yet covered.
