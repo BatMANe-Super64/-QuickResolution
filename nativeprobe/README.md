@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.118
+# Native Map Probe / Sheikah Slate U v0.0.119
 
-Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring for fast travel and additional native scene/save-load requests. TV+Y enables or disables the Slate with native 854x480 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring for fast travel and additional native scene/save-load requests. TV+Y enables or disables the Slate with native 426x240 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -493,3 +493,8 @@ Enable the existing guarded 854x480 target automatically when Slate is enabled w
 ## v0.0.118 — extend loading mirroring
 
 Preserve the proven fast-travel departure and arrival path. Also arm on direct, validated native scene-wrapper calls with non-null map/destination and a live receiver, or on a successful native requestLoadSlot dispatch (caller 033CA39C). For these new routes wait until both TV map publication and DRC map drawing are quiet before copying; preserve the loading-only arrival hold and watchdog. No mirroring based solely on a missing map, no new map render pass or gameplay scan copy. Active only when Slate is enabled. Entrances/exits, reloads and other loading types must be tested on hardware; routes that bypass both verified native hooks are not yet covered.
+
+
+## v0.0.119 — reduced raster workload
+
+Use a 426x240 native capture target by default at all zoom levels (102,240 pixels versus 409,920; 75.06% fewer target pixels). Keep the physical 854x480 GamePad output, original logical projection, texture guards, input mapping, native cache handoff, 192x192 toggle/fallback, and v118 loading mirror unchanged. The hardware trace sampled 90x90 terrain textures; the precise visible texel density at closest zoom remains unmeasured. This is an experimental performance target, not a measured optimum.
