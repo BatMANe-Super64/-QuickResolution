@@ -18,6 +18,7 @@
 #include <cmath>
 #include <mutex>
 #include <coreinit/time.h>
+#include <coreinit/dynload.h>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -25,7 +26,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1");
+WUPS_PLUGIN_VERSION("v2.1-rgb-probe1");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -707,6 +708,78 @@ static uint32_t overlayHeld=0;
 static NotificationModuleHandle overlayHandles[2]{};
 static int overlayRequest=0;
 static bool overlayChordHeld=false;
+static bool rgbChordHeld=false, rgbCapturePending=false;
+// Read-only native status functions; signatures checked in user-supplied tve.rpl.
+template<class T> static T rgbExport(OSDynLoad_Module mod,const char* name){
+    void* addr=nullptr;
+    if(OSDynLoad_FindExport(mod,OS_DYNLOAD_EXPORT_FUNC,name,&addr)!=0) return nullptr;
+    return reinterpret_cast<T>(addr);
+}
+static bool rgbChecksum(const uint8_t* data){
+    unsigned sum=0; for(unsigned i=0;i<128;i++) sum+=data[i];
+    return (sum&255u)==0;
+}
+static bool captureRGB(){
+    FILE* f=std::fopen("fs:/vol/external01/full-rgb-probe.txt","a");
+    if(!f) f=std::fopen("sd:/full-rgb-probe.txt","a");
+    if(!f) return false;
+    std::fprintf(f,"\nFULL RGB PROBE 1 title=%016llX configuredResolution=%u colour=%u scaler=%u\n",
+        static_cast<unsigned long long>(OSGetTitleID()),static_cast<unsigned>(gCurrentResolution),desiredColour,desiredFilter);
+    OSDynLoad_Module tve{};
+    if(OSDynLoad_Acquire("tve.rpl",&tve)==0){
+        auto port=rgbExport<uint32_t(*)()>(tve,"TVEGetCurrentPort");
+        auto force=rgbExport<uint32_t(*)()>(tve,"TVEIsForceRGBEnable");
+        auto config=rgbExport<void(*)(uint32_t*)>(tve,"TVEGetCurrentConfig");
+        auto error=rgbExport<void(*)(uint32_t*)>(tve,"TVEGetHDMIErrorStat");
+        auto edid=rgbExport<uint32_t(*)(void*,uint32_t)>(tve,"TVEGetEDIDRaw");
+        if(port) std::fprintf(f,"TVE port=%u\n",port());
+        if(force) std::fprintf(f,"TVE forceRGB=%u\n",force());
+        if(config){
+            uint32_t cfg[7]{};
+            config(cfg);
+            for(unsigned i=0;i<7;i++) std::fprintf(f,"TVE config[%u]=%08X\n",i,cfg[i]);
+        }
+        if(error){uint32_t e=0;error(&e);std::fprintf(f,"TVE HDMI state=%08X\n",e);}
+        // Capture only capability bits, not the raw EDID or monitor serial.
+        if(edid){
+            uint8_t raw[256]{};
+            const unsigned result=edid(raw,sizeof(raw));
+            const bool base=raw[0]==0 && raw[1]==255 && raw[2]==255 &&
+                raw[3]==255 && raw[4]==255 && raw[5]==255 && raw[6]==255 &&
+                raw[7]==0 && rgbChecksum(raw);
+            std::fprintf(f,"EDID status=%u baseValid=%u extensions=%u\n",result,base,base?raw[126]:0);
+            if(base && raw[126] && raw[128]==2 && rgbChecksum(raw+128)){
+                const unsigned end=raw[130];
+                std::fprintf(f,"CTA valid=1 flags=%02X dataEnd=%u\n",raw[131],end);
+                bool vcdb=false;
+                if(end>=4 && end<=127) for(unsigned i=4;i<end;){
+                    const unsigned h=raw[128+i++],len=h&31;
+                    if(i+len>end) break;
+                    if((h>>5)==7 && len>=2 && raw[128+i]==0){
+                        const unsigned v=raw[129+i];vcdb=true;
+                        std::fprintf(f,"VCDB=%02X RGBSelectable=%u YCCSelectable=%u\n",v,(v>>6)&1,(v>>7)&1);
+                    }
+                    i+=len;
+                }
+                if(!vcdb)std::fprintf(f,"VCDB absent from first CTA extension\n");
+            }
+        }
+        OSDynLoad_Release(tve);
+    }else std::fprintf(f,"TVE module unavailable\n");
+    for(unsigned b=0;b<2;b++){
+        std::fprintf(f,"DC bank=%u format=%08X matrix=",b,rd(lut(0x1850+b*0x200)));
+        for(unsigned i=0;i<13;i++)std::fprintf(f," %08X",rd(matrixAddr(b,i)));
+        std::fprintf(f,"\n");
+    }
+    const bool ok=std::ferror(f)==0;
+    return std::fclose(f)==0 && ok;
+}
+static void rgbNotice(bool ok){
+    if(!overlayReady) return;
+    NotificationModuleHandle handle{};
+    if(NotificationModule_AddDynamicNotification(ok?"Full RGB: capture saved":"Full RGB: SD capture failed",&handle)==NOTIFICATION_MODULE_RESULT_SUCCESS)
+        NotificationModule_FinishDynamicNotification(handle,3.0f);
+}
 static bool compactOverlay(){
     const auto id=OSGetTitleID();
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
@@ -865,6 +938,7 @@ ON_APPLICATION_START()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
+    rgbCapturePending=false;rgbChordHeld=false;
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
     if(colourActive) colourFault=true;
@@ -959,7 +1033,11 @@ DEINITIALIZE_PLUGIN()
      foregroundOwned=true;
      armColourChecks();
    }
-   if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
+   if(lock.owns_lock() && rgbCapturePending && !colourMenuOpen && !exitRequested && !gApplyOnMenuClose &&
+       ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+        rgbCapturePending=false;rgbNotice(captureRGB());
+    }
+    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
    if(OSGetTime()<colourNextCheck || !ProcUIIsRunning() || !ProcUIInForeground() || ProcUIInShutdown()) return;
    --colourChecks;
    colourNextCheck=OSGetTime()+OSMillisecondsToTicks(50);
@@ -987,6 +1065,11 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
         const bool chordHeld=(v.hold&chord)==chord;
         if(chordHeld&&!overlayChordHeld) toggleOverlay();
         overlayChordHeld=chordHeld;
+        constexpr uint32_t rgbChord=VPAD_BUTTON_TV|VPAD_BUTTON_ZR;
+        const bool rgbHeld=(v.hold&rgbChord)==rgbChord;
+        if(rgbHeld&&!rgbChordHeld&&!overlayOpen) rgbCapturePending=true;
+        rgbChordHeld=rgbHeld;
+        if(v.hold&VPAD_BUTTON_TV){v.hold&=~VPAD_BUTTON_ZR;v.trigger&=~VPAD_BUTTON_ZR;v.release&=~VPAD_BUTTON_ZR;}
         if(v.hold&VPAD_BUTTON_TV){v.hold&=~VPAD_BUTTON_ZL;v.trigger&=~VPAD_BUTTON_ZL;v.release&=~VPAD_BUTTON_ZL;}
         const uint32_t held=v.hold&mask, pressed=held&~overlayHeld;
         overlayHeld=held;
