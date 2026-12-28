@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.114. Hide shared native confirmation focus highlights.
+// Super64 Native Map Probe v0.0.115. Allow replacement of idle native selections.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -36,7 +36,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.114");
+WUPS_PLUGIN_VERSION("v0.0.115");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -266,6 +266,10 @@ struct PromptPaneRow {uintptr_t pane,parent,owner,info;unsigned caller;char name
 static PromptPaneRow promptPaneRows[32]{};
 static unsigned promptPaneCount=0; // promptGate
 static std::atomic<unsigned> promptPaneAttempts{0};
+struct PromptFocusRow {uintptr_t pane,parent,root,info;unsigned caller;char name[25];};
+static PromptFocusRow promptFocusRows[32]{};
+static unsigned promptFocusCount=0; // promptGate
+static std::atomic<unsigned> promptFocusAttempts{0};
 static constexpr uintptr_t directUpdateSite=0x02f684d4u,directConfirmSite=0x02ee505cu;
 static std::atomic_flag openMapGate=ATOMIC_FLAG_INIT;
 static std::atomic<bool> stockMapRelease{false};
@@ -3286,7 +3290,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.114 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.115 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3370,7 +3374,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.114\n");
+    fprintf(f,"END NativeMapProbe v0.0.115\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3379,7 +3383,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.114 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.115 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3395,13 +3399,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.114\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.115\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.114 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.115 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3412,7 +3416,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.114\n");
+    fprintf(out,"END NativeMapActions v0.0.115\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3423,7 +3427,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.114 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.115 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3442,7 +3446,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.114\n");
+    fprintf(f,"END NativeMapPan v0.0.115\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3613,7 +3617,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.114 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.115 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3657,6 +3661,10 @@ static bool writeTravelTrace() {
         for(unsigned i=0;i<promptPaneCount;++i){
             const auto& r=promptPaneRows[i];
             fprintf(f," PROMPT_PANE pane=%08X parent=%08X owner=%08X info=%08X caller=%08X name=%s\n",unsigned(r.pane),unsigned(r.parent),unsigned(r.owner),unsigned(r.info),r.caller,r.name);
+        }
+        for(unsigned i=0;i<promptFocusCount;++i){
+            const auto& r=promptFocusRows[i];
+            fprintf(f," PROMPT_FOCUS pane=%08X parent=%08X root=%08X info=%08X caller=%08X name=%s\n",unsigned(r.pane),unsigned(r.parent),unsigned(r.root),unsigned(r.info),r.caller,r.name);
         }
         promptGate.clear();
     }
@@ -3768,14 +3776,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.114\n");
+    fprintf(f,"END NativeMapTravel v0.0.115\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.114 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.115 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -4261,10 +4269,12 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         static constexpr uint32_t getter[]={0x818302A8u,0x2C0C0000u,0x4082000Cu,0x38600000u,0x4E800020u,0x806C0008u,0x4E800020u};
         static constexpr uint32_t producer[]={0x9421FFD8u,0xBF610014u,0x7C0802A6u,0x9001002Cu,0x7C7D1B78u,0x3D201098u,0x81290850u,0x81490014u};
         const uint32_t callGetter[]={0x4BFF6579u},gateStore[]={0x98FE0230u},openDialog[]={0x3860003Eu,0x38800000u,0x4819B729u};
+        const uint32_t selectionStore[]={0x907F02A8u};
         const uint32_t nativeChecks[]={0x7FE3FB78u,0x4BFAD20Du,0x2C030000u,0x418202B8u,0x80FF002Cu,0x54E8BFFFu,0x418202ACu};
         if(!directSignature(directConfirmSite,confirm,8)||!directSignature(0x02edb66cu,getter,7)||
            !directSignature(0x02ee50f4u,callGetter,1)||!directSignature(0x02ee539cu,gateStore,1)||
            !directSignature(0x02ee53c0u,gateStore,1)||!directSignature(0x02ee52e4u,openDialog,3)||
+           !directSignature(0x02ee3120u,selectionStore,1)||!directSignature(0x02ee3224u,selectionStore,1)||
            !directSignature(producerSite,producer,8,producerActive&&producerGuard.reason==8)||
            (!id.valid&&!directSignature(0x02ee5100u,nativeChecks,7)))return 4;
         // Revalidate exact native pool record, identity and current flags.
@@ -4295,13 +4305,16 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
            !readWord(mgr+0x40c70u,mp)||!readWord(mgr+0x40c74u,sp)||mode||stage||mp||sp)return 7;
         d.stateBefore=stage;
         if(!readWord(self+0x230u,gate)||!readWord(self+0x2a8u,old)||
-           !readWord(self+0x2a4u,other)||!readWord(self+0x2acu,previous)||
-           (gate>>24)|| (old&&old!=wrapper)|| (other&&other!=wrapper)|| (previous&&previous!=wrapper))return 8;
+           !readWord(self+0x2a4u,other)||!readWord(self+0x2acu,previous))return 8;
         d.gateBefore=gate;d.oldSelection=old;
-        // The known native selection updater writes this exact wrapper
-        // field (02EE3120/3224). Never write the gate or request fields.
+        if(gate>>24)return 8;
+        // The confirmed native selection updater replaces +2a8 even when
+        // current/previous wrappers are nonzero (02EE3120/3224). With the
+        // exact manager idle and native dialog gate clear, replace the
+        // current wrapper only. Leave the game's other/previous caches,
+        // eligibility, gate and destination request fields untouched.
         auto* slot=reinterpret_cast<volatile uint32_t*>(self+0x2a8u);
-        if(!old)*slot=unsigned(wrapper);
+        if(old!=wrapper)*slot=unsigned(wrapper);
         if(readPtr(self+0x2a8u)!=wrapper)return 8;
         using NativeAction=void(*)(uintptr_t);
         reinterpret_cast<NativeAction>(translateText(directConfirmSite))(self);
@@ -4313,7 +4326,7 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         // Only undo our own temporary selection if the native gate is
         // clear and the native manager has not accepted a request. Never
         // clear the game's pending confirmation or a replaced selection.
-        if(!old&&!(d.gateFinal>>24)&&d.stateAfter!=4&&readPtr(self+0x2a8u)==wrapper)*slot=0;
+        if(old!=wrapper&&!(d.gateFinal>>24)&&d.stateAfter==0&&readPtr(self+0x2a8u)==wrapper)*slot=old;
         if(d.stateAfter==4)return 11;
         return (d.gateFinal>>24)?10:9;
     };
@@ -4326,7 +4339,7 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         promptMapScreen=d.screen;promptRegistry=ui.screen==d.screen?ui.manager:0;
         promptDialog=lookupPromptDialog(promptRegistry.load(),d.screen);
         promptCursorScreen=lookupPromptCursorScreen(promptRegistry.load(),d.screen,promptDialog.load());
-        promptDrawSkipped=0;promptCaptureSkipped=0;promptCursorSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptPaneAttempts=0;promptPaneCount=0;
+        promptDrawSkipped=0;promptCaptureSkipped=0;promptCursorSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptPaneAttempts=0;promptPaneCount=0;promptFocusAttempts=0;promptFocusCount=0;
         promptState=1;promptGate.clear();
     }
     if(!travelTraceGate.test_and_set()){const auto ts=travelTraceState.load();if(ts==0||ts==1||ts==4)directTrace=d;travelTraceGate.clear();}
@@ -4452,8 +4465,7 @@ static bool hidePromptFocus(void* panePtr,void* infoPtr,uintptr_t caller) {
     ++promptCursorSkipped;return true;
 }
 static void capturePromptPane(void* panePtr,void* info,uintptr_t caller) {
-    if(!promptState.load(std::memory_order_relaxed)||!promptDialog.load()||
-       promptDrawSkipped.load(std::memory_order_relaxed)||promptCaptureSkipped.load(std::memory_order_relaxed)||
+    if(travelTraceState.load(std::memory_order_relaxed)!=1||!promptState.load(std::memory_order_relaxed)||!promptDialog.load()||
        promptPaneAttempts.load(std::memory_order_relaxed)>=2048||
        routeTvOwner.load(std::memory_order_relaxed)!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
     const auto pane=reinterpret_cast<uintptr_t>(panePtr);
@@ -4467,6 +4479,31 @@ static void capturePromptPane(void* panePtr,void* info,uintptr_t caller) {
         auto& r=promptPaneRows[promptPaneCount++];
         r={pane,parent,readPtr(pane+0xb4),reinterpret_cast<uintptr_t>(info),warpLink(caller),{}};
         copyPaneName(r.name,pane);
+    }
+    promptGate.clear();
+}
+// Only when a travel trace is explicitly armed: inventory the remaining
+// focus/corner draw names, not the already suppressed modal. Bounded one
+// shot per selection; zero pane-name scans in ordinary gameplay.
+static void captureRemainingFocus(void* panePtr,void* infoPtr,uintptr_t caller) {
+    if(travelTraceState.load(std::memory_order_relaxed)!=1||!promptState.load(std::memory_order_relaxed)||
+       promptFocusAttempts.load(std::memory_order_relaxed)>=4096||
+       routeTvOwner.load(std::memory_order_relaxed)!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+    if(promptFocusAttempts.fetch_add(1)>=4096)return;
+    const auto pane=reinterpret_cast<uintptr_t>(panePtr);
+    if(!dataPtr(pane))return;
+    char name[25]{};copyPaneName(name,pane);
+    if(!strstr(name,"Cursor")&&!strstr(name,"Select")&&!strstr(name,"Focus")&&
+       !strstr(name,"Corner")&&!strstr(name,"Kakko")&&!strstr(name,"Kado")&&
+       !strstr(name,"Highlight")&&!strstr(name,"Frame"))return;
+    const auto parent=readPtr(pane+0x0c);
+    auto root=pane;
+    for(unsigned i=0;i<12;++i){const auto next=readPtr(root+0x0c);if(!next||next==root)break;root=next;}
+    if(promptGate.test_and_set())return;
+    bool seen=false;for(unsigned i=0;i<promptFocusCount;++i)if(promptFocusRows[i].pane==pane)seen=true;
+    if(!seen&&promptFocusCount<32){
+        auto& r=promptFocusRows[promptFocusCount++];r={pane,parent,root,reinterpret_cast<uintptr_t>(infoPtr),warpLink(caller),{}};
+        strncpy(r.name,name,sizeof r.name-1);
     }
     promptGate.clear();
 }
@@ -4672,7 +4709,7 @@ ON_APPLICATION_START() {
     actionProbeState=0;actionProbeMessage=0;actionProbeGate.clear();actionSampleCount=0;
     actionSelectionEpoch=1;actionTarget={};lastOpenMapTick=0;openMapGate.clear();stockMapRelease=false;
     stockActionState=0;stockActionDrain=false;stockActionRelease=false;stockActionTick=stockActionEpoch=0;
-    promptState=0;promptId=0;prepareEpoch=0;promptEpoch=0;promptCancelTick=0;promptFadeTick=0;promptDialog=0;promptRegistry=0;promptMapScreen=0;promptCursorScreen=0;promptDrawSkipped=0;promptCaptureSkipped=0;promptCursorSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptPaneAttempts=0;promptPaneCount=0;promptGate.clear();promptTicket={};
+    promptState=0;promptId=0;prepareEpoch=0;promptEpoch=0;promptCancelTick=0;promptFadeTick=0;promptDialog=0;promptRegistry=0;promptMapScreen=0;promptCursorScreen=0;promptDrawSkipped=0;promptCaptureSkipped=0;promptCursorSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptPaneAttempts=0;promptPaneCount=0;promptFocusAttempts=0;promptFocusCount=0;promptGate.clear();promptTicket={};
     directHookActive=false;directHookTried=false;directRequestEpoch=directRequestTick=directMessage=0;directCallbackCount=directCallbackCaller=0;directTrace={};
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
@@ -4859,7 +4896,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     }
     const unsigned dm=directMessage.exchange(0);
     if(dm) {
-        char msg[96];snprintf(msg,sizeof msg,dm==11?"Slate: native fast travel requested":dm==10?"Slate: native confirmation pending":"Slate: direct travel refused (guard %u); use TV+R",dm);
+        char msg[96];snprintf(msg,sizeof msg,dm==11?"Slate: native fast travel requested":dm==10?"Slate: native confirmation pending":dm==8?"Slate: native selection busy; cancel and retry":"Slate: direct travel refused (guard %u); use TV+R",dm);
         if(dm==10&&promptState.load()){
             if(!promptGate.test_and_set()){
                 ShrineIdentity exact{};exact.valid=promptTicket.shrine;exact.id=promptTicket.id;exact.travelCandidate=1;
@@ -5041,6 +5078,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if(native::hidePendingPromptPane(pane,drawInfo,caller)||native::hidePromptFocus(pane,drawInfo,caller))return;
     native::capturePromptPane(pane,drawInfo,caller);
+    native::captureRemainingFocus(pane,drawInfo,caller);
     native::FeatureVisit featureVisit(pane,drawInfo,caller);
     native::MarkerVisit markerVisit(pane,drawInfo,caller);
     if(markerVisit.suppress)return; // the identical native branch already returned in the map capture this pass

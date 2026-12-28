@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.114
+# Native Map Probe / Sheikah Slate U v0.0.115
 
 Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring (hardware test pending). TV+Y enables or disables the Slate; TV+X+Y toggles the native HD target. Install only MapProbe.wps.
 
@@ -475,3 +475,7 @@ When Slate is enabled, install only the existing scan-copy hook and signature-ch
 ## v0.0.114 — hide shared confirmation focus candidate
 
 The v109 trace records a separate root in UI registry slot 37, RootPane at +0x2628, N_All_00 at +0x26D0 and drawInfo at +0x2240. Treat it as the candidate shared menu focus highlight reported still visible after dialog suppression. Suppress its exact observed visual root only while the matching Slate dialog is active or finishing its cancellation fade, with registry slots, names, parents, caller and gameplay mode checked. Do not change A/B or native focus input. Fullscreen stock map, loading mirror and native map rendering unchanged. Hardware confirmation required for the candidate focus layer.
+
+## v0.0.115 — replace idle selected wrapper
+
+The native selection updater at 02EE3120/3224 replaces the selected wrapper at +0x2a8 irrespective of prior selection caches. Remove the stale-wrapper equality refusal only while the native manager is idle and dialog gate is clear. Verify the native stores, replace only +0x2a8, and restore the old raw slot if native confirmation rejects it without committing. Leave previous/other selection caches and native eligibility/pending state untouched. Hide the user-facing guard-8 number for genuine busy states. Explicit travel trace captures a bounded remaining focus-pane inventory for residual blue highlights; no pane-name scans otherwise.
