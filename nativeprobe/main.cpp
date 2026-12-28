@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.120. Paused menu mirror and stable fast-travel loading path.
+// Super64 Native Map Probe v0.0.121. Inventory mirror at native scan submission.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -36,7 +36,7 @@
 
 WUPS_PLUGIN_NAME("Sheikah Slate U - Native Map Probe");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.120");
+WUPS_PLUGIN_VERSION("v0.0.121");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -72,7 +72,10 @@ static std::atomic<unsigned> loadingMirrorState{0},loadingArms{0},loadingCopies{
 static std::atomic<uint32_t> loadingArmTick{0},loadingMirrorTick{0},loadingActiveTick{0},loadingTvMapTick{0},loadingHandoffTick{0};
 static std::atomic<bool> loadingSawGap{false};
 static std::atomic<bool> menuMirrorReady{false};
-static std::atomic<uint32_t> menuFrameTick{0},menuCopyTick{0};
+static std::atomic<uint32_t> menuFrameTick{0},menuCopyTick{0},inventoryIntentTick{0};
+static std::atomic<uintptr_t> inventoryReceiver{0},inventoryRegistry{0},inventoryBefore32{0},inventoryBefore33{0};
+static std::atomic<unsigned> inventoryMiss{0};
+static std::atomic<uint32_t> inventoryType32{0},inventoryType33{0};
 static constexpr unsigned buttonLeft=14,buttonRight=92;
 static constexpr unsigned upperTop=156,upperBottom=228,lowerTop=242,lowerBottom=314;
 // Three tiny strokes, using the known native quad. No generated texture, pixel allocation or upload.
@@ -1097,22 +1100,10 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
     markerFrame={};markerFrame.target=target;markerFrame.sequence=++markerFrameIndex;
     const auto ui=inspectUI();
     markerFrame.eligible=ui.modeOK&&ui.mapMode==0&&ui.map.nameOK&&ui.icon.nameOK;
-    // The v208 native inventory/shop query identifies slots 0x20/0x21
-    // and the map at 0x2a. Restrict inventory mirroring to slot 0x20 and
-    // the independently identified pause-menu class, not the save screen.
-    if(menuMirrorReady.load(std::memory_order_relaxed)&&!loadingMirrorState.load(std::memory_order_relaxed)) {
-        bool menu=ui.modeOK&&ui.mapMode==1&&ui.map.nameOK&&ui.icon.nameOK&&visiblePane(ui.map.ptr);
-        const auto now=uint32_t(OSGetTime()),last=touchMapTick.load(std::memory_order_relaxed);
-        if(!menu&&(!last||now-last>uint32_t(OSMillisecondsToTicks(150)))&&ui.manager&&ui.count>0x20&&ui.count<=256) {
-            const auto array=readPtr(ui.manager+0x18);
-            const auto inventory=array?readPtr(array+0x20*4):0;
-            uint32_t vt0=0,vt1=0;
-            const auto expected0=translateData(0x1022D33Cu),expected1=translateData(0x1022D874u);
-            if(inventory&&expected0&&expected1&&readWord(inventory+0xc,vt0)&&readWord(inventory+0x10,vt1)&&
-               ((vt0==expected0&&vt1==expected1)||(vt0==0x1022D33Cu&&vt1==0x1022D874u))&&readPtr(inventory+0x18))menu=true;
-        }
-        if(menu)menuFrameTick=now;
-    }
+    // Keep the confirmed full-screen map route unchanged.
+    if(menuMirrorReady.load(std::memory_order_relaxed)&&!loadingMirrorState.load(std::memory_order_relaxed)&&
+       ui.modeOK&&ui.mapMode==1&&ui.map.nameOK&&ui.icon.nameOK&&visiblePane(ui.map.ptr))
+        menuFrameTick=uint32_t(OSGetTime());
     if(stockPanState.load(std::memory_order_relaxed)!=0||stockActionState.load(std::memory_order_relaxed)!=0) {
         // The original full-map UI must actually be visible in the TV layout
         // pass. This is corroboration, not a request to open or pause it.
@@ -3273,6 +3264,61 @@ static unsigned loadingScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     if(surf.width<1000||surf.width>1920||surf.height<560||surf.height>1080)return 0;
     return 2;
 }
+// Inventory may use a different native layout pass from the map. Observe
+// two fixed registry entries only after an ordinary Plus from a live Slate
+// or a mirrored map, then confirm the receiver at final TV scan submission.
+static uintptr_t inventorySlot(const UI& ui,unsigned slot) {
+    if(!ui.manager||ui.count<=slot||ui.count>256)return 0;
+    const auto array=readPtr(ui.manager+0x18);
+    return array?readPtr(array+slot*4):0;
+}
+static void clearInventoryMirror() {
+    inventoryIntentTick=0;inventoryReceiver=0;inventoryRegistry=0;
+    inventoryBefore32=0;inventoryBefore33=0;
+}
+static void armInventoryMirror() {
+    if(!enabled||!liveRoute||state!=recording||!menuMirrorReady.load()||loadingMirrorState.load()||inventoryReceiver.load())return;
+    const auto now=uint32_t(OSGetTime()),map=touchMapTick.load(),menu=menuCopyTick.load();
+    if((!map||now-map>uint32_t(OSMillisecondsToTicks(150)))&&(!menu||now-menu>uint32_t(OSMillisecondsToTicks(150))))return;
+    const auto ui=inspectUI();
+    if(!ui.manager||ui.count<=0x21||ui.count>256)return;
+    inventoryRegistry=ui.manager;inventoryBefore32=inventorySlot(ui,0x20);inventoryBefore33=inventorySlot(ui,0x21);
+    inventoryType32=0;inventoryType33=0;inventoryMiss=0;inventoryIntentTick=now;
+}
+static bool inventoryScanReady(uint32_t now) {
+    const auto intent=inventoryIntentTick.load(),old=inventoryReceiver.load();
+    if(!intent&&!old)return false;
+    const auto map=touchMapTick.load();
+    if(map&&now-map<=uint32_t(OSMillisecondsToTicks(150))){
+        if(old)clearInventoryMirror();
+        else if(now-intent>uint32_t(OSMillisecondsToTicks(4000)))clearInventoryMirror();
+        return false;
+    }
+    const auto ui=inspectUI();
+    if(ui.manager!=inventoryRegistry.load()){clearInventoryMirror();return false;}
+    const auto p32=inventorySlot(ui,0x20),p33=inventorySlot(ui,0x21);
+    const uintptr_t candidates[]={p32,p33};
+    for(unsigned i=0;i<2;++i){
+        const auto ptr=candidates[i];
+        uint32_t vt0=0,vt1=0;
+        if(!ptr||!readWord(ptr+0xc,vt0)||!readWord(ptr+0x10,vt1))continue;
+        if(i)inventoryType33=vt0;else inventoryType32=vt0;
+        // Require native mapped vtables and a real layout receiver, not a
+        // fabricated screen state. Class match is preferred; a newly
+        // allocated documented menu slot after physical Plus also qualifies.
+        if(!dataPtr(vt0)||!dataPtr(vt1)||!mapped(vt0)||!mapped(vt1)||!readPtr(ptr+0x18))continue;
+        if(old){if(old==ptr)return true;continue;}
+        const auto expected0=translateData(0x1022D33Cu),expected1=translateData(0x1022D874u);
+        const bool typed=expected0&&expected1&&((vt0==expected0&&vt1==expected1)||(vt0==0x1022D33Cu&&vt1==0x1022D874u));
+        const bool created=ptr!=(i?inventoryBefore33.load():inventoryBefore32.load());
+        if(typed||created){inventoryReceiver=ptr;return true;}
+    }
+    if(old){clearInventoryMirror();return false;}
+    if(now-intent>uint32_t(OSMillisecondsToTicks(4000))){
+        clearInventoryMirror();inventoryMiss=1;
+    }
+    return false;
+}
 static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     if(!menuMirrorReady.load(std::memory_order_relaxed)||!enabled||!liveRoute||state!=recording||
        loadingMirrorState.load(std::memory_order_relaxed)){
@@ -3283,7 +3329,8 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     const auto now=uint32_t(OSGetTime());
     if(dst==GX2_SCAN_TARGET_TV){
         const auto frame=menuFrameTick.exchange(0);
-        if(!frame||now-frame>uint32_t(OSMillisecondsToTicks(150))||!b||!b->surface.image||
+        const bool mapMenu=frame&&now-frame<=uint32_t(OSMillisecondsToTicks(150));
+        if((!mapMenu&&!inventoryScanReady(now))||!b||!b->surface.image||
            b->surface.width<1000||b->surface.width>1920||b->surface.height<560||b->surface.height>1080){
             menuCopyTick=0;return 0;
         }
@@ -3373,7 +3420,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.120 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.121 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3457,7 +3504,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.120\n");
+    fprintf(f,"END NativeMapProbe v0.0.121\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3466,7 +3513,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.120 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.121 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3482,13 +3529,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.120\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.121\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.120 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.121 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3499,7 +3546,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.120\n");
+    fprintf(out,"END NativeMapActions v0.0.121\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3510,7 +3557,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.120 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.121 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3529,7 +3576,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.120\n");
+    fprintf(f,"END NativeMapPan v0.0.121\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -3700,7 +3747,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.120 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.121 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -3859,14 +3906,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.120\n");
+    fprintf(f,"END NativeMapTravel v0.0.121\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.120 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.121 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -4758,7 +4805,7 @@ static void remove() {
     if(!hookCount){FunctionPatcher_DeInitLibrary();patcherReady=false;layoutRegistered=false;layoutActive=false;paneRegistered=false;paneActive=false;metricsTried=false;metricsMask=0;diagTried=diagReady=targetTried=targetReady=geoHooksTried=false;geoHooksMask=0;controlDrawHookTried=false;}
 }
 static void finish() {
-    stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;
+    stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
     travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
     remove();
@@ -4788,7 +4835,7 @@ ON_APPLICATION_START() {
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;
-    menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;
+    menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
     loadingMirrorReady=false;loadingMirrorState=0;loadingArmTick=0;loadingMirrorTick=0;loadingActiveTick=0;loadingTvMapTick=0;loadingHandoffTick=0;loadingSawGap=false;loadingArms=0;loadingCopies=0;loadingReturns=0;loadingDepartures=0;loadingHandoffs=0;
     visualControls=false;controlsDrawn=0;
     clearIconTouch();iconTouchFlipY=false;iconPickListening=false;iconResultReady=false;iconResultLock.clear();iconResult={};
@@ -4844,8 +4891,11 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
     auto action=native::loadingScanAction(b,dst);
     const bool menu=!action&&!native::loadingMirrorState.load(std::memory_order_relaxed);
     if(menu)action=native::menuScanAction(b,dst);
-    else if(native::menuFrameTick.load(std::memory_order_relaxed)||native::menuCopyTick.load(std::memory_order_relaxed)){
-        native::menuFrameTick=0;native::menuCopyTick=0;
+    else {
+        if(native::menuFrameTick.load(std::memory_order_relaxed)||native::menuCopyTick.load(std::memory_order_relaxed)){
+            native::menuFrameTick=0;native::menuCopyTick=0;
+        }
+        if(native::inventoryIntentTick.load(std::memory_order_relaxed)||native::inventoryReceiver.load(std::memory_order_relaxed))native::clearInventoryMirror();
     }
     if(action==1)return;
     if(native::enabled)native::scan(b,dst,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
@@ -4973,6 +5023,10 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
+    if(!tv&&(p.trigger&VPAD_BUTTON_PLUS))armInventoryMirror();
+    if(inventoryMiss.exchange(0)){
+        char menuMsg[100];snprintf(menuMsg,sizeof menuMsg,"Slate inventory: not found 32=%08X 33=%08X",inventoryType32.load(),inventoryType33.load());note(menuMsg,4.0f);
+    }
     if(promptState.load(std::memory_order_relaxed)&&!tv&&(held&VPAD_BUTTON_B)&&!(held&VPAD_BUTTON_A))
         promptCancelTick=uint32_t(OSGetTime());
     servicePendingTravel(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
@@ -5064,7 +5118,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             // shutting off the live route. The flag itself is non-save.
             if(zoomManager&&!nativeZoomCommand(0,true))
                 note("Native scale could not be restored; game owns it or flag unavailable",3.0f);
-            stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;
+            stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
             touchZoomEnabled=false;touchMapTick=0;visualControls=false;clearIconTouch();
             hdRequested=false;hdReadySource=0;markerTrial=false;previewMode=0;state=stopping;
             note("Sheikah Slate U: OFF",2.0f);

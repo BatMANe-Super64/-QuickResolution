@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.120
+# Native Map Probe / Sheikah Slate U v0.0.121
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. TV+Y enables or disables the Slate with native 426x240 enabled by default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -503,3 +503,8 @@ Use a 426x240 native capture target by default at all zoom levels (102,240 pixel
 ## v0.0.120 — native paused-menu mirror
 
 Retain the hardware-confirmed 426x240 target and restore the exact v116 fast-travel loading trigger after the title-load slowdown report; remove general scene/save-load mirroring so initial/title loads use stock behavior. The cause of the title-load report is not established. Mirror only a fresh native paused TV map frame (known map mode 1 and visible named panes), or a TV layout frame with an allocated slot 0x20 pause-menu receiver matching the v208 class vtables and a live layout pointer while the live Slate is absent. The inventory candidate derives from uiLowBranch18.cpp and uiLowBranch14.cpp in the v208 decompilation. It is unconfirmed on hardware. Never mirror on map absence alone, never enumerate markers or menu items, and never modify native pause/menu input. Separate bounded scan state yields immediately to fast-travel loading or a fresh live Slate frame. No extra scan transfer during ordinary gameplay; one native scan transfer during a confirmed menu. Test inventory, full map, fast travel and initial load independently.
+
+
+## v0.0.121 — inventory scan-time detection
+
+Full-screen map mirroring passed hardware; inventory stayed on the stock GamePad placeholder. Keep map and fast-travel paths unchanged. An ordinary Plus edge from a fresh Slate or mirrored map now arms a four-second inventory receiver check on final TV scan submissions, independently of map layout pass 8. Restrict to the documented native inventory/shop slots 0x20 and 0x21 of the same registry, with mapped native vtables and a layout pointer; accept the known pause-menu class or a newly allocated receiver following that physical input. Stop on missing receiver, live-map return or loading takeover. If the initial receiver check times out, emit one short on-screen type report for the two candidates; no SD logging, no marker enumeration, no new rendering pass. The second route remains hardware-experimental.
