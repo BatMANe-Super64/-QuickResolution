@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.148
+# Native Map Probe / Sheikah Slate U v0.0.149
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -617,3 +617,7 @@ Hardware v146 misclassified an inventory tap as map because the map object remai
 ## v0.0.148 — inventory focus evidence
 
 Hardware v147 correctly distinguished inventory and map taps and captured the real inventory grid. The standalone cursor pane has a zero model origin even when it draws actual selection highlights. When armed, record the verified native cursor receiver, its projection and existing drawing uniforms on the tapped inventory, plus a delayed sample automatically after physical D-pad movement. Report actual item hit locations from live slot geometry. No GPU work, no generated inventory inputs, no changes to fast travel or the map touch trial.
+
+## v0.0.149 — native inventory touch selection
+
+Hardware v148 confirmed the standalone focus cursor four model uploads center on (-476,97) before physical movement and (-280,97) afterward, while the tapped live item pane centered on (-378,97). A Plus-menu tap now collects actual grid cells and validates that four-corner native focus against those cells. A bounded series of normal D-pad presses advances toward the touched item after release, with fresh render-feedback and stop on manual input, menu exit, stale focus, no progress or timeout. No auto-confirm/equip/use, no game object reads on VPAD input or additional GPU calls. The map touch-to-center path is unchanged. Hardware test required.
