@@ -1,8 +1,8 @@
-# Native Map Probe / Sheikah Slate U v0.0.171
+# Native Map Probe / Sheikah Slate U v0.0.172
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
-Optional Slate Pro HUD (off by default): keep the in-game HUD setting on **Normal** and enable Slate Pro HUD in Aroma. Only confirmed TV HUD groups and the final TV minimap picture draw are suppressed; the native map target, sensor update and normal HUD engine remain active. This experimental option does not modify the native Pro setting or request activation of native screens. Full-map, inventory and loading routes are unchanged.
+Optional Slate Pro HUD (off by default): keep the in-game HUD setting on **Normal** and enable **Slate Pro HUD (game HUD:PRO)** in Aroma. The label describes the plugin-provided Pro appearance, not the native game setting. Only confirmed TV HUD groups and the final TV minimap picture draw are suppressed; the native map target, sensor update and normal HUD engine remain active. This experimental option does not modify the native Pro setting or request activation of native screens. Full-map, inventory and loading routes are unchanged.
 
 Sensor pulse: restored the original v164 blue (RGB multiplier 0.16, 0.34, 1.0). Existing timing and native sensor scope remain unchanged; hardware feedback described it as tight. Exact audio-event synchronization has not been measured.
 
@@ -13,6 +13,8 @@ Pro HUD compass cleanup: when the verified gameplay AppMap root is active, skip 
 Clean notification release behavior: retain the launch activation notice and player-facing selection/travel prompts (including travel unavailable). Diagnostic map/inventory coordinates, cache/HD status, guard/error messages and manual trace status popups are silenced; the underlying guards and opt-in diagnostic capture remain intact. No new overlay or rendering operations.
 
 Faster full-screen map touch tracking: long pans reach 100% native stick deflection earlier (previously 90%), steering easing is more responsive, and the minimum settle wait is 160 ms (previously 200 ms) with the existing velocity-based coast check retained. Close-range gain, predictive braking, snap tolerance, physical cancellation, timeout, and travel/inventory paths are unchanged. Hardware retest required.
+
+Aroma version 0.1 release candidate (internal build v0.0.172). On return from the config menu, stale plugin-owned input tickets are released if there is no fresh interactive Slate surface. Original VPAD input is forwarded until a real live map or verified native menu returns; generic mirror/frozen-map frames do not claim interactive input. No new GPU operations. Hardware regression test: die, return to title, open/close Aroma, navigate and load the save again.
 
 ## Historical diagnostics and implementation notes
 

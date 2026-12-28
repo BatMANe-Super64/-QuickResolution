@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.171. Native Sheikah sensor adaptive blue breathing.
+// Super64 Native Map Probe v0.0.172. Native Sheikah sensor adaptive blue breathing.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -44,7 +44,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.171");
+WUPS_PLUGIN_VERSION("0.1");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -55,6 +55,8 @@ static std::atomic<unsigned> state{idle}, message{0}, drops{0};
 static std::atomic<bool> enabled{false}, stop{false}, liveRoute{false};
 static std::atomic<bool> configuredSlate{false},slateWanted{false},configMenuOpen{false},preGameMirror{false},activationNotice{false},launchNoticeShown{false};
 static bool pendingSlate=false;
+// A config round trip may return to the title screen rather than a live map.
+static std::atomic<bool> configInputResume{false},stockInputUntilSlate{false};
 static std::atomic<bool> configuredSlatePro{false};
 static bool pendingSlatePro=false;
 // Preference I/O is never performed on the Aroma config-menu close callback.
@@ -3871,7 +3873,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.171 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.172 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3955,7 +3957,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.171\n");
+    fprintf(f,"END NativeMapProbe v0.0.172\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3964,7 +3966,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.171 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.172 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3980,13 +3982,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.171\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.172\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.171 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.172 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3997,7 +3999,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.171\n");
+    fprintf(out,"END NativeMapActions v0.0.172\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -4008,7 +4010,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.171 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.172 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -4027,7 +4029,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.171\n");
+    fprintf(f,"END NativeMapPan v0.0.172\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -4213,7 +4215,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.171 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.172 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"PRO_HUD samples=%u\n",proHudCount);
@@ -4449,14 +4451,14 @@ static bool writeTravelTrace() {
     }
     writeRouteResearch(f);
     fprintf(f,"SLATE_PRO enabled=%u hudSkipped=%u mapSkipped=%u\n",unsigned(configuredSlatePro.load()),slateProHudHidden.load(),slateProMapHidden.load());
-    fprintf(f,"END NativeMapTravel v0.0.171\n");
+    fprintf(f,"END NativeMapTravel v0.0.172\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.171 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.172 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -6205,6 +6207,60 @@ static void serviceDefaultSlate() {
         autoVisibleTick=now;++autoVisibleStarts;activateSlate(false);
     }
 }
+// Reacquire input only with fresh evidence of the actual interactive surface.
+// A generic TV mirror or retained outdoor frame is not evidence of a menu.
+static bool freshSlateInputSurface(uint32_t now) {
+    if(!slateWanted.load()||!liveRoute||state!=recording||preGameMirror.load()||loadingMirrorState.load())return false;
+    const auto map=touchMapTick.load();
+    if(map&&now-map<=uint32_t(OSMillisecondsToTicks(150)))return true;
+    const auto copy=menuCopyTick.load(),kind=menuTouchKind.load();
+    if(!copy||now-copy>uint32_t(OSMillisecondsToTicks(150))||!kind)return false;
+    if(kind==1&&fullMapTouchOwned()){
+        const auto ui=inspectUI();
+        return ui.modeOK&&ui.mapMode==1&&!ui.proGameplay&&ui.map.nameOK&&ui.icon.nameOK&&visiblePane(ui.map.ptr);
+    }
+    if(kind==2&&retainedMenuButton.load()==VPAD_BUTTON_PLUS&&inventoryReceiver.load()){
+        const auto ui=inspectUI();
+        const auto receiver=inventoryReceiver.load();
+        return ui.manager&&ui.manager==inventoryRegistry.load()&&
+            (receiver==inventorySlot(ui,0x20)||receiver==inventorySlot(ui,0x21));
+    }
+    return false;
+}
+// The game must see original VPAD samples after Aroma returns to a non-Slate
+// screen. Drop only plugin-owned input tickets, not native menu/travel state.
+static bool resumeStockInputIfNeeded(const VPADStatus* buffers) {
+    if(!configInputResume.load()&&!stockInputUntilSlate.load())return false;
+    if(!slateWanted.load()){configInputResume=false;stockInputUntilSlate=false;return false;}
+    const auto now=uint32_t(OSGetTime());
+    if(configInputResume.exchange(false)){
+        if(!touchGate.test_and_set()){
+            touchDown=buffers[0].tpNormal.touched;touchDrain=false;touchGate.clear();
+        }
+        latched=0;stockActionDrain=false;stockMapRelease=false;stockActionRelease=false;travelChordDrain=0;
+        menuAimActive=false;menuAimDrive=0;inventoryNavActive=false;inventoryNavCollect=false;inventoryNavRelease=0;
+        // Preserve a genuine interactive map/menu, including a native travel
+        // prompt. Otherwise release stale ownership from the previous screen.
+        if(!freshSlateInputSurface(now)){
+            stockInputUntilSlate=true;
+            clearIconTouch();touchCancelRelease=false;busyCancelPhase=0;directMessage=0;
+            promptState=0;promptFadeTick=0;promptCancelTick=0;promptEpoch=0;
+            retainedMenuButton=0;fullMapCancelOwner=false;menuTouchKind=0;clearInventoryMirror();
+            return true;
+        }
+        stockInputUntilSlate=false;
+    }
+    if(stockInputUntilSlate.load()){
+        if(!freshSlateInputSurface(now))return true;
+        stockInputUntilSlate=false;
+        // Do not treat a contact held through the native screen as a new
+        // Slate selection when the actual live source returns.
+        if(!touchGate.test_and_set()){
+            touchDown=buffers[0].tpNormal.touched;touchDrain=false;touchGate.clear();
+        }
+    }
+    return false;
+}
 static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
@@ -6212,7 +6268,7 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
-        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("slate_pro_hud"),"Slate Pro HUD (game HUD: Normal)",false,pendingSlatePro,slateProSettingChanged));
+        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("slate_pro_hud"),"Slate Pro HUD (game HUD:PRO)",false,pendingSlatePro,slateProSettingChanged));
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
@@ -6260,6 +6316,7 @@ static void slateConfigClose(){
         configuredSlatePro=pendingSlatePro;changed=true;
     }
     if(changed)preferencesDirty=true;
+    if(enabled.load())configInputResume=true;
     configMenuOpen=false;
     queueSlatePreferences();
 }
@@ -6300,7 +6357,7 @@ ON_APPLICATION_START() {
     if(id!=0x00050000101C9300ULL&&id!=0x00050000101C9400ULL&&id!=0x00050000101C9500ULL)return;
     if(session)return;
     session=true;
-    slateWanted=configuredSlate.load();configMenuOpen=false;preGameMirror=false;activationNotice=false;launchNoticeShown=false;
+    slateWanted=configuredSlate.load();configMenuOpen=false;configInputResume=false;stockInputUntilSlate=false;preGameMirror=false;activationNotice=false;launchNoticeShown=false;
     proQueryHits=0;proQueryOverrides=0;autoVisibleScreen=0;autoVisibleTick=0;autoVisibleStarts=0;
     autoProbeCaller=0;autoMapTick=0;autoCheckTick=0;preGameHoldTick=0;placeholderTick=0;interiorScene=0;interiorNotice=0;
     verified=false;
@@ -6486,6 +6543,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     if(configMenuOpen.load())return result;
     frozenNoticePending.exchange(false);interiorNotice.exchange(0);
     timeout();settleLiveStop();serviceDefaultSlate();
+    if(resumeStockInputIfNeeded(buffers))return result;
     hdCacheNotice.exchange(0);hdMessage.exchange(0);
     resolutionMessage.exchange(0);geoMessage.exchange(0);actionProbeMessage.exchange(0);
     travelTraceMessage.exchange(0);panTraceMessage.exchange(0);
