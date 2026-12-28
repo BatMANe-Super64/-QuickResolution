@@ -1,6 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.122
+# Native Map Probe / Sheikah Slate U v0.0.123
 
-Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is enabled by default via a persistent Aroma setting; TV+Y is a temporary session toggle. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
+Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
 ## Historical diagnostics and implementation notes
 
@@ -513,3 +513,7 @@ Full-screen map mirroring passed hardware; inventory stayed on the stock GamePad
 ## v0.0.122 — default-enabled Slate and placeholder fallback
 
 Add an Aroma configuration Boolean, saved independently from Quick Resolution, default ON. Install the existing scan-copy hook only after verifying the running v208 executable, then mirror TV before gameplay and during save loading; leave the native map renderer inactive until the known game map texture bind and valid gameplay map UI appear. Automatically activate the existing Slate path, announce Sheikah Slate U : active after the first fresh map draw, and keep TV+Y as a temporary session toggle. The observed native DRC background placeholder now permits TV fallback when no Slate draw is available, independent of menu class. Keep touchscreen contacts available to Slate and consume contacts on mirrored placeholder/transition screens so they cannot accidentally toggle the native display. Live-map touch controls remain unchanged; native mirrored-map/inventory hit testing is not implemented here. Normal unmirrored game menus retain stock input. Initial TV mirroring, placeholder fallback, timing/performance and Aroma persistence require hardware tests.
+
+## v0.0.123 — opt-in automatic activation
+
+Default the persistent Aroma setting to OFF on first use or missing/invalid storage. Preserve existing explicit ON/OFF settings. An enabled setting automatically activates the existing early title/save-load mirror and live map path without waiting for gameplay or a manual chord. No rendering or loading-detection changes.
