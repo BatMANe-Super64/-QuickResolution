@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.155. Native Sheikah sensor blue breathing.
+// Super64 Native Map Probe v0.0.156. Native Sheikah sensor adaptive blue breathing.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -43,7 +43,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("v0.0.155");
+WUPS_PLUGIN_VERSION("v0.0.156");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -101,6 +101,10 @@ static uintptr_t sensorLiveGauges[3]{},sensorLiveTriedRoots[48]{};
 static unsigned sensorLiveTriedCount=0;
 static std::atomic<uint32_t> sensorLiveTick{0};
 static std::atomic<unsigned> sensorLiveLevel{0};
+// Phase from the native gauges, updated only on the existing HUD draw.
+static std::atomic<unsigned> sensorPulsePhase{0};
+static unsigned sensorGlowLast=0;
+static uintptr_t sensorLiveGlow=0;
 
 static uintptr_t sensorRoot=0,sensorHudRoot=0,sensorHudInfo=0;
 static uintptr_t sensorRootsSeen[32]{};
@@ -3798,7 +3802,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.155 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.156 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -3882,7 +3886,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.155\n");
+    fprintf(f,"END NativeMapProbe v0.0.156\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -3891,7 +3895,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.155 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.156 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -3907,13 +3911,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.155\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.156\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.155 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.156 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -3924,7 +3928,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.155\n");
+    fprintf(out,"END NativeMapActions v0.0.156\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -3935,7 +3939,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.155 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.156 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -3954,7 +3958,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.155\n");
+    fprintf(f,"END NativeMapPan v0.0.156\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -4125,7 +4129,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.155 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.156 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"GUARD legend 0=not tested 1=title/signature 2=unreadable 3=entry signature 4=no exact verified relative branch 5=ready 6=patch rejected 7=registered inactive 8=active 9=hook slots unavailable.\n");
@@ -4331,14 +4335,14 @@ static bool writeTravelTrace() {
         }
     }
     writeRouteResearch(f);
-    fprintf(f,"END NativeMapTravel v0.0.155\n");
+    fprintf(f,"END NativeMapTravel v0.0.156\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.155 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.156 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -5610,8 +5614,11 @@ static void observeLiveSensor(void* panePtr,void* infoPtr) {
         if(!g0||!g1||!g2)return;
         sensorLiveHud=p;sensorLiveInfo=info;sensorLiveRoot=root;sensorLiveAlpha=alpha;
         sensorLiveGauges[0]=g0;sensorLiveGauges[1]=g1;sensorLiveGauges[2]=g2;
+        const auto plus=stockChild(alpha,"N_TypePlus_00");
+        sensorLiveGlow=plus?stockChild(plus,"N_Gauge_04"):0;
+        sensorGlowLast=0;sensorPulsePhase=0;
     }
-    unsigned level=0;
+    unsigned level=0,total=0,glow=0;
     if(info==sensorLiveInfo&&readPtr(sensorLiveRoot+0x0c)==p+0xa8u&&visiblePane(sensorLiveRoot)){
         for(unsigned i=0;i<3;++i){
             uint32_t attrs=0;const auto g=sensorLiveGauges[i];
@@ -5619,10 +5626,30 @@ static void observeLiveSensor(void* panePtr,void* infoPtr) {
                 sensorLiveHud=0;sensorLiveTick=0;sensorLiveLevel=0;sensorLiveTriedCount=0;return;
             }
             const unsigned nativeAlpha=(attrs>>8)&255u;
-            if((attrs&0x01000000u)&&nativeAlpha>level)level=nativeAlpha;
+            if(attrs&0x01000000u){
+                total+=nativeAlpha;if(nativeAlpha>level)level=nativeAlpha;
+            }
         }
+        uint32_t attrs=0;
+        if(sensorLiveGlow&&readWord(sensorLiveGlow+0x44,attrs)&&(attrs&0x01000000u))
+            glow=(attrs>>8)&255u;
     }
-    sensorLiveLevel=level;sensorLiveTick=uint32_t(OSGetTime());
+    const auto now=uint32_t(OSGetTime()),last=sensorLiveTick.load();
+    if(!level){sensorPulsePhase=0;sensorGlowLast=0;}
+    else {
+        // Gauge sum is a proximity proxy. Use a continuous phase so changes
+        // in strength accelerate the pulse without resetting every frame.
+        const unsigned period=1150u-(850u*total/765u);
+        const unsigned elapsed=last?uint32_t(OSTicksToMilliseconds(uint32_t(now-last))):0;
+        unsigned phase=sensorPulsePhase.load();
+        if(!sensorLiveLevel.load()||elapsed>150u)phase=32768u;
+        else phase=(phase+elapsed*65536u/period)&65535u;
+        // Resynchronise on a rising native Sensor+ glow when present.
+        // This is visual timing evidence, not an audio callback.
+        if(glow>=12u&&sensorGlowLast<12u)phase=32768u;
+        sensorGlowLast=glow;sensorPulsePhase=phase;
+    }
+    sensorLiveLevel=level;sensorLiveTick=now;
 }
 static const void* sensorBreathColor(unsigned offset,unsigned count,const void* data,float (&color)[4]) {
     if(offset!=4||count!=4||!sensorLiveLevel.load(std::memory_order_relaxed)||!slateWanted.load()||
@@ -5637,11 +5664,17 @@ static const void* sensorBreathColor(unsigned offset,unsigned count,const void* 
     if(breath<0.0f||breath>1.01f||std::fabs(color[1]-0.988f*breath)>0.025f||
        std::fabs(color[2]-0.776f*breath)>0.025f||std::fabs(color[3]-1.0f)>0.002f)return data;
     const float strength=float(sensorLiveLevel.load())/255.0f;
-    const float amount=strength*(0.12f+0.88f*(1.0f-smoothClamp(breath,0.0f,1.0f)));
-    // Let the existing native breathing animation reveal light blue
-    // instead of black, preserving the map at peak brightness.
-    const float blue[]={0.34f,0.68f,1.0f};
-    for(unsigned i=0;i<3;++i)color[i]+=amount*(blue[i]-color[i]);
+    const float phase=float(sensorPulsePhase.load())/65536.0f;
+    const float triangle=1.0f-std::fabs(2.0f*phase-1.0f);
+    const float pulse=triangle*triangle*(3.0f-2.0f*triangle);
+    // Replace the slow darkening only during detection. A pulse goes
+    // from the bright native map to a saturated blue trough and back.
+    const float bright[]={1.0f,0.988f,0.776f};
+    const float blue[]={0.16f,0.34f,1.0f};
+    for(unsigned i=0;i<3;++i){
+        const float active=bright[i]+pulse*(blue[i]-bright[i]);
+        color[i]+=strength*(active-color[i]);
+    }
     return color;
 }
 // The known native MainScreen sensor pane is documented by the public
