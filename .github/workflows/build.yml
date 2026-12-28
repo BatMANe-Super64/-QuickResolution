@@ -45,6 +45,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         id: upload
         with:
-          name: SheikahSlateU-v0.1.6-equip-probe
+          name: SheikahSlateU-v0.1.7-equip-probe
           path: MapProbe.wps
           if-no-files-found: error

@@ -1,4 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.178
+# Native Map Probe / Sheikah Slate U v0.0.179
+
+v0.0.179: first guarded one-tap equipment test. Wait for exact owned unequipped pouch item after cursor arrival; use ordinary native A action, confirm only if the same item, exact English Equip first-option text and actual native focus coincide. No writes to pouch or game data. Restrict inventory mirror ownership to current verified inventory layout, retaining it during B popup cancel.
 
 v0.0.178: v177 identified exact selected PouchItem at the inventory receiver +0x1B80; record the pre-A focus and allow the exact hardware-confirmed equip flag wrapper signature and caller. Preserve forwarding and capture only while manually armed.
 
