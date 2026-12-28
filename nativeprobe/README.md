@@ -1,4 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.174
+# Native Map Probe / Sheikah Slate U v0.0.175
+
+v0.0.175: capture verified live inventory slots 0x2E/0x2F, read the documented pouch list and observe the native equipment actor/flag calls only if the v208 caller and prologue pass. Exit inventory before saving so deferred actor requests can be recorded. No auto-equip yet.
 
 v0.0.174: remove the unnecessary mirror-receiver prerequisite from the armed A-edge trace; capture both inventory registry candidates on TV submission.
 
