@@ -1,4 +1,6 @@
-# Native Map Probe / Sheikah Slate U v0.0.176
+# Native Map Probe / Sheikah Slate U v0.0.177
+
+v0.0.177: restore recording, saving and save-result notifications for the experimental trace only. A fresh TV+ZR after a successful save arms the next recording directly.
 
 v0.0.175: capture verified live inventory slots 0x2E/0x2F, read the documented pouch list and observe the native equipment actor/flag calls only if the v208 caller and prologue pass. Exit inventory before saving so deferred actor requests can be recorded. No auto-equip yet.
 
