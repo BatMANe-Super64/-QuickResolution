@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.161
+# Native Map Probe / Sheikah Slate U v0.0.162
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -669,3 +669,7 @@ Compare existing captures: native manager +0x47c is 0 during Normal gameplay, 2 
 ## v0.0.161 — Pro HUD cold-start activation and mirror handoff
 
 The v160 Pro cold-start trace showed raw mode 0, flags 0, all named map ancestry visible, but Slate never activated (live=0, query=0, GPU source count 0). Preserve normal bind-based startup and add a fallback requiring two stable checks of the exact visible gameplay map and icon ancestry. A successful non-frozen native DRC map substitution now establishes touch readiness even if the stock text is not drawn; this lets existing startup mirroring release on the actual live map. No additional GPU draw calls or per-frame marker scans. The native Pro source recovery and sensor timing are unchanged; hardware test required.
+
+## v0.0.162 — native Pro map screen activation trial
+
+The v161 trace establishes that Slate activation succeeds, but its normal publication path stops in Pro. The verified screen 42 receiver is closed in Pro (screen+94/98/9c = 00000000/01000000/00000131), while Normal is open (00000200/01010000/00000031). Call the exact signature-checked native screen activation request at 03A3E830, priority zero, from the existing gameplay update callback once per closed-screen episode, after a stable source gap and strict menu/loading/scene guards. No direct game memory writes. Existing touch eligibility, retained-map protection and sensor delay remain intact. This is an experimental native screen opening request: exact effect and TV HUD visibility need hardware validation.
