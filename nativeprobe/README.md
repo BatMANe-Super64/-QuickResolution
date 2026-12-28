@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.126
+# Native Map Probe / Sheikah Slate U v0.0.127
 
 Current experimental build: live full-screen 854x480 GamePad map with a 426x240 internal native render target, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and TV scan mirroring for fast travel and experimental paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. Native 426x240 is the default at all gameplay zoom levels; TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -529,3 +529,7 @@ A successful map texture substitution remains a map frame even if the text callb
 ## v0.0.126 — native interior availability trial
 
 Observe exact native SafeString scene requests through the already verified scene hook. Identify CDungeon/DungeonNNN and MainFieldDungeon/Remains* without guessing from overworld travel markers. Announce recognized interior requests once and keep all existing map/menu/fast-travel rendering guards. TV+Minus reports scene, native map mode, fresh source, actual live draw and TV mirror state; no SD writes. Test from Hyrule, enter a shrine, wait for gameplay, then sample once and separately open its native Minus map if available. A distinct AppMapDungeon_00 layout exists in the public Cemu GUI research; its actual Wii U receiver and any live dungeon texture are not yet established. No invented dungeon map or compass fallback.
+
+## v0.0.127 — retain the last outdoor map
+
+When the verified native scene request recognizes a shrine or dungeon, stop rendering into the existing plugin-owned 426x240 HD target. Keep the last cache-completed map allocation intact until return to Hyrule. Prefer an actually available native live map; if its normal source guards fail, the verified DRC background can sample the retained allocation instead. Frozen frames do not grant touch/selection/travel or draw zoom controls, and emit one last-outdoor-map notice. Existing full map, explicit menu intent, inventory receiver and loading routes take precedence. Resume normal HD rendering on a recognized Hyrule request. No copied scene-owned pointers, new allocations, GPU copies or new render passes. Requires observed scene identity and a previously completed HD map; no retained frame is available on a cold boot directly into an interior. Hardware confirmation required.
