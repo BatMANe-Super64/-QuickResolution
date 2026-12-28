@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.146
+# Native Map Probe / Sheikah Slate U v0.0.147
 
 Current experimental build: live full-screen 854x480 GamePad map with one fixed 480x270 internal native render target at every zoom level, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, retained map for mapless interiors, and TV scan mirroring for fast travel and paused map/inventory menus. Slate is disabled on first use; enable it in Aroma configuration before launching BOTW. The saved preference is applied automatically on each launch, including early title/save-load mirroring. TV+Y is a temporary session toggle when enabled. TV+X+Y optionally toggles between HD and stock 192x192. Native HD guards retain the stock fallback. Install only MapProbe.wps.
 
@@ -609,3 +609,7 @@ Hardware confirmed Shrine 033 is normally travelable despite the plugin-only 0x0
 ## v0.0.146 — automatic full-map geometry
 
 The v145 hardware trace confirmed inventory item-grid geometry, but no full-map panes were captured. When armed, capture the known native full-map terrain and cursor hierarchy directly at the completed TV layout, automatically on opening and again on arbitrary map taps. Inventory trace records distinct tap generations and parent names to compare focus before and after manual navigation. This is a diagnostic build, not yet native touchscreen selection. No generated input, changes to travel, GPU work or additional unarmed marker scanning.
+
+## v0.0.147 — explicit menu ownership and full-map touch trial
+
+Hardware v146 misclassified an inventory tap as map because the map object remained live. Explicit physical Plus ownership now overrides background map evidence for touch classification and trace. A touch inside a deliberate Minus-opened full map projects into the confirmed terrain transform on the native completed TV layout. Only numeric feedback crosses to VPAD; bounded ordinary left-stick panning starts after touch release, stops on physical input, menu change, stale copy/geometry, divergence or timeout; never sends A or changes native travel. Inventory stays diagnostic until the actual focus is identified. Hardware test required.
