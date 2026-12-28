@@ -1,4 +1,4 @@
-# Native Map Probe / Sheikah Slate U v0.0.115
+# Native Map Probe / Sheikah Slate U v0.0.116
 
 Current experimental build: live 854x480 native GamePad map, touch selection, native single-A travel, B cancellation, zoom, cache handoff reuse, and loading-only TV scan mirroring (hardware test pending). TV+Y enables or disables the Slate; TV+X+Y toggles the native HD target. Install only MapProbe.wps.
 
@@ -479,3 +479,7 @@ The v109 trace records a separate root in UI registry slot 37, RootPane at +0x26
 ## v0.0.115 — replace idle selected wrapper
 
 The native selection updater at 02EE3120/3224 replaces the selected wrapper at +0x2a8 irrespective of prior selection caches. Remove the stale-wrapper equality refusal only while the native manager is idle and dialog gate is clear. Verify the native stores, replace only +0x2a8, and restore the old raw slot if native confirmation rejects it without committing. Leave previous/other selection caches and native eligibility/pending state untouched. Hide the user-facing guard-8 number for genuine busy states. Explicit travel trace captures a bounded remaining focus-pane inventory for residual blue highlights; no pane-name scans otherwise.
+
+## v0.0.116 — departure and arrival handoff
+
+Use the signature-checked native finalizer and exact producer caller 02EDB904 to begin TV mirroring only after a committed destination (native stage 4 with map/spawn pointers), covering the departure animation. The existing verified scene request continues mirroring through loading. After the live map has disappeared, detect the first new native TV map source publication, stop copying TV frames to DRC and retain the last submitted loading scan buffers until the first fresh Slate DRC draw. Bound the hold to two seconds and the departure/loading phases to watchdogs; no stored framebuffer pointer, new render pass, or extra gameplay copy. Hardware test required for departure/arrival transitions.
