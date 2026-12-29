@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1");
+WUPS_PLUGIN_VERSION("v2.1.1-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -330,6 +330,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
  static uint32_t colourStock[2][384]{}, colourCurrent[2][384]{};
  static bool colourActive=false, colourFault=false, colourPending=false;
  static bool colourQueued=false;
+ // ID 35 is reserved for migration of the former OLED Cinema profile.
+ static constexpr unsigned kCinematicDetail=36;
+ static bool validColour(unsigned p) {return p<=34 || p==kCinematicDetail;}
  static unsigned pendingColour=0;
  static unsigned desiredColour=0;
  static std::mutex colourLifecycleMutex;
@@ -499,13 +502,27 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    colourStatus="Colour: stock reset verified";
    return true;
  }
+ // Neutral three-region tone mapping. Expand shadow, midtone and highlight
+ // separation with compensating compression between zones. Black/white
+ // remain anchored; use the same curve for every RGB channel and output.
+ static double cinematicDetailCurve(double x){
+   static constexpr double in[]={0.0,0.03125,0.125,0.25,0.375,0.625,0.75,0.875,0.96875,1.0};
+   static constexpr double out[]={0.0,0.027,0.144,0.239,0.355,0.655,0.755,0.865,0.975,1.0};
+   for(unsigned i=1;i<sizeof(in)/sizeof(in[0]);++i){
+     if(x<=in[i]){
+       const double t=(x-in[i-1])/(in[i]-in[i-1]);
+       return out[i-1]+t*(out[i]-out[i-1]);
+     }
+   }
+   return 1.0;
+ }
  static bool applyColour(unsigned p) {
+   if(!validColour(p)) return false;
    if(colourFault || (colourActive && !restoreColour())) {
      if(!recoverColourAtForeground()){colourStatus="Colour: reset not stock - retry in foreground";return false;}
    }
    if(!p) return true;
    if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
-   if(p>34) return false;
    uint32_t check[384]{};
    // Serialized by colourLifecycleMutex; avoid enlarged LUT workspace on game render stacks.
    static uint32_t target[2][384]{};
@@ -554,6 +571,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
        const double t=x+g[2]*x*(1-x)*(2*x-1);
        y=g[0]+(g[1]-g[0])*(t+t*(1-t)*(g[3+c]*(1-t)+g[6+c]*t));
      }
+     if(p==kCinematicDetail) y=cinematicDetailCurve(x);
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -564,7 +582,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[b][3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
    }
    if((p==16||p==17||p==22||p==23)&&!applyMatrix(p)) return false;
-   if((p==21||p==25)&&!applyMatrix(19)) return false;
+   // Reuse the existing Vivid Natural matrix (1.15x chroma, stock DRC luma).
+   if((p==21||p==25||p==kCinematicDetail)&&!applyMatrix(19)) return false;
    if(p>=26 && p<=34) {
      static constexpr unsigned matrixProfile[9]={18,18,19,18,0,19,15,19,20};
      const unsigned m=matrixProfile[p-26];
@@ -582,8 +601,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<384;i++) colourCurrent[b][i]=target[b][i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=34){pendingColour=value;desiredColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"},{kCinematicDetail,"Cinematic Detail"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(validColour(value)){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 constexpr uint32_t k480p43 = 0x100u; // Menu only, never passed to AVM.
@@ -687,7 +706,7 @@ static uint32_t savedProfiles=0xffffffffu;
 static void loadProfiles(){
     uint32_t value=0;
     if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
-       (value>>8)<=13 && (value&255u)<=35){
+       (value>>8)<=13 && (validColour(value&255u) || (value&255u)==35u)){
         // Earlier cinematic builds stored OLED Cinema at 35, identical to profile 21.
         const unsigned savedColour=value&255u;
         desiredColour=pendingColour=(savedColour==35u ? 21u : savedColour);
@@ -712,9 +731,9 @@ static bool compactOverlay(){
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
 }
 static void overlayText(unsigned row,char* out,size_t n){
-    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia"};
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost"};
-    const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
+    const char* name=row==0?cn[desiredColour==kCinematicDetail?35:desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
@@ -855,7 +874,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.1 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -944,7 +963,9 @@ DEINITIALIZE_PLUGIN()
        foregroundOwned=true;
        colourChecks=0;
        if(overlayRow==0){
-         unsigned next=(desiredColour+35+direction)%35;
+         const unsigned index=desiredColour==kCinematicDetail?35:desiredColour;
+         const unsigned nextIndex=(index+36+direction)%36;
+         const unsigned next=nextIndex==35?kCinematicDetail:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
          unsigned next=(desiredFilter+14+direction)%14;
