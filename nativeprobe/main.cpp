@@ -1,4 +1,4 @@
-// Super64 Native Map Probe v0.0.184. Native Sheikah sensor adaptive blue breathing.
+// Super64 Native Map Probe v0.0.186. Native Sheikah sensor adaptive blue breathing.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -45,7 +45,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("BOTW v208 live GamePad map, markers and touch zoom");
-WUPS_PLUGIN_VERSION("0.1.12");
+WUPS_PLUGIN_VERSION("0.1.14");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -142,6 +142,16 @@ static std::atomic<unsigned> sensorLiveLevel{0};
 static std::atomic<unsigned> sensorPulsePhase{0};
 static unsigned sensorGlowLast=0;
 static uintptr_t sensorLiveGlow=0;
+// Armed rune experiment: one ordered colour preview per L activation.
+// Native activation identity will be established using these short captures.
+static constexpr unsigned runeProbeEvents=5,runeProbeStages=3,runeProbePanes=384;
+static std::atomic_flag runeProbeGate=ATOMIC_FLAG_INIT;
+static std::atomic<unsigned> runeProbeEvent{0};
+static std::atomic<uint32_t> runeProbeTick{0};
+struct RuneProbePane {uintptr_t pane,parent,info;uint32_t attrs,vt;char name[25],parentName[25];};
+struct RuneProbeFrame {unsigned count,ms;RuneProbePane panes[runeProbePanes];};
+static RuneProbeFrame runeProbeFrames[runeProbeEvents][runeProbeStages]{};
+
 
 static uintptr_t sensorRoot=0,sensorHudRoot=0,sensorHudInfo=0;
 static uintptr_t sensorRootsSeen[32]{};
@@ -197,9 +207,9 @@ static std::atomic<unsigned> inventoryNavRelease{0};
 static std::atomic<uintptr_t> inventoryLiveRoot{0};
 static std::atomic<uint32_t> inventoryLiveTick{0};
 static std::atomic<unsigned> equipAutoPhase{0},equipDiagCode{0};
-static std::atomic<unsigned> equipDiagCount[34]{};
+static std::atomic<unsigned> equipDiagCount[38]{};
 static void equipDiag(unsigned code){
-    if(code<34&&equipDiagCode.exchange(code)!=code)++equipDiagCount[code];
+    if(code<38&&equipDiagCode.exchange(code)!=code)++equipDiagCount[code];
 }
 static std::atomic<uint32_t> equipAutoStart{0},equipAutoPulse{0},equipAutoReady{0},equipAutoLabelTick{0},equipAutoFocusTick{0},equipAutoItemTick{0},equipAutoTextCheck{0},equipAutoGridTick{0};
 static std::atomic<uintptr_t> equipAutoItem{0},equipAutoPopupInfo{0};
@@ -953,7 +963,9 @@ static void serviceEquipDiag(){
         "Equip: failed - pouch membership", "Equip: failed - equipment type or state",
         "Equip: failed - current slot not verified", "Equip: failed - native screen not current",
         "Equip: failed - popup did not appear", "Equip: failed - first row not enabled",
-        "Equip: failed - first row focus not verified", "Equip: failed - popup input not current"
+        "Equip: failed - first row focus not verified", "Equip: failed - popup input not current",
+        "Equip: failed - popup label or hit stale", "Equip: failed - disabled first row",
+        "Equip: failed - first row not focused", "Equip: failed - popup receiver changed"
     };
     if(code>=sizeof(notes)/sizeof(notes[0]))return;
     if(equipDiagHandle){
@@ -4163,7 +4175,7 @@ static bool writeReport() {
     FILE* f=fopen("fs:/vol/external01/native-map-probe.txt","a");
     if(!f)f=fopen("sd:/native-map-probe.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapProbe v0.0.184 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
+    fprintf(f,"\nBEGIN NativeMapProbe v0.0.186 title=%08X rows=%u dropped=%u\n",titleID,used,drops.load());
     fprintf(f,"SIGNATURE switch=%08X expected=%08X create=%08X expected=%08X verified=%u\n",
             switchWord,switchExpected,creationWord,creationExpected,unsigned(verified));
     fprintf(f,"LOADER count=%d listed=%u success=%u main=%d\n",loaderCount,moduleCount,loaderOK,mainModule);
@@ -4247,7 +4259,7 @@ static bool writeReport() {
         printPane(f,"icon",u.icon);printPane(f,"map",u.map);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapProbe v0.0.184\n");
+    fprintf(f,"END NativeMapProbe v0.0.186\n");
     bool ok=fflush(f)==0&&!ferror(f);
     return fclose(f)==0&&ok;
 }
@@ -4256,7 +4268,7 @@ static bool writeGeoReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-geometry.txt","a");
     if(!out)out=fopen("sd:/native-map-geometry.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.184 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
+    fprintf(out,"\nBEGIN NativeMapGeometry v0.0.186 title=%08X hooks=%02X moved=%u skipped=%u binds=%u targetMiss=%u guard=%u fault=%u panes=%u uniform=%u paneOverflow=%u uniformOverflow=%u\n",
             titleID,geoHooksMask,markerMoved.load(),markerSkipped.load(),markerBinds.load(),markerTargetMiss.load(),markerGuard.load(),markerFaults.load(),geoTrace->paneCount,geoTrace->uniformCount,geoTrace->paneOverflow,geoTrace->uniformOverflow);
     fprintf(out,"REBASE corrected=%u alreadyLocal=%u reject=%u\n",markerCorrected.load(),markerLocal.load(),markerReject.load());
     for(unsigned i=0;i<geoTrace->paneCount;++i) {
@@ -4272,13 +4284,13 @@ static bool writeGeoReport() {
         fprintf(out,"UNIFORM frame=%u moved=%u pane=%08X block=%u offset=%u requested=%u words=%u",r.frame,r.moved,unsigned(r.pane),r.block,r.offset,r.requested,r.copied);
         for(unsigned w=0;w<r.copied;++w)fprintf(out," %08X",r.words[w]);fputc('\n',out);
     }
-    fprintf(out,"END NativeMapGeometry v0.0.184\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
+    fprintf(out,"END NativeMapGeometry v0.0.186\n");bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static bool writeActionReport() {
     FILE* out=fopen("fs:/vol/external01/native-map-actions.txt","a");
     if(!out)out=fopen("sd:/native-map-actions.txt","a");
     if(!out)return false;
-    fprintf(out,"\nBEGIN NativeMapActions v0.0.184 title=%08X samples=%u\n",titleID,actionSampleCount);
+    fprintf(out,"\nBEGIN NativeMapActions v0.0.186 title=%08X samples=%u\n",titleID,actionSampleCount);
     for(unsigned i=0;i<actionSampleCount;++i) {
         const auto& a=actionSamples[i];
         fprintf(out,"TOUCH %u status=%u frame=%u mode=%u flipY=%u name=%s pane=%08X group=%08X mapMgr=%08X touch=%.4f,%.4f icon=%.4f,%.4f playerSeen=%u playerIcon=%.4f,%.4f\n",
@@ -4289,7 +4301,7 @@ static bool writeActionReport() {
           a.playerOK,unsigned(a.playerManager),double(a.playerWorld[0]),double(a.playerWorld[1]),double(a.playerWorld[2]),
           a.pinOK,unsigned(a.pinRecord),double(a.pinWorld[0]),double(a.pinWorld[1]),double(a.pinWorld[2]));
     }
-    fprintf(out,"END NativeMapActions v0.0.184\n");
+    fprintf(out,"END NativeMapActions v0.0.186\n");
     const bool ok=fflush(out)==0&&!ferror(out);return fclose(out)==0&&ok;
 }
 static void printPanInput(FILE* f,const char* label,const PanInput& p) {
@@ -4300,7 +4312,7 @@ static bool writePanTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-pan.txt","a");
     if(!f)f=fopen("sd:/native-map-pan.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapPan v0.0.184 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
+    fprintf(f,"\nBEGIN NativeMapPan v0.0.186 title=%08X rows=%u attempts=%u\n",titleID,panTraceCount,panTraceRun);
     fprintf(f,"INPUT fields: hold,trigger,release,leftX,leftY,rightX,rightY,touch. SCREEN words offsets 1B70,1BD4,1BD8,1BE0,1C00,1C3C. AIM source 1=marker, 2=calibrated terrain; native cut-local units.\n");
     for(unsigned i=0;i<panTraceCount;++i) {
         const auto& a=panTrace[i];
@@ -4319,7 +4331,7 @@ static bool writePanTrace() {
             a.actionStage,a.actionPress,a.actionRelease);
         fputc('\n',f);
     }
-    fprintf(f,"END NativeMapPan v0.0.184\n");
+    fprintf(f,"END NativeMapPan v0.0.186\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 // Automatic completion requires an observed native-map confirmation or
@@ -4505,7 +4517,7 @@ static bool writeTravelTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-travel.txt","a");
     if(!f)f=fopen("sd:/native-map-travel.txt","a");
     if(!f)return false;
-    fprintf(f,"\nBEGIN NativeMapTravel v0.0.184 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
+    fprintf(f,"\nBEGIN NativeMapTravel v0.0.186 title=%08X events=%u dropped=%u pollSuppressed=%u repeatSuppressed=%u eventHook=%u sceneHook=%u mgrHook=%u entryHook=%u warpHook=%u\n",
         titleID,travelTraceCount,travelTraceDropped,travelPollSuppressed,travelRepeatSuppressed,unsigned(travelEventActive),unsigned(travelSceneActive),
         unsigned(travelMgrActive),unsigned(travelEntryActive),unsigned(travelWarpActive));
     fprintf(f,"PRO_HUD samples=%u\n",proHudCount);
@@ -4616,7 +4628,7 @@ static bool writeTravelTrace() {
     if(!equipTraceGate.test_and_set()){
         fprintf(f,"EQUIP_TRACE presses=%u native=%u actorHook=%u flagHook=%u\n",equipPressCount,equipNativeCount,unsigned(equipActorActive),unsigned(equipFlagActive));
         fprintf(f,"EQUIP_AUTO status=%u counts=",equipDiagCode.load());
-        for(unsigned i=1;i<34;++i)fprintf(f," %u:%u",i,equipDiagCount[i].load());
+        for(unsigned i=1;i<38;++i)fprintf(f," %u:%u",i,equipDiagCount[i].load());
         fprintf(f,"\n");
         writeTravelGuard(f,"equip-actor",equipActorGuard);writeTravelGuard(f,"equip-flag",equipFlagGuard);
         for(unsigned i=0;i<equipFocusCount;++i){
@@ -4672,6 +4684,20 @@ static bool writeTravelTrace() {
             for(unsigned j=0;j<r.count;++j)fprintf(f," %08X",r.values[j]);fputc('\n',f);
         }
         sensorProbeGate.clear();
+    }
+    if(!runeProbeGate.test_and_set()){
+        fprintf(f,"RUNE_PROBE events=%u\n",runeProbeEvent.load());
+        for(unsigned e=0;e<runeProbeEvent.load()&&e<runeProbeEvents;++e)
+            for(unsigned j=0;j<runeProbeStages;++j){
+                const auto& frame=runeProbeFrames[e][j];
+                fprintf(f," RUNE_STAGE event=%u stage=%u ms=%u panes=%u\n",e+1,j,frame.ms,frame.count);
+                for(unsigned k=0;k<frame.count;++k){
+                    const auto& row=frame.panes[k];
+                    fprintf(f," RUNE_PANE event=%u stage=%u pane=%08X parent=%08X info=%08X attrs=%08X vt=%08X name=%s parentName=%s\n",e+1,j,
+                        unsigned(row.pane),unsigned(row.parent),unsigned(row.info),row.attrs,row.vt,row.name,row.parentName);
+                }
+            }
+        runeProbeGate.clear();
     }
     for(unsigned i=0;i<pendingCount;++i) {
         const auto& row=pendingStates[i];
@@ -4782,14 +4808,14 @@ static bool writeTravelTrace() {
     }
     writeRouteResearch(f);
     fprintf(f,"SLATE_PRO enabled=%u hudSkipped=%u mapSkipped=%u\n",unsigned(configuredSlatePro.load()),slateProHudHidden.load(),slateProMapHidden.load());
-    fprintf(f,"END NativeMapTravel v0.0.184\n");
+    fprintf(f,"END NativeMapTravel v0.0.186\n");
     const bool ok=fflush(f)==0&&!ferror(f);return fclose(f)==0&&ok;
 }
 static bool writeResolutionTrace() {
     FILE* f=fopen("fs:/vol/external01/native-map-resolution.txt","w");
     if(!f)f=fopen("sd:/native-map-resolution.txt","w");if(!f)return false;
     const auto& t=resolutionTrace;
-    fprintf(f,"NativeMapResolution v0.0.184 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
+    fprintf(f,"NativeMapResolution v0.0.186 hooks=%03X source=%08X targetSeen=%u sourceSeen=%u events=%u dropped=%u\n",
             resolutionHooks,unsigned(t.source),t.targetSeen,t.sourceSeen,t.count,t.dropped);
     fprintf(f,"kind: 1=color 2=map texture 3=terrain texture 4=viewport float bits 5=scissor 6=context 7=list 8=direct list 9=depth 10=clear color 11=clear color+depth\n");
     for(unsigned i=0;i<t.count;++i) {
@@ -5881,6 +5907,8 @@ static void observeEquipPopup(void* panePtr,void* infoPtr,uintptr_t caller){
         const char* rows[]={"Pa_Btn_00","Pa_Btn_01","Pa_Btn_02","Pa_Btn_03"};
         float dims[2]{};
         if(!sampleActionVector(pane+0x3c,dims,2)||std::fabs(dims[0]-230.0f)>2.0f||std::fabs(dims[1]-54.0f)>2.0f)return;
+        float m[12]{};
+        if(!readAffine(pane+0x48,m)||std::fabs(m[3])>650.0f||std::fabs(m[7])>340.0f)return;
         for(unsigned k=0;k<4;++k)if(named(parent,rows[k])){equipPopupRowTick[k]=now;break;}
         return;
     }
@@ -6186,14 +6214,22 @@ static void serviceEquipAuto(VPADStatus* b,unsigned count){
         if(phase==3){
             if(!equipPopupSeenTick.load())equipDiag(30);
             else if(!equipAutoLabelTick.load()||!equipPopupHitTick.load())equipDiag(31);
-            else if(!equipAutoFocusTick.load()&&!equipPopupRowTick[0].load())equipDiag(32);
-            else equipDiag(33);
+            else {
+                const auto fresh=[now](uint32_t t){return t&&now-t<=uint32_t(OSMillisecondsToTicks(180));};
+                bool firstOnly=fresh(equipPopupRowTick[0].load());
+                for(unsigned row=1;row<4;++row)if(fresh(equipPopupRowTick[row].load()))firstOnly=false;
+                if(!fresh(equipAutoLabelTick.load())||!fresh(equipPopupHitTick.load()))equipDiag(34);
+                else if(fresh(equipPopupDisabledTick.load()))equipDiag(35);
+                else if(!fresh(equipAutoFocusTick.load())&&!firstOnly)equipDiag(36);
+                else equipDiag(33);
+            }
         }else if(equipDiagCode.load()<24)equipDiag(15);resetEquipAuto();return;
     }
     // Drawing can briefly disappear while the native popup opens. Wait
     // for fresh evidence rather than treating one missed scan as cancellation.
     if(phase==2||phase==4){
-        if(menu&&now-equipAutoPulse.load()<uint32_t(OSMillisecondsToTicks(65))){
+        if((menu||(phase==4&&owned&&liveRoute&&state==recording&&!promptState.load()&&!directRequestEpoch.load()))&&
+           now-equipAutoPulse.load()<uint32_t(OSMillisecondsToTicks(65))){
             for(unsigned i=0;i<count;++i){b[i].hold|=VPAD_BUTTON_A;b[i].release&=~VPAD_BUTTON_A;}
             return;
         }
@@ -6201,19 +6237,36 @@ static void serviceEquipAuto(VPADStatus* b,unsigned count){
         if(phase==4){equipAutoPhase=5;equipDiag(6);return;}
         equipAutoReady=0;equipAutoItemTick=0;equipAutoPhase=3;equipDiag(4);return;
     }
-    if(!menu)return;
-    const auto ready=equipAutoReady.load();
-    if(!ready||now-ready>uint32_t(OSMillisecondsToTicks(250)))return;
-    if(phase==3){
+    if(phase==1){
+        const auto ready=equipAutoReady.load();
+        if(!menu||!ready||now-ready>uint32_t(OSMillisecondsToTicks(250)))return;
+    }else if(phase==3){
         const auto label=equipAutoLabelTick.load(),focus=equipAutoFocusTick.load(),hit=equipPopupHitTick.load(),disabled=equipPopupDisabledTick.load();
-        const auto fresh=[now](uint32_t tick){return tick&&now-tick<=uint32_t(OSMillisecondsToTicks(250));};
+        const auto opened=equipAutoPulse.load();
+        const auto fresh=[now,opened](uint32_t tick){
+            return tick&&int32_t(tick-opened)>=0&&now-tick<=uint32_t(OSMillisecondsToTicks(180));
+        };
         bool firstOnly=fresh(equipPopupRowTick[0].load());
         for(unsigned row=1;row<4;++row)if(fresh(equipPopupRowTick[row].load()))firstOnly=false;
-        // Either the real standalone cursor overlaps the first row or
-        // only its native row cursor is active. Never confirm another row.
+        // The action popup is its own native receiver. A GamePad scan-copy
+        // timestamp is not an input ownership ticket for that popup.
+        // Require fresh enabled first-row layout and focus after opening.
         if(!fresh(label)||!fresh(hit)||fresh(disabled)||(!fresh(focus)&&!firstOnly)||
-           now-equipAutoPulse.load()<uint32_t(OSMillisecondsToTicks(180)))return;
-    }
+           now-opened<uint32_t(OSMillisecondsToTicks(180))||
+           !liveRoute||state!=recording||promptState.load()||directRequestEpoch.load()||
+           stockPanState.load()||configInputResume.load()||stockInputUntilSlate.load())return;
+        // Revalidate both native receivers and the exact still-unequipped
+        // owned item immediately before forwarding the second A.
+        const auto ui=inspectUI();
+        uintptr_t receiver=0,root=0,item=0;
+        if(!inventoryRootFor(ui,receiver,root)){equipDiag(37);resetEquipAuto();return;}
+        const auto action=inventorySlot(ui,0x3a);
+        if(!action||action+0x1bd0!=equipAutoPopupInfo.load()||
+           !named(action+0x1fb8,"RootPane")||readPtr(action+0x1fb8+0xc)){equipDiag(37);resetEquipAuto();return;}
+        const auto reject=equippableSelected(receiver,item);
+        if(reject){equipDiag(reject);resetEquipAuto();return;}
+        if(item!=equipAutoItem.load()){equipDiag(9);resetEquipAuto();return;}
+    }else return;
     equipAutoPulse=now;equipAutoPhase=phase==1?2u:4u;
     equipDiag(phase==1?3:5);
     recordEquipEdge(now);
@@ -6380,17 +6433,32 @@ static bool hideSlateProMapDraw(GX2PrimitiveMode mode,uint32_t count,uint32_t of
     ++slateProMapHidden;return true;
 }
 static const void* sensorBreathColor(unsigned offset,unsigned count,const void* data,float (&color)[4]) {
-    if(offset!=4||count!=4||!sensorLiveLevel.load(std::memory_order_relaxed)||!slateWanted.load()||
+    if(offset!=4||count!=4||!slateWanted.load()||
        !liveRoute||loadingMirrorState.load()||preGameMirror.load())return data;
     const auto owner=swapOwner.load(std::memory_order_relaxed);
     if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||pad.frozen)return data;
     const auto tick=sensorLiveTick.load(),now=uint32_t(OSGetTime());
-    if(!tick||now-tick>uint32_t(OSMillisecondsToTicks(150))||!readControlFloats(data,color,4))return data;
+    const auto rune=runeProbeEvent.load(),runeTick=runeProbeTick.load();
+    const bool previewRune=travelTraceState.load()==1&&rune&&rune<=runeProbeEvents&&runeTick&&
+        now-runeTick<uint32_t(OSMillisecondsToTicks(480));
+    const bool sensor=sensorLiveLevel.load(std::memory_order_relaxed)&&tick&&now-tick<=uint32_t(OSMillisecondsToTicks(150));
+    if((!previewRune&&!sensor)||!readControlFloats(data,color,4))return data;
     // Verified v154 existing RGB multiplier: native breathing scales
     // (1, .988, .776), with alpha 1. Refuse any other register use.
     const float breath=color[0];
     if(breath<0.0f||breath>1.01f||std::fabs(color[1]-0.988f*breath)>0.025f||
        std::fabs(color[2]-0.776f*breath)>0.025f||std::fabs(color[3]-1.0f)>0.002f)return data;
+    if(previewRune){
+        // Same original DRC colour uniform; no additional GPU operation.
+        constexpr float palette[runeProbeEvents][3]={
+            {0.10f,0.38f,1.0f}, {1.0f,0.12f,0.68f}, {1.0f,0.82f,0.10f},
+            {0.30f,0.88f,1.0f}, {1.0f,1.0f,1.0f}};
+        const float t=float(uint32_t(OSTicksToMilliseconds(uint32_t(now-runeTick))))/480.0f;
+        const float envelope=1.0f-std::fabs(2.0f*t-1.0f);
+        const float mix=envelope*envelope*(3.0f-2.0f*envelope);
+        for(unsigned i=0;i<3;++i)color[i]+=mix*(palette[rune-1][i]-color[i]);
+        return color;
+    }
     const float strength=float(sensorLiveLevel.load())/255.0f;
     const float phase=float(sensorPulsePhase.load())/65536.0f;
     const float triangle=1.0f-std::fabs(2.0f*phase-1.0f);
@@ -6432,6 +6500,47 @@ static void collectSensorPanes(uintptr_t pane,unsigned depth) {
         collectSensorPanes(child,depth+1);
         const auto next=readPtr(child);if(next==child)break;child=next;
     }
+}
+static void captureRuneProbe(void* panePtr,void* infoPtr){
+    if(travelTraceState.load(std::memory_order_relaxed)!=1)return;
+    const auto event=runeProbeEvent.load(std::memory_order_relaxed),tick=runeProbeTick.load(std::memory_order_relaxed);
+    if(!event||event>runeProbeEvents||!tick)return;
+    const auto owner=routeTvOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+    const auto now=uint32_t(OSGetTime());
+    const auto ms=uint32_t(OSTicksToMilliseconds(uint32_t(now-tick)));
+    const unsigned stage=ms<90?0u:(ms>=180&&ms<270?1u:(ms>=500&&ms<600?2u:3u));
+    if(stage>=runeProbeStages||runeProbeGate.test_and_set())return;
+    struct Unlock{~Unlock(){runeProbeGate.clear();}} unlock;
+    if(event!=runeProbeEvent.load()||tick!=runeProbeTick.load())return;
+    auto& frame=runeProbeFrames[event-1][stage];
+    if(frame.count>=runeProbePanes)return;
+    const auto p=reinterpret_cast<uintptr_t>(panePtr);
+    if(!dataPtr(p))return;
+    for(unsigned i=0;i<frame.count;++i)if(frame.panes[i].pane==p)return;
+    RuneProbePane row{};row.pane=p;row.parent=readPtr(p+0xc);row.info=reinterpret_cast<uintptr_t>(infoPtr);
+    if(!readWord(p+0x44,row.attrs)||!visiblePane(p))return;
+    copyPaneName(row.name,p);if(!row.name[0])return;
+    if(row.parent)copyPaneName(row.parentName,row.parent);
+    readWord(p,row.vt);
+    if(!frame.count)frame.ms=ms;
+    frame.panes[frame.count++]=row;
+}
+static void resetRuneProbe(){
+    if(runeProbeGate.test_and_set())return;
+    runeProbeEvent=0;runeProbeTick=0;
+    for(auto& event:runeProbeFrames)for(auto& frame:event){frame.count=0;frame.ms=0;}
+    runeProbeGate.clear();
+}
+static void armRunePreview(uint32_t now){
+    if(travelTraceState.load()!=1||!slateWanted.load()||!liveRoute||state!=recording||
+       retainedMenuButton.load()||preGameMirror.load()||loadingMirrorState.load()||promptState.load()||
+       directRequestEpoch.load()||runeProbeGate.test_and_set())return;
+    const auto old=runeProbeEvent.load(),tick=runeProbeTick.load();
+    if(old<runeProbeEvents&&(!tick||now-tick>=uint32_t(OSMillisecondsToTicks(650)))){
+        runeProbeTick=now;runeProbeEvent=old+1;
+    }
+    runeProbeGate.clear();
 }
 static void captureSensorHUD(void* panePtr,void* infoPtr) {
     if(travelTraceState.load(std::memory_order_relaxed)!=1)return;
@@ -6541,7 +6650,7 @@ static void toggleTravelProbe() {
         // Save exactly why they failed, plus ordinary input/map snapshots.
         if(verified){installTravelHooks();installEquipHooks();installSensorPixelHook();installTargetHook();}
         else {for(auto& g:travelGuard)g.reason=1;for(auto& g:routeGuard)g.reason=1;producerGuard.reason=1;}
-        resetSensorProbe();
+        resetSensorProbe();resetRuneProbe();
         proHudCount=0;proHudLast=0;proHudTargets=0;proHudPictures=0;proHudMapDraws=0;
         travelTraceCount=travelTraceDropped=travelSnapshotCount=0;producerCount=producerDropped=producerCalls=selectionContextCount=0;producerLiveSelf=0;producerLiveThread=producerFinalValid=producerSuppressed=receiverLinkCount=receiverLinksDropped=receiverRegistryCount=0;receiverScreen=receiverMapManager=receiverRegistry=0;routeCount=routeDropped=0;++routeEpoch;for(unsigned i=0;i<2;++i)routeCalls[i]=routeKept[i]=routeEmpty[i]=0;
         travelPollSuppressed=travelRepeatSuppressed=travelConfirmCount=travelConfirmTick=0;
@@ -6587,7 +6696,7 @@ static void toggleTravelProbe() {
         }
         for(auto& n:equipDiagCount)n=0;
         travelTraceState=1;travelTraceGate.clear();
-        showLaunchNotice("Inventory trace v0.0.184: RECORDING",4.0f);
+        showLaunchNotice("Slate v0.1.14: RECORDING",4.0f);
     } else if(mode==1) {
         if(travelTraceGate.test_and_set()){showLaunchNotice("Inventory trace: busy, retry TV+ZR",2.0f);return;}
         travelSaveReason=1;travelTraceState=2;travelTraceGate.clear();
@@ -7168,6 +7277,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const auto &p=buffers[0];
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
+    if(!tv&&(p.trigger&VPAD_BUTTON_L))armRunePreview(uint32_t(OSGetTime()));
     if(!tv&&(p.trigger&VPAD_BUTTON_PLUS))armInventoryMirror();
     if(!tv&&liveRoute&&state==recording) {
         const auto now=uint32_t(OSGetTime()),last=interiorMenuTick.load(),map=touchMapTick.load();
@@ -7412,6 +7522,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     if(native::travelTraceState.load(std::memory_order_relaxed)==1&&
        reinterpret_cast<uintptr_t>(pane)==native::watchedMap.load())++native::proHudMapDraws;
     native::captureSensorHUD(pane,drawInfo);
+    native::captureRuneProbe(pane,drawInfo);
     native::observeLiveSensor(pane,drawInfo);
     if(native::hideSlateProHudPane(pane,drawInfo))return;
     native::captureMapSnapPane(pane);
