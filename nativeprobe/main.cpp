@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.22 — release build.
+// Super64 Sheikah Slate U v0.1.23 — release build.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -45,7 +45,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.22");
+WUPS_PLUGIN_VERSION("0.1.23");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6744,19 +6744,15 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         const auto ui=inspectUI();
         if(ui.modeOK&&ui.mapMode==0)clearSelectionNotice();
     }
-    // Release shortcuts: temporary enable/disable and legacy native travel/
-    // zoom controls. No diagnostic or multi-key resolution switching.
-    const uint32_t functionalKeys=VPAD_BUTTON_Y|(state==recording&&liveRoute?
-        (VPAD_BUTTON_R|VPAD_BUTTON_A|VPAD_BUTTON_UP|VPAD_BUTTON_DOWN):0u);
+    // Aroma exclusively owns Slate enable/disable. Keep only legacy native
+    // travel and zoom controls while the enabled live route is active.
+    const uint32_t functionalKeys=state==recording&&liveRoute?
+        (VPAD_BUTTON_R|VPAD_BUTTON_A|VPAD_BUTTON_UP|VPAD_BUTTON_DOWN):0u;
     const uint32_t selected=held&functionalKeys;
     const uint32_t action=tv&&selected&&!(selected&(selected-1))&&
         !(held&~(VPAD_BUTTON_TV|functionalKeys|stockRepeatMask))?selected:0u;
     const uint32_t pressed=action&~latched.exchange(action);
-    if(pressed&VPAD_BUTTON_Y){
-        if(state==idle){
-            if(configuredSlate.load()){slateWanted=true;activateSlate(true);}
-        }else if(state==recording&&liveRoute){slateWanted=false;deactivateSlate();}
-    }else if(state==recording&&liveRoute){
+    if(state==recording&&liveRoute){
         if(pressed&VPAD_BUTTON_R){if(!stockPanState.load())requestMinus=requestStockMap();}
         else if(pressed&VPAD_BUTTON_A){
             const auto ui=inspectUI();
