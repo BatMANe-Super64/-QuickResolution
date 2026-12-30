@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.28 — zoom controls independent of idle text fade.
+// Super64 Sheikah Slate U v0.1.32 — native map aspect ratio trial from v0.1.30.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -9,6 +9,7 @@
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
+#include <wups/config/WUPSConfigItemStub.h>
 #include <span>
 #include <optional>
 #include <string>
@@ -47,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.31");
+WUPS_PLUGIN_VERSION("0.1.32");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -441,6 +442,16 @@ struct NavigationCache {
 };
 static NavigationCache navigationCache{};
 static bool navigationMoveFault=false;
+// Temporary, opt-in diagnostic. Only two settled frames are sampled; no SD I/O.
+enum StampProbePhase : unsigned { StampIdle,StampWaitFull,StampWaitLive,StampComplete };
+static std::atomic<unsigned> stampProbePhase{StampIdle};
+static bool pendingStampProbe=false;
+struct StampProbeResult {
+    std::atomic<unsigned> groups{0},leaves{0},visible{0},calls{0},relocated{0},limited{0};
+};
+static StampProbeResult stampProbeResults[2];
+static unsigned stampProbeStablePhase=StampIdle;
+static uint32_t stampProbeStableSince=0;
 struct MarkerGpuState {float viewport[6];uint32_t scissor[4];unsigned vpSeen,scSeen,contextChanges;uintptr_t context;};
 struct IconPickVisit {
     uintptr_t pane,group;
@@ -465,6 +476,9 @@ struct IconPickFrame {
     IconPickVisit* visit;
     ShrineTouchEvidence shrineTouch;
 };
+// The measured gameplay map bounds are 740:460. Match that world-window
+// aspect to the actual DRC panel as a conservative widescreen trial.
+static constexpr float slateAspectX=(740.0f/460.0f)/(854.0f/480.0f);
 struct MarkerFrame {
     uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
     Surface target;
@@ -473,8 +487,11 @@ struct MarkerFrame {
     unsigned sequence;uintptr_t geoFocus;bool terrainBG,terrainTile;
     float rebase[3];unsigned corrected,alreadyLocal,rejected;
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
+    bool terrainScope,aspectProjection;
     IconPickFrame pick;
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
+    unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
+    uintptr_t stampCut;
     NavigationRoot navigationSeen[navigationRootLimit],navigationMoved[navigationRootLimit];
 };
 static MarkerCache markerCache{};
@@ -1514,6 +1531,7 @@ static Surface layoutTarget(uintptr_t step,uint32_t drawStep,uintptr_t& rb,uintp
 static bool isPadSize(const Surface& s){return s.h==480&&(s.w==854||s.w==864);}
 static bool visiblePane(uintptr_t pane);
 static void beginMapSnapFrame(const UI& ui);
+static void prepareStampSample(const UI& ui);
 static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
     if(!tid||!markerTrial.load()||markerOwner.load())return false;
     markerFrame={};markerFrame.target=target;markerFrame.sequence=++markerFrameIndex;
@@ -1562,6 +1580,7 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
             markerFrame.sourceImage=reinterpret_cast<uintptr_t>(src.image);
     } else {markerCache={};slateProMapRootCache={};}
     markerOwner.store(tid);
+    prepareStampSample(ui);
     beginMapSnapFrame(ui);
     hdBeginFrame();startResolutionFrame();
     return true;
@@ -2704,7 +2723,7 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
     // pointing north. The log proves inverse zoom scaling, not absolute marker
     // positions; this is a candidate for a visual native-map centering test.
     const float ix=status==1?a.iconX:a.touchX,iy=status==1?a.iconY:a.touchY;
-    if(!std::isfinite(ix)||!std::isfinite(iy)||std::fabs(ix)>96.0f||std::fabs(iy)>96.0f)return;
+    if(!std::isfinite(ix)||!std::isfinite(iy)||std::fabs(ix)>96.0f/(f.aspectProjection?slateAspectX:1.0f)||std::fabs(iy)>96.0f)return;
     actionTarget.world[0]=cx+(ix-a.playerX)*width/192.0f;
     actionTarget.world[1]=a.playerWorld[1]; // OpenMap takes Vec3; elevation is not a warp destination
     actionTarget.world[2]=cz-(iy-a.playerY)*width/192.0f;
@@ -2724,7 +2743,90 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
 }
 static void captureFullscreenMapGeometry();
 static void updateMenuAim();
+static bool stampLeafName(const char* name) {
+    return !strncmp(name,"P_StampIcon_",12);
+}
+static bool stampGroupName(const char* name) {
+    return !strncmp(name,"Pa_MapIcon",10)&&strstr(name,"Stamp");
+}
+static void prepareStampSample(const UI& ui) {
+    const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
+    if(phase!=StampWaitFull&&phase!=StampWaitLive){stampProbeStablePhase=StampIdle;return;}
+    const auto now=uint32_t(OSGetTime());
+    const auto cut=ui.icon.nameOK?readPtr(ui.icon.ptr+0x0c):0;
+    const auto tick=gameplaySourceTick.load(),menuTick=menuFrameTick.load(),
+        copyTick=menuCopyTick.load(),touchTick=touchMapTick.load();
+    const auto fresh=[now](uint32_t value){return value&&now-value<=uint32_t(OSMillisecondsToTicks(150));};
+    // Use the proven full-map mirror or explicit native Minus ownership.
+    // raw mode 1 also occurs in Pro HUD: proGameplay alone is not a veto.
+    const bool fullEvidence=fresh(menuTick)||(menuTouchKind.load()==1&&fresh(copyTick))||
+        (fullMapTouchOwned()&&ui.rawMapMode==1);
+    const bool full=phase==StampWaitFull&&ui.modeOK&&fullEvidence;
+    const bool live=phase==StampWaitLive&&ui.modeOK&&ui.mapMode==0&&
+        !fullMapTouchOwned()&&(fresh(tick)||fresh(touchTick));
+    if(stampProbeStablePhase!=phase){stampProbeStablePhase=phase;stampProbeStableSince=0;}
+    if(configMenuOpen.load()||preGameMirror.load()||loadingMirrorState.load()||
+       (!full&&!live)||!ui.map.nameOK||!named(cut,"N_Cut_01"))return;
+    // Do not discard the first observation when an interleaved layout pass
+    // briefly changes the map's visibility. The named cut still guards reads.
+    if(!stampProbeStableSince){stampProbeStableSince=now;return;}
+    if(now-stampProbeStableSince<uint32_t(OSMillisecondsToTicks(200)))return;
+    markerFrame.stampSample=phase;markerFrame.stampCut=cut;
+}
+static void observeStampSamplePane(void* p) {
+    const auto owner=markerOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+    auto& f=markerFrame;
+    if(!f.stampSample||!f.stampCut)return;
+    const auto pane=reinterpret_cast<uintptr_t>(p);
+    char name[25]{};copyPaneName(name,pane);
+    if(!stampLeafName(name)||!visiblePane(pane))return;
+    auto parent=pane;
+    for(unsigned depth=0;parent&&depth<20;++depth){
+        parent=readPtr(parent+0x0c);
+        if(parent==f.stampCut){
+            ++f.stampDrawCalls;
+            if(f.relocating)++f.stampRelocatedCalls;
+            return;
+        }
+    }
+}
+struct StampTreeCounts {unsigned groups,leaves,visible,visited;bool limited;};
+static void inspectStampTree(uintptr_t pane,bool parentVisible,unsigned depth,StampTreeCounts& result) {
+    if(!dataPtr(pane))return;
+    if(depth>20||result.visited>=4096){result.limited=true;return;}
+    ++result.visited;
+    const bool visible=parentVisible&&visiblePane(pane);
+    char name[25]{};copyPaneName(name,pane);
+    if(stampGroupName(name))++result.groups;
+    if(stampLeafName(name)){++result.leaves;if(visible)++result.visible;}
+    uint32_t count=0;
+    if(!readWord(pane+0x10,count)||!count)return;
+    if(count>4096){result.limited=true;return;}
+    auto child=readPtr(pane+0x14);
+    for(unsigned i=0;i<count&&child;++i){
+        if(result.visited>=4096){result.limited=true;break;}
+        if(readPtr(child+0x0c)!=pane){result.limited=true;break;}
+        inspectStampTree(child,visible,depth+1,result);
+        const auto next=readPtr(child);
+        if(next==child){result.limited=true;break;}
+        child=next;
+    }
+}
+static void finishStampSample() {
+    const auto& f=markerFrame;
+    const unsigned phase=f.stampSample;
+    if(!phase||stampProbePhase.load()!=phase||!f.stampCut)return;
+    StampTreeCounts counts{};
+    inspectStampTree(f.stampCut,true,0,counts);
+    auto& r=stampProbeResults[phase==StampWaitFull?0:1];
+    r.groups=counts.groups;r.leaves=counts.leaves;r.visible=counts.visible;
+    r.calls=f.stampDrawCalls;r.relocated=f.stampRelocatedCalls;r.limited=counts.limited?1u:0u;
+    stampProbeStablePhase=StampIdle;
+    stampProbePhase.store(phase==StampWaitFull?StampWaitLive:StampComplete);
+}
 static void finishMarkerFrame() {
+    finishStampSample();
     updateMenuAim();
     captureFullscreenMapGeometry();
     auto& f=markerFrame;
@@ -3039,7 +3141,7 @@ static void scoreIconPick(const IconPickVisit& v) {
     const auto* m=v.model;
     // Orthographic native capture spans -96..+96 in both axes.
     // Touch position is normalized into this same 192x192 capture space.
-    if(std::fabs(m[3])>96.0f||std::fabs(m[7])>96.0f)return;
+    if(std::fabs(m[3])>96.0f/(markerFrame.aspectProjection?slateAspectX:1.0f)||std::fabs(m[7])>96.0f)return;
     {
         char groupName[25]{};
         copyPaneName(groupName,v.group?v.group:v.pane);
@@ -3064,14 +3166,14 @@ static void scoreIconPick(const IconPickVisit& v) {
 struct MarkerVisit {
     uintptr_t previous=0,pane=0,info=0,previousFocus=0,previousGroup=0;
     IconPickVisit sample;IconPickVisit* previousVisit=nullptr;
-    bool active=false,mapPoint=false,suppress=false,pickScoped=false,previousProMapScope=false;
+    bool active=false,mapPoint=false,suppress=false,pickScoped=false,previousProMapScope=false,previousTerrainScope=false;
     MarkerVisit(void* p,void* i,uintptr_t caller) {
         const auto owner=markerOwner.load(std::memory_order_relaxed);
         if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerFrame.eligible)return;
         auto& f=markerFrame;
         previous=f.current;pane=reinterpret_cast<uintptr_t>(p);info=reinterpret_cast<uintptr_t>(i);
         f.current=pane;active=true;previousFocus=f.geoFocus;f.geoFocus=0;
-        previousProMapScope=f.proMapScope;
+        previousProMapScope=f.proMapScope;previousTerrainScope=f.terrainScope;
         if(f.proMapRoot&&pane==f.proMapRoot)f.proMapScope=true;
         if(f.relocating) {
             if(f.pick.active) {
@@ -3089,8 +3191,9 @@ struct MarkerVisit {
         }
         if(caller!=previewTextCaller.load())return;
         // Move earlier than v64: when the real terrain subtree returns, still inside Pa_Map_00.
-        if(previous==f.map&&f.cut0&&named(pane,"N_Field_00")&&named(previous,"Pa_Map_00"))
-            mapPoint=true;
+        if(previous==f.map&&f.cut0&&named(pane,"N_Field_00")&&named(previous,"Pa_Map_00")){
+            mapPoint=true;f.terrainScope=true;
+        }
         if(f.cut1&&previous==f.cut1) {
             if(observeNavigationRoot(pane,info,previous)){suppress=true;return;}
             if(pane==f.placeholder&&named(pane,"N_IconArea_00"))f.sawPlaceholder=true;
@@ -3110,6 +3213,7 @@ struct MarkerVisit {
                 markerFrame.pick.group=previousGroup;markerFrame.pick.visit=previousVisit;
             }
             markerFrame.current=previous;markerFrame.geoFocus=previousFocus;markerFrame.proMapScope=previousProMapScope;
+            markerFrame.terrainScope=previousTerrainScope;
         }
     }
 };
@@ -3257,9 +3361,29 @@ static void startIconPick(uintptr_t info) {
     auto& p=f.pick;p={};p.active=true;p.cancelOnly=cancelOnly;p.bestDist=1.0e10f;
     p.calibrate=actionProbeState.load(std::memory_order_relaxed)==1;
     p.selectionEpoch=actionSelectionEpoch.load();
-    p.x=float(touch&0xFFFFu)*192.0f/854.0f-96.0f;
+    p.x=(float(touch&0xFFFFu)*192.0f/854.0f-96.0f)/(f.aspectProjection?slateAspectX:1.0f);
     const float y=96.0f-float((touch>>16)&0x3FFFu)*192.0f/480.0f;
     p.y=iconTouchFlipY?-y:y;iconPickListening=true;
+}
+// Only the existing orthographic projection upload in the verified native
+// 480x270 map target is modified. Preserve the vertical extent and expand
+// horizontal coverage; do not alter pane memory, target size or stock menus.
+static const void* widescreenMapProjection(uint32_t offset,uint32_t count,const void* data,float (&out)[16]) {
+    if(count!=16||(offset!=28&&offset!=32)||!hdOwner()||!hdBound)return data;
+    auto& f=markerFrame;
+    if(!f.eligible||!f.sourceImage||f.target.image!=f.sourceImage||
+       f.target.w!=192||f.target.h!=192)return data;
+    const bool terrain=!f.relocating&&(f.terrainScope||f.current==f.map);
+    // Do not move markers alone if the terrain's native projection did not
+    // match. Both use the same original logical coordinate system.
+    if(!terrain&&(!f.relocating||!f.aspectProjection))return data;
+    if(!readControlFloats(data,out,16)||std::fabs(out[0]*96.0f-1.0f)>0.01f||
+       std::fabs(out[5]*96.0f-1.0f)>0.01f||!nearModel(out[15],1.0f))return data;
+    for(unsigned i=0;i<16;++i)
+        if(i!=0&&i!=5&&i!=10&&i!=11&&i!=15&&!nearModel(out[i],0.0f))return data;
+    out[0]*=slateAspectX;
+    if(terrain)f.aspectProjection=true;
+    return out;
 }
 static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const void* data,float (&out)[12]) {
     if(count!=12||(offset!=12&&offset!=16)||!data)return data;
@@ -6422,6 +6546,7 @@ static bool resumeStockInputIfNeeded(const VPADStatus* buffers) {
 }
 static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
+static void stampProbeSettingChanged(ConfigItemBoolean*,bool value){pendingStampProbe=value;}
 static constexpr WUPSConfigItemMultipleValues::ValuePair breathingOptions[]={
     {BreathingOff,"OFF (100%)"},{BreathingSoft,"Soft (75-100%)"},
     {BreathingReduced,"Reduced (50-100%)"},{BreathingOriginal,"Original"}};
@@ -6430,7 +6555,7 @@ static void slateBreathingChanged(ConfigItemMultipleValues*,uint32_t value){
 }
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
     configMenuOpen=true;pendingSlate=configuredSlate.load();pendingSlatePro=configuredSlatePro.load();
-    pendingBreathing=configuredBreathing.load();
+    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
@@ -6439,6 +6564,25 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             std::optional<const std::string>("gamepad_breathing"),"GamePad Breathing",
             BreathingOff,pendingBreathing,
             std::span<const WUPSConfigItemMultipleValues::ValuePair>(breathingOptions),slateBreathingChanged));
+        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_stamp_probe"),
+            "Arm stamp test (temporary)",false,pendingStampProbe,stampProbeSettingChanged));
+        const auto phase=stampProbePhase.load();
+        const char* status=phase==StampWaitFull?"Stamp test: open full map":
+            phase==StampWaitLive?"Stamp test: return to gameplay":
+            phase==StampComplete?"Stamp test: complete":"Stamp test: not armed";
+        root.add(WUPSConfigItemStub::Create(status));
+        for(unsigned i=0;i<2;++i){
+            if((i==0&&phase<StampWaitLive)||(i==1&&phase!=StampComplete))continue;
+            const auto& r=stampProbeResults[i];
+            char row[100]{},row2[100]{};
+            snprintf(row,sizeof row,"%s: groups %u / leaves %u / visible %u%s",
+                i?"Live":"Full",r.groups.load(),r.leaves.load(),r.visible.load(),
+                r.limited.load()?" (limit)":"");
+            snprintf(row2,sizeof row2,"%s: stamp calls %u / moved %u",
+                i?"Live":"Full",r.calls.load(),r.relocated.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
+            root.add(WUPSConfigItemStub::Create(std::string(row2)));
+        }
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
@@ -6491,6 +6635,10 @@ static void slateConfigClose(){
     }
     if(changed)preferencesDirty=true;
     if(enabled.load())configInputResume=true;
+    if(pendingStampProbe){
+        const auto phase=stampProbePhase.load();
+        if(phase==StampIdle||phase==StampComplete)stampProbePhase=StampWaitFull;
+    }
     configMenuOpen=false;
     queueSlatePreferences();
 }
@@ -6543,7 +6691,8 @@ ON_APPLICATION_START() {
     state=idle;message=0;latched=0;liveRoute=false;
     hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
-    markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
+    markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;
+    stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
@@ -6973,6 +7122,9 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
     native::InventoryFocusScope inventoryFocus(pane,drawInfo,caller);
     native::FeatureVisit featureVisit(pane,drawInfo,caller);
+    const auto stampPhase=native::stampProbePhase.load(std::memory_order_relaxed);
+    if(stampPhase==native::StampWaitFull||stampPhase==native::StampWaitLive)
+        native::observeStampSamplePane(pane);
     native::MarkerVisit markerVisit(pane,drawInfo,caller);
     if(markerVisit.suppress)return; // the identical native branch already returned in the map capture this pass
     uintptr_t previous=0;
@@ -7080,8 +7232,9 @@ DECL_FUNCTION(void,GX2SetVertexUniformReg,uint32_t offset,uint32_t count,const v
     native::observeInventoryNavUniform(offset,count,data);
     native::captureInventoryUniform(offset,count,data);
     native::recordControlUniform(offset,count,data);
-    alignas(16) float rebased[12];
+    alignas(16) float rebased[12],wideProjection[16];
     const void* actual=native::correctedMarkerUpload(offset,count,data,rebased);
+    actual=native::widescreenMapProjection(offset,count,actual,wideProjection);
     real_GX2SetVertexUniformReg(offset,count,actual);
 }
 DECL_FUNCTION(void,GX2SetPixelUniformReg,uint32_t offset,uint32_t count,const void* data) {
