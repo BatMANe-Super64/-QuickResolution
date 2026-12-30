@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.32 — native map aspect ratio trial from v0.1.30.
+// Super64 Sheikah Slate U v0.1.33 — stamp picture draw-state probe.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.32");
+WUPS_PLUGIN_VERSION("0.1.33");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -446,8 +446,16 @@ static bool navigationMoveFault=false;
 enum StampProbePhase : unsigned { StampIdle,StampWaitFull,StampWaitLive,StampComplete };
 static std::atomic<unsigned> stampProbePhase{StampIdle};
 static bool pendingStampProbe=false;
+struct StampDrawDetail {
+    char leaf[25],parent[25];
+    unsigned alpha,textureBinds,texW,texH,draws,lists,modelSeen,projectionSeen,pixelSeen;
+    unsigned hd,drawW,drawH;
+    float x,y,projX,projY,pixelAlpha;
+};
 struct StampProbeResult {
     std::atomic<unsigned> groups{0},leaves{0},visible{0},calls{0},relocated{0},limited{0};
+    // Published only when the associated sample advances its atomic phase.
+    StampDrawDetail detail{};
 };
 static StampProbeResult stampProbeResults[2];
 static unsigned stampProbeStablePhase=StampIdle;
@@ -491,7 +499,8 @@ struct MarkerFrame {
     IconPickFrame pick;
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
-    uintptr_t stampCut;
+    uintptr_t stampCut,stampDetailOwner;
+    StampDrawDetail stampDetail;
     NavigationRoot navigationSeen[navigationRootLimit],navigationMoved[navigationRootLimit];
 };
 static MarkerCache markerCache{};
@@ -2773,23 +2782,47 @@ static void prepareStampSample(const UI& ui) {
     if(now-stampProbeStableSince<uint32_t(OSMillisecondsToTicks(200)))return;
     markerFrame.stampSample=phase;markerFrame.stampCut=cut;
 }
-static void observeStampSamplePane(void* p) {
-    const auto owner=markerOwner.load(std::memory_order_relaxed);
-    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
-    auto& f=markerFrame;
-    if(!f.stampSample||!f.stampCut)return;
-    const auto pane=reinterpret_cast<uintptr_t>(p);
-    char name[25]{};copyPaneName(name,pane);
-    if(!stampLeafName(name)||!visiblePane(pane))return;
-    auto parent=pane;
-    for(unsigned depth=0;parent&&depth<20;++depth){
-        parent=readPtr(parent+0x0c);
-        if(parent==f.stampCut){
+struct StampDrawScope {
+    bool active=false;
+    uintptr_t previous=0;
+    explicit StampDrawScope(void* p) {
+        const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
+        if(phase!=StampWaitFull&&phase!=StampWaitLive)return;
+        const auto owner=markerOwner.load(std::memory_order_relaxed);
+        if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+        auto& f=markerFrame;
+        if(!f.stampSample||!f.stampCut)return;
+        const auto pane=reinterpret_cast<uintptr_t>(p);
+        char name[25]{};copyPaneName(name,pane);
+        if(!stampLeafName(name)||!visiblePane(pane))return;
+        auto parent=pane;
+        for(unsigned depth=0;parent&&depth<20;++depth){
+            parent=readPtr(parent+0x0c);
+            if(parent!=f.stampCut)continue;
             ++f.stampDrawCalls;
             if(f.relocating)++f.stampRelocatedCalls;
+            // Detail for exactly the first matched callback, not a mixture of
+            // shader state from multiple reused marker templates.
+            if(f.stampDrawCalls==1){
+                auto& d=f.stampDetail;
+                memcpy(d.leaf,name,sizeof d.leaf);
+                copyPaneName(d.parent,readPtr(pane+0x0c));
+                uint32_t attrs=0;
+                if(readWord(pane+0x44,attrs))d.alpha=(attrs>>8)&255u;
+                previous=f.stampDetailOwner;f.stampDetailOwner=pane;active=true;
+            }
             return;
         }
     }
+    ~StampDrawScope(){if(active)markerFrame.stampDetailOwner=previous;}
+};
+static StampDrawDetail* stampDrawDetail(){
+    const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
+    if(phase!=StampWaitFull&&phase!=StampWaitLive)return nullptr;
+    const auto owner=markerOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||
+       !markerFrame.stampDetailOwner)return nullptr;
+    return &markerFrame.stampDetail;
 }
 struct StampTreeCounts {unsigned groups,leaves,visible,visited;bool limited;};
 static void inspectStampTree(uintptr_t pane,bool parentVisible,unsigned depth,StampTreeCounts& result) {
@@ -2822,6 +2855,7 @@ static void finishStampSample() {
     auto& r=stampProbeResults[phase==StampWaitFull?0:1];
     r.groups=counts.groups;r.leaves=counts.leaves;r.visible=counts.visible;
     r.calls=f.stampDrawCalls;r.relocated=f.stampRelocatedCalls;r.limited=counts.limited?1u:0u;
+    r.detail=f.stampDetail;
     stampProbeStablePhase=StampIdle;
     stampProbePhase.store(phase==StampWaitFull?StampWaitLive:StampComplete);
 }
@@ -3235,6 +3269,38 @@ static bool readControlFloats(const void* data,float* dest,unsigned count) {
     memcpy(dest,data,count*4);
     for(unsigned i=0;i<count;++i)if(!std::isfinite(dest[i]))return false;
     return true;
+}
+// Capture only forwarded state while the matched native stamp picture is
+// executing. No shader or GPU state changes are made by these helpers.
+static void stampVertexState(uint32_t offset,uint32_t count,const void* data){
+    if(auto* d=stampDrawDetail()){
+        float m[16]{};
+        if(count==12&&(offset==12||offset==16)&&readControlFloats(data,m,12)){
+            d->modelSeen=1;d->x=m[3];d->y=m[7];
+        }else if(count==16&&(offset==28||offset==32)&&readControlFloats(data,m,16)){
+            d->projectionSeen=1;d->projX=m[0];d->projY=m[5];
+        }
+    }
+}
+static void stampPixelState(uint32_t offset,uint32_t count,const void* data){
+    if(offset!=4||count!=4)return;
+    if(auto* d=stampDrawDetail()){
+        float color[4]{};
+        if(readControlFloats(data,color,4)){d->pixelSeen=1;d->pixelAlpha=color[3];}
+    }
+}
+static void stampTextureState(const GX2Texture* tex,uint32_t unit){
+    if(unit||!tex||!tex->surface.image)return;
+    if(auto* d=stampDrawDetail()){
+        ++d->textureBinds;d->texW=tex->surface.width;d->texH=tex->surface.height;
+    }
+}
+static void stampActualDraw(bool list=false){
+    if(auto* d=stampDrawDetail()){
+        if(list)++d->lists;else ++d->draws;
+        d->drawW=markerFrame.target.w;d->drawH=markerFrame.target.h;
+        d->hd=hdBound?1u:0u;
+    }
 }
 static void recordControlUniform(uint32_t offset,uint32_t count,const void* data) {
     // The exact v0.0.72 picture shader uploaded projection (28,16), model
@@ -6582,6 +6648,21 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
                 i?"Live":"Full",r.calls.load(),r.relocated.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             root.add(WUPSConfigItemStub::Create(std::string(row2)));
+            const auto& d=r.detail;
+            if(d.leaf[0]){
+                char name[90]{},model[90]{},draw[90]{},color[90]{};
+                snprintf(name,sizeof name,"%s: %s / %s",i?"Live":"Full",d.leaf,d.parent);
+                snprintf(model,sizeof model,"%s: XY %.1f %.1f (M%u) / P %.4f %.4f (%u)",
+                    i?"Live":"Full",double(d.x),double(d.y),d.modelSeen,double(d.projX),double(d.projY),d.projectionSeen);
+                snprintf(color,sizeof color,"%s: alpha %u / shader %.2f (%u) / tex %ux%u (%u)",
+                    i?"Live":"Full",d.alpha,double(d.pixelAlpha),d.pixelSeen,d.texW,d.texH,d.textureBinds);
+                snprintf(draw,sizeof draw,"%s: draws %u / lists %u / target %ux%u HD%u",
+                    i?"Live":"Full",d.draws,d.lists,d.drawW,d.drawH,d.hd);
+                root.add(WUPSConfigItemStub::Create(std::string(name)));
+                root.add(WUPSConfigItemStub::Create(std::string(model)));
+                root.add(WUPSConfigItemStub::Create(std::string(color)));
+                root.add(WUPSConfigItemStub::Create(std::string(draw)));
+            }
         }
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
@@ -6761,6 +6842,7 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
         if(!unit&&actual==t&&t&&native::hdOwner()&&native::warpLink(caller)==0x03C58160u)
             if(const auto* sample=native::hdSampling(*t))actual=sample;
     }
+    native::stampTextureState(actual,unit);
     real_GX2SetPixelTexture(actual,unit);
 }
 DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2ScanTarget dst) {
@@ -7122,9 +7204,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
     native::InventoryFocusScope inventoryFocus(pane,drawInfo,caller);
     native::FeatureVisit featureVisit(pane,drawInfo,caller);
-    const auto stampPhase=native::stampProbePhase.load(std::memory_order_relaxed);
-    if(stampPhase==native::StampWaitFull||stampPhase==native::StampWaitLive)
-        native::observeStampSamplePane(pane);
+    native::StampDrawScope stampDrawScope(pane);
     native::MarkerVisit markerVisit(pane,drawInfo,caller);
     if(markerVisit.suppress)return; // the identical native branch already returned in the map capture this pass
     uintptr_t previous=0;
@@ -7235,11 +7315,13 @@ DECL_FUNCTION(void,GX2SetVertexUniformReg,uint32_t offset,uint32_t count,const v
     alignas(16) float rebased[12],wideProjection[16];
     const void* actual=native::correctedMarkerUpload(offset,count,data,rebased);
     actual=native::widescreenMapProjection(offset,count,actual,wideProjection);
+    native::stampVertexState(offset,count,actual);
     real_GX2SetVertexUniformReg(offset,count,actual);
 }
 DECL_FUNCTION(void,GX2SetPixelUniformReg,uint32_t offset,uint32_t count,const void* data) {
     alignas(16) float sensorColor[4];
     const auto* actual=native::sensorBreathColor(offset,count,data,sensorColor);
+    native::stampPixelState(offset,count,actual);
     real_GX2SetPixelUniformReg(offset,count,actual);
 }
 DECL_FUNCTION(void,GX2SetVertexUniformBlock,uint32_t location,uint32_t size,const void* data) {
@@ -7248,12 +7330,14 @@ DECL_FUNCTION(void,GX2SetVertexUniformBlock,uint32_t location,uint32_t size,cons
 DECL_FUNCTION(void,GX2DrawEx,GX2PrimitiveMode mode,uint32_t count,uint32_t offset,uint32_t instances) {
     if(native::hideEquipVisualDraw())return;
     if(native::insideReplay())++native::replayDraws;
+    native::stampActualDraw();
     real_GX2DrawEx(mode,count,offset,instances);
 }
 DECL_FUNCTION(void,GX2DrawIndexedEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
     if(native::hideEquipVisualDraw())return;
     if(native::hideSlateProMapDraw(mode,count,offset,instances))return;
     if(native::insideReplay())++native::replayIndexed;
+    native::stampActualDraw();
     real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
     // Keep the known, GPU-visible native source. Change only the four
     // component selectors in a temporary CPU descriptor: every output
@@ -7278,16 +7362,19 @@ DECL_FUNCTION(void,GX2DrawIndexedEx,GX2PrimitiveMode mode,uint32_t count,GX2Inde
 DECL_FUNCTION(void,GX2DrawIndexedImmediateEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
     if(native::hideEquipVisualDraw())return;
     if(native::insideReplay())++native::replayImmediate;
+    native::stampActualDraw();
     real_GX2DrawIndexedImmediateEx(mode,count,type,indices,offset,instances);
 }
 DECL_FUNCTION(void,GX2CallDisplayList,const void* list,uint32_t bytes) {
     native::resolutionList(list,bytes,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),false);
     if(native::insideReplay())++native::replayLists;
+    native::stampActualDraw(true);
     real_GX2CallDisplayList(list,bytes);
 }
 DECL_FUNCTION(void,GX2DirectCallDisplayList,const void* list,uint32_t bytes) {
     native::resolutionList(list,bytes,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),true);
     if(native::insideReplay())++native::replayDirectLists;
+    native::stampActualDraw(true);
     real_GX2DirectCallDisplayList(list,bytes);
 }
 DECL_FUNCTION(void,GX2SetDepthBuffer,const GX2DepthBuffer* b) {
