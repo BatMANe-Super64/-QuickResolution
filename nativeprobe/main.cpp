@@ -45,7 +45,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.24");
+WUPS_PLUGIN_VERSION("0.1.25");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -5871,7 +5871,7 @@ static const void* sensorBreathColor(unsigned offset,unsigned count,const void* 
     if(offset!=4||count!=4||!slateWanted.load()||
        !liveRoute||loadingMirrorState.load()||preGameMirror.load())return data;
     const auto owner=swapOwner.load(std::memory_order_relaxed);
-    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||pad.frozen)return data;
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return data;
     const auto tick=sensorLiveTick.load(),now=uint32_t(OSGetTime());
     const auto rune=runeLiveKind.load(),runeTick=runeLiveTick.load(),aim=runeAimTick.load(),burst=bombBurstTick.load();
     const bool bombHeld=isBombRune(rune)&&bombState(rune).load()==1;
@@ -5881,12 +5881,17 @@ static const void* sensorBreathColor(unsigned offset,unsigned count,const void* 
     const bool previewRune=rune&&rune<=5&&runeTick&&!cameraMirrorReceiver.load()&&!retainedMenuButton.load()&&
         (repeated||explosion||((!isBombRune(rune)||!burst)&&now-runeTick<uint32_t(OSMillisecondsToTicks(480))));
     const bool sensor=sensorLiveLevel.load(std::memory_order_relaxed)&&tick&&now-tick<=uint32_t(OSMillisecondsToTicks(150));
-    if((!previewRune&&!sensor)||!readControlFloats(data,color,4))return data;
+    if(!readControlFloats(data,color,4))return data;
     // Verified v154 existing RGB multiplier: native breathing scales
     // (1, .988, .776), with alpha 1. Refuse any other register use.
     const float breath=color[0];
     if(breath<0.0f||breath>1.01f||std::fabs(color[1]-0.988f*breath)>0.025f||
        std::fabs(color[2]-0.776f*breath)>0.025f||std::fabs(color[3]-1.0f)>0.002f)return data;
+    // Keep the map at its native peak brightness. The inherited idle
+    // fade is not part of Slate. Sensor and rune envelopes blend against
+    // this constant baseline; retained interior maps remain steady too.
+    color[0]=1.0f;color[1]=0.988f;color[2]=0.776f;
+    if(pad.frozen||(!previewRune&&!sensor))return color;
     if(previewRune){
         // Same original DRC colour uniform; no additional GPU operation.
         constexpr float palette[runeProbeEvents][3]={
@@ -5914,8 +5919,8 @@ static const void* sensorBreathColor(unsigned offset,unsigned count,const void* 
     const float phase=float(sensorPulsePhase.load())/65536.0f;
     const float triangle=1.0f-std::fabs(2.0f*phase-1.0f);
     const float pulse=triangle*triangle*(3.0f-2.0f*triangle);
-    // Replace the slow darkening only during detection. A pulse goes
-    // from the bright native map to a saturated blue trough and back.
+    // A pulse goes from the steady bright map to a saturated blue
+    // trough and back, independent of the native idle breathing phase.
     const float bright[]={1.0f,0.988f,0.776f};
     const float blue[]={0.16f,0.34f,1.0f};
     for(unsigned i=0;i<3;++i){
