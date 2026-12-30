@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.38 — isolated stamp picture suppression trial.
+// Super64 Sheikah Slate U v0.1.39 — scoped native stamp viewport test.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.38");
+WUPS_PLUGIN_VERSION("0.1.39");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6231,10 +6231,9 @@ static bool slateProTvScope() {
         owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&markerFrame.eligible&&
         !markerFrame.relocating&&markerFrame.target.w==1280&&markerFrame.target.h==720;
 }
-// A/B only: the hardware trace named this exact picture and parent.
-// Suppress only its invocation inside the relocated native icon pass.
-// Leave ordinary full-map, original TV and DRC menu callbacks intact.
-static bool suppressRelocatedStampTrial(void* panePtr,void* infoPtr){
+// Hardware A/B confirmed this exact picture and parent carry the stamps.
+// Match only the relocated native icon pass, not full-map or TV callbacks.
+static bool relocatedStampPicture(void* panePtr,void* infoPtr){
     const auto owner=markerOwner.load(std::memory_order_relaxed);
     if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerTrial.load())return false;
     const auto& f=markerFrame;
@@ -6245,6 +6244,37 @@ static bool suppressRelocatedStampTrial(void* panePtr,void* infoPtr){
     if(!info||info!=markerCache.info||!named(pane,"P_StampIcon_00"))return false;
     return named(readPtr(pane+0x0c),"N_MapStampBtn_00");
 }
+// The batch bypasses the ordinary model/projection upload hooks. Test the
+// TV-layout-to-capture transform with the existing native viewport, using
+// the verified marker-cut anchor rather than hardcoding a screen position.
+// Restore the original full capture viewport before any sibling draws.
+struct StampViewportTrial {
+    bool active=false;
+    float width=0,height=0;
+    StampViewportTrial(void* pane,void* info){
+        if(!relocatedStampPicture(pane,info)||!hdBound||!hdVP||!hdSC||
+           hdFrameTier>=hdTierCount||hdFrameSource!=markerFrame.sourceImage)return;
+        float map[12]{},icon[12]{};
+        if(!readAffine(markerFrame.map+0x48,map)||!readAffine(markerCache.child+0x48,icon))return;
+        // The ordinary rebase has already verified the common linear basis.
+        // Require the original icon anchor to be in the observed lower-right
+        // TV minimap region and the terrain anchor to be capture-centred.
+        const float cx=icon[3],cy=icon[7];
+        if(std::fabs(map[3])>2.0f||std::fabs(map[7])>2.0f||
+           cx<300.0f||cx>620.0f||cy<-350.0f||cy>-100.0f)return;
+        const auto size=hdSizes[hdFrameTier];
+        width=float(size.width);height=float(size.height);
+        const float sx=width/192.0f*(markerFrame.aspectProjection?slateAspectX:1.0f);
+        const float sy=height/192.0f;
+        GX2SetViewport(width*0.5f-(640.0f+cx)*sx,
+                       height*0.5f-(360.0f-cy)*sy,
+                       1280.0f*sx,720.0f*sy,0.0f,1.0f);
+        active=true;
+    }
+    ~StampViewportTrial(){
+        if(active)GX2SetViewport(0.0f,0.0f,width,height,0.0f,1.0f);
+    }
+};
 static bool hideSlateProHudPane(void* panePtr,void* infoPtr) {
     if(!configuredSlatePro.load(std::memory_order_relaxed)||!sensorLiveHud)return false;
     const auto pane=reinterpret_cast<uintptr_t>(panePtr),info=reinterpret_cast<uintptr_t>(infoPtr);
@@ -7390,7 +7420,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::RuneIconScope runeIconScope(pane);
     native::observeLiveSensor(pane,drawInfo);
     if(native::hideSlateProHudPane(pane,drawInfo))return;
-    if(native::suppressRelocatedStampTrial(pane,drawInfo))return;
+    native::StampViewportTrial stampViewportTrial(pane,drawInfo);
     native::captureMapSnapPane(pane);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
