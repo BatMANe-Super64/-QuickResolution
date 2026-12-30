@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.9-exp");
+WUPS_PLUGIN_VERSION("v2.1.10-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -742,6 +742,8 @@ static void saveProfiles(){
 // Per-title opt-in sampler experiment. Never persist an experimental bias.
 static bool textureSupported=false;
 static unsigned textureMode=0;
+// Negative LOD bias magnitudes in software sampler units (1/64 mip).
+static constexpr uint32_t textureSteps[]={0,32,64,96,192,320};
 static std::atomic<uint32_t> textureBiasSteps{0};
 static std::atomic<uint32_t> textureCalls{0}, textureApplied{0}, textureListSkipped{0};
 static OSTime textureNextRefresh=0;
@@ -758,13 +760,13 @@ static bool isBotwTitle(){
 }
 static void updateTextureBias(){
     textureBiasSteps.store(textureSupported && foregroundOwned && !exitRequested &&
-        !colourMenuOpen && !gApplyOnMenuClose ? textureMode*32u:0u,std::memory_order_relaxed);
+        !colourMenuOpen && !gApplyOnMenuClose ? textureSteps[textureMode]:0u,std::memory_order_relaxed);
 }
 static constexpr WUPSConfigItemMultipleValues::ValuePair textureOptions[]={
-    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"}};
+    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"},{4,"LOD Test (-3.0)"},{5,"LOD Test (-5.0)"}};
 static void OnTextureChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    if(textureSupported && value<=3 && textureMode!=value){resetTextureCounters();textureMode=value;}
+    if(textureSupported && value<=5 && textureMode!=value){resetTextureCounters();textureMode=value;}
 }
 static unsigned overlayRows(){return textureSupported?3u:2u;}
 static bool overlayReady=false, overlayOpen=false;
@@ -780,7 +782,7 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%"};
-    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)"};
+    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)","LOD Test (-3.0)","LOD Test (-5.0)"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:row==1?fn[desiredFilter]:tn[textureMode];
     if(row==2 && textureMode){
         const unsigned calls=textureCalls.load(std::memory_order_relaxed);
@@ -933,7 +935,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.9 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.10 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1044,7 +1046,7 @@ DEINITIALIZE_PLUGIN()
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }else if(textureSupported){
          resetTextureCounters();
-         textureMode=(textureMode+4+direction)%4;
+         textureMode=(textureMode+6+direction)%6;
          updateTextureBias();
        }
        refreshOverlay();
