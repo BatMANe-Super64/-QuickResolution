@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.7-exp");
+WUPS_PLUGIN_VERSION("v2.1.8-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -91,7 +91,7 @@ static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
 
 // All profiles use the validated 8H/6V layout and identical phase offsets.
 static const char* profileName(unsigned profile) {
-    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast"};
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%"};
     return names[profile];
 }
 static double cubicWeight(double x,double B,double C) {
@@ -122,13 +122,15 @@ static void combinedWeights(unsigned taps,unsigned p,unsigned profile,double (&w
     }
 }
 static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
-    if(profile>8 || (taps!=6 && taps!=8)) return false;
+    if(profile>11 || (taps!=6 && taps!=8)) return false;
     for(unsigned p=0;p<9;p++) {
         if(!profile) {
             for(unsigned k=0;k<taps/2;k++) out[p][k]=lanczosWord(taps,p,k);
         } else {
             double w[8]{},sum=0; int q[8]{},total=0;
-            if(profile==8) {
+            if(profile>=8) {
+                 static constexpr double strengths[]={0.12,0.06,0.18,0.24};
+                 const double strength=strengths[profile-8];
                 // Zero-sum high boost with the same first moment as linear interpolation.
                 // Keep both central coefficients nonnegative for the hardware encoding.
                 const double t=double(p)/16.0;
@@ -139,7 +141,7 @@ static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
                     const double l=linear(k);
                     const double outer=0.5*(linear(k-2)+linear(k+2));
                     const double c=cubicWeight(double(k-center)-t,0,0.5);
-                    w[j]=0.80*c+0.20*l+0.12*(l-outer);
+                    w[j]=0.80*c+0.20*l+strength*(l-outer);
                     sum+=w[j];
                 }
             } else if(profile>=5) {
@@ -161,7 +163,7 @@ static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
             }
             int residual=4096-total;
             if(p==8) { if(residual%16) return false; q[0]+=residual/2; q[taps-1]+=residual/2; }
-            else if(profile==8 && p==0) { if(residual%16) return false; q[taps/2-3]+=residual/2; q[taps/2+1]+=residual/2; }
+            else if(profile>=8 && p==0) { if(residual%16) return false; q[taps/2-3]+=residual/2; q[taps/2+1]+=residual/2; }
             else q[0]+=residual;
             for(unsigned k=0;k<taps/2;k++) out[p][k]=(uint32_t(q[2*k])&0x3fff)|((uint32_t(q[2*k+1])&0x3fff)<<16);
         }
@@ -274,7 +276,7 @@ static bool applyScaler(unsigned filter) {
  if(!restoreScaler()) return false;
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
- if(filter>14 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ if(filter>17 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
  if(filter==10) {
  wr(H,1); wr(V,0x01000001u);
  if(rd(H)!=1 || rd(V)!=0x01000001u) { wr(H,0); wr(V,0x01000000u); recoveryFailed=rd(H)!=0||rd(V)!=0x01000000u; return false; }
@@ -340,8 +342,8 @@ static bool applyScaler(unsigned filter) {
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
  return rd(EN)==1;
 }
-constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"},{14,"Spatial Microcontrast"}};
-void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=14) { pendingFilter=value; filterPending=true; } }
+constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"},{14,"Spatial Microcontrast"},{15,"Spatial Microcontrast 6%"},{16,"Spatial Microcontrast 18%"},{17,"Spatial Microcontrast 24%"}};
+void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=17) { pendingFilter=value; filterPending=true; } }
 
 
  // Independent TV PWL experiment. No scaler register writes.
@@ -723,7 +725,7 @@ static uint32_t savedProfiles=0xffffffffu;
 static void loadProfiles(){
     uint32_t value=0;
     if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
-       (value>>8)<=14 && (validColour(value&255u) || (value&255u)==35u)){
+       (value>>8)<=17 && (validColour(value&255u) || (value&255u)==35u)){
         // Earlier cinematic builds stored OLED Cinema at 35, identical to profile 21.
         const unsigned savedColour=value&255u;
         desiredColour=pendingColour=(savedColour==35u ? 21u : savedColour);
@@ -768,7 +770,7 @@ static bool compactOverlay(){
 }
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
-    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast"};
+    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%"};
     static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:row==1?fn[desiredFilter]:tn[textureMode];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":row==1?"Sharpness":"Texture Detail",name);
@@ -917,7 +919,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.7 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.8 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1023,7 +1025,7 @@ DEINITIALIZE_PLUGIN()
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else if(overlayRow==1){
-         unsigned next=(desiredFilter+15+direction)%15;
+         unsigned next=(desiredFilter+18+direction)%18;
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }else if(textureSupported){
          textureMode=(textureMode+4+direction)%4;
