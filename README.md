@@ -1,4 +1,4 @@
-# Quick Resolution v2.2 RC1
+# Quick Resolution
 
 https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
 **0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.**
 
-### New in v2.2 RC1
+### Colour and spatial microcontrast
 
 **Richer colour. Clearer textures. Wii U hardware unleashed.**
 
@@ -44,7 +44,9 @@ If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **St
 
 Choose from **[38 colour settings](#colour)** on both screens and **[20 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
 
-[**Current stable download**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [v2.2 RC builds](https://github.com/BatMANe-Super64/-QuickResolution/actions) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
+The feature list below reflects the current development branch; the latest published stable release may not yet include the newest profiles.
+
+[**Current stable download**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Development builds](https://github.com/BatMANe-Super64/-QuickResolution/actions) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
 ## How the Wii U does the work
 
@@ -172,7 +174,7 @@ Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)*
 
 **Save your game first.** Applying a resolution restarts the current game. Unsaved progress may be lost. If you’re on the Wii U Menu, Quick Resolution restarts the Menu instead.
 
-1. Open the Aroma plugin configuration menu and select **Quick Resolution v2.2 RC1**.
+1. Open the Aroma plugin configuration menu and select **Quick Resolution**.
 2. Under **Display Resolution (staged until Apply)**, choose **1080p**, **1080i**, **720p**, **480p** or **480p 4:3**. Selecting a mode alone leaves the current output unchanged.
 3. Select **Apply Resolution & Restart Game**.
 
