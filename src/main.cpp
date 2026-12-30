@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.3-exp");
+WUPS_PLUGIN_VERSION("v2.1.4-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -502,20 +502,24 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    colourStatus="Colour: stock reset verified";
    return true;
  }
- // Full-range detail grade: expand local shadow and midtone slopes without
- // the deep compression between them in the previous curve. Upper quarter
- // uses Deep Tone exactly. Identical RGB curves preserve the neutral axis.
+ // Full-range fine-tone grade. Retain the shadow/lower-mid expansion,
+ // refine the upper mids, and add highlight separation below peak white.
+ // The highlight toe stays at or below Deep Tone; neutral RGB is preserved.
  static double cinematicDetailCurve(double x){
-   if(x>=0.75) return std::pow(x,1.15);
-   static constexpr double in[]={0.0,0.03125,0.125,0.25,0.34375,0.46875,0.5625,0.65625,0.75};
-   const double out[]={0.0,0.026,0.143,0.247,0.324,0.480,0.560,0.640,std::pow(0.75,1.15)};
+   if(x>=0.75){
+     const double t=(x-0.75)*4.0;
+     const double w=t*(1.0-t);
+     return std::pow(x,1.15)-0.192*w*w;
+   }
+   static constexpr double in[]={0.0,0.03125,0.125,0.25,0.34375,0.46875,0.5625,0.625,0.65625,0.75};
+   const double out[]={0.0,0.026,0.143,0.247,0.324,0.480,0.558,0.617,0.643,std::pow(0.75,1.15)};
    for(unsigned i=1;i<sizeof(in)/sizeof(in[0]);++i){
      if(x<=in[i]){
        const double t=(x-in[i-1])/(in[i]-in[i-1]);
        return out[i-1]+t*(out[i]-out[i-1]);
      }
    }
-   return out[8];
+   return out[sizeof(out)/sizeof(out[0])-1];
  }
  static bool applyColour(unsigned p) {
    if(!validColour(p)) return false;
@@ -877,7 +881,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.3 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.4 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
