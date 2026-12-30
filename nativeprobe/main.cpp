@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.34 — multi-stamp picture draw-state probe.
+// Super64 Sheikah Slate U v0.1.35 — native world-marker class census.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.34");
+WUPS_PLUGIN_VERSION("0.1.35");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -453,13 +453,17 @@ struct StampDrawDetail {
     float x,y,projX,projY,pixelAlpha;
 };
 static constexpr unsigned stampDetailLimit=16;
+static constexpr unsigned markerCensusLimit=40;
+struct MarkerCensusRow {char name[25];unsigned groups,pictures,moved;};
+static MarkerCensusRow markerCensusWorking[markerCensusLimit]{};
 // Working storage is touched only during the two sampled frames.
 static StampDrawDetail stampWorkingDetails[stampDetailLimit]{};
 struct StampProbeResult {
     std::atomic<unsigned> groups{0},leaves{0},visible{0},calls{0},relocated{0},limited{0};
     // Published only when the associated sample advances its atomic phase.
-    unsigned detailCount=0;
+    unsigned detailCount=0,censusCount=0,censusOverflow=0;
     StampDrawDetail details[stampDetailLimit]{};
+    MarkerCensusRow census[markerCensusLimit]{};
 };
 static StampProbeResult stampProbeResults[2];
 static unsigned stampProbeStablePhase=StampIdle;
@@ -504,7 +508,7 @@ struct MarkerFrame {
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
     uintptr_t stampCut;
-    unsigned stampDetailCount,stampDetailIndex;
+    unsigned stampDetailCount,stampDetailIndex,stampCensusCount,stampCensusOverflow;
     NavigationRoot navigationSeen[navigationRootLimit],navigationMoved[navigationRootLimit];
 };
 static MarkerCache markerCache{};
@@ -2756,11 +2760,62 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
 }
 static void captureFullscreenMapGeometry();
 static void updateMenuAim();
+static bool worldMarkerChrome(const char* name) {
+    return strstr(name,"Btn")||strstr(name,"Cursor")||strstr(name,"Guide")||
+        strstr(name,"Label")||strstr(name,"Window")||strstr(name,"Select");
+}
+static bool worldMarkerType(const char* name) {
+    return !strncmp(name,"Pa_MapIcon",10)&&name[10]&&name[10]!='_'&&!worldMarkerChrome(name);
+}
+static bool stampCandidateName(const char* name) {
+    return strstr(name,"Stamp")||strstr(name,"User")||strstr(name,"Custom")||
+        strstr(name,"Mark")||strstr(name,"Quest")||strstr(name,"Objective")||strstr(name,"Challenge");
+}
+// Classify actual world-marker callbacks by ancestry, rather than matching
+// the stamp menu's P_StampIcon_00 / N_MapStampBtn_00 button artwork.
+static bool worldMarkerScope(uintptr_t pane,const char* name,uintptr_t cut,char (&group)[25]) {
+    group[0]=0;bool mapRoot=false;
+    if(worldMarkerChrome(name))return false;
+    if(worldMarkerType(name))strncpy(group,name,sizeof group-1);
+    auto p=pane;
+    for(unsigned depth=0;p&&depth<20;++depth){
+        p=readPtr(p+0x0c);
+        if(p==cut)return group[0]||mapRoot||stampCandidateName(name);
+        if(!p)return false;
+        char ancestor[25]{};copyPaneName(ancestor,p);
+        if(worldMarkerChrome(ancestor))return false;
+        if(!group[0]&&worldMarkerType(ancestor))memcpy(group,ancestor,sizeof group);
+        if(!strcmp(ancestor,"N_MapIcon_00")||!strcmp(ancestor,"Pa_MapIcon_00"))mapRoot=true;
+    }
+    return false;
+}
 static bool stampLeafName(const char* name) {
-    return !strncmp(name,"P_StampIcon_",12);
+    return !strncmp(name,"P_",2)&&stampCandidateName(name)&&!worldMarkerChrome(name);
 }
 static bool stampGroupName(const char* name) {
-    return !strncmp(name,"Pa_MapIcon",10)&&strstr(name,"Stamp");
+    return worldMarkerType(name)&&stampCandidateName(name);
+}
+static void censusMarker(const char* name,bool groupCall,bool moved) {
+    auto& f=markerFrame;
+    char key[25]{};strncpy(key,name,sizeof key-1);
+    // Reused numbered panes collapse into one marker class.
+    char* suffix=strrchr(key,'_');
+    if(suffix&&suffix[1]){
+        bool numeric=true;
+        for(const char* c=suffix+1;*c;++c)if(*c<'0'||*c>'9'){numeric=false;break;}
+        if(numeric)*suffix=0;
+    }
+    unsigned index=0;
+    for(;index<f.stampCensusCount;++index)if(!strcmp(markerCensusWorking[index].name,key))break;
+    if(index==f.stampCensusCount){
+        if(index>=markerCensusLimit){++f.stampCensusOverflow;return;}
+        markerCensusWorking[index]={};
+        memcpy(markerCensusWorking[index].name,key,sizeof key);
+        ++f.stampCensusCount;
+    }
+    auto& row=markerCensusWorking[index];
+    if(groupCall)++row.groups;else ++row.pictures;
+    if(moved&&!groupCall)++row.moved;
 }
 static void prepareStampSample(const UI& ui) {
     const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
@@ -2798,11 +2853,18 @@ struct StampDrawScope {
         if(!f.stampSample||!f.stampCut)return;
         const auto pane=reinterpret_cast<uintptr_t>(p);
         char name[25]{};copyPaneName(name,pane);
-        if(!stampLeafName(name)||!visiblePane(pane))return;
-        auto parent=pane;
-        for(unsigned depth=0;parent&&depth<20;++depth){
-            parent=readPtr(parent+0x0c);
-            if(parent!=f.stampCut)continue;
+        const bool groupCall=worldMarkerType(name);
+        const bool picture=!strncmp(name,"P_",2);
+        if((!groupCall&&!picture)||!visiblePane(pane))return;
+        char group[25]{};
+        if(!worldMarkerScope(pane,name,f.stampCut,group))return;
+        censusMarker(group[0]?group:name,groupCall,f.relocating);
+        if(groupCall)return;
+        // Detailed shader state only for probable stamp/quest objects.
+        // Generic icon classes still appear in the census, even if their
+        // artwork has no descriptive name.
+        if(!stampLeafName(name)&&!stampCandidateName(group))return;
+        {
             ++f.stampDrawCalls;
             if(f.relocating)++f.stampRelocatedCalls;
             // Each native invocation gets its own row, including repeated
@@ -2836,8 +2898,13 @@ static void inspectStampTree(uintptr_t pane,bool parentVisible,unsigned depth,St
     ++result.visited;
     const bool visible=parentVisible&&visiblePane(pane);
     char name[25]{};copyPaneName(name,pane);
-    if(stampGroupName(name))++result.groups;
-    if(stampLeafName(name)){++result.leaves;if(visible)++result.visible;}
+    if(stampGroupName(name)||stampLeafName(name)){
+        char group[25]{};
+        if(worldMarkerScope(pane,name,markerFrame.stampCut,group)){
+            if(stampGroupName(name))++result.groups;
+            if(stampLeafName(name)){++result.leaves;if(visible)++result.visible;}
+        }
+    }
     uint32_t count=0;
     if(!readWord(pane+0x10,count)||!count)return;
     if(count>4096){result.limited=true;return;}
@@ -2862,6 +2929,8 @@ static void finishStampSample() {
     r.calls=f.stampDrawCalls;r.relocated=f.stampRelocatedCalls;r.limited=counts.limited?1u:0u;
     r.detailCount=f.stampDetailCount;
     for(unsigned i=0;i<r.detailCount;++i)r.details[i]=stampWorkingDetails[i];
+    r.censusCount=f.stampCensusCount;r.censusOverflow=f.stampCensusOverflow;
+    for(unsigned i=0;i<r.censusCount;++i)r.census[i]=markerCensusWorking[i];
     stampProbeStablePhase=StampIdle;
     stampProbePhase.store(phase==StampWaitFull?StampWaitLive:StampComplete);
 }
@@ -6643,6 +6712,32 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             phase==StampWaitLive?"Stamp test: return to gameplay":
             phase==StampComplete?"Stamp test: complete":"Stamp test: not armed";
         root.add(WUPSConfigItemStub::Create(status));
+        // Put the useful class comparison first; compact one row per class.
+        if(phase>=StampWaitLive){
+            root.add(WUPSConfigItemStub::Create("Marker classes: group/picture calls F vs L"));
+            const auto& full=stampProbeResults[0];
+            const auto& live=stampProbeResults[1];
+            for(unsigned i=0;i<full.censusCount;++i){
+                const auto& a=full.census[i];unsigned lg=0,lp=0,lm=0;
+                if(phase==StampComplete)for(unsigned j=0;j<live.censusCount;++j)
+                    if(!strcmp(a.name,live.census[j].name)){lg=live.census[j].groups;lp=live.census[j].pictures;lm=live.census[j].moved;break;}
+                char row[100]{};
+                if(phase==StampComplete)snprintf(row,sizeof row,"%s F%u/%u L%u/%u M%u",a.name,a.groups,a.pictures,lg,lp,lm);
+                else snprintf(row,sizeof row,"%s F%u/%u L pending",a.name,a.groups,a.pictures);
+                root.add(WUPSConfigItemStub::Create(std::string(row)));
+            }
+            if(phase==StampComplete)for(unsigned j=0;j<live.censusCount;++j){
+                const auto& b=live.census[j];bool found=false;
+                for(unsigned i=0;i<full.censusCount;++i)if(!strcmp(full.census[i].name,b.name)){found=true;break;}
+                if(!found){
+                    char row[100]{};
+                    snprintf(row,sizeof row,"%s F0/0 L%u/%u M%u",b.name,b.groups,b.pictures,b.moved);
+                    root.add(WUPSConfigItemStub::Create(std::string(row)));
+                }
+            }
+            if(full.censusOverflow||(phase==StampComplete&&live.censusOverflow))
+                root.add(WUPSConfigItemStub::Create("Marker census limit reached"));
+        }
         for(unsigned i=0;i<2;++i){
             if((i==0&&phase<StampWaitLive)||(i==1&&phase!=StampComplete))continue;
             const auto& r=stampProbeResults[i];
