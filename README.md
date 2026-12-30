@@ -166,7 +166,7 @@ Here’s every setting in Quick Menu order.
 | **Spatial Multi-scale 36%** | Stronger multi-scale detail with less wide-radius emphasis. |
 | **Spatial Refined 36%** | Recommended flagship: fine-weighted multi-scale microcontrast for natural-looking texture definition, with first-moment-aware coefficient quantization to minimize sampling-phase error. |
 
-**Try it in motion.** Leave Colour on **Stock** and slowly pan across a treeline. Start with **High Detail Lanczos** for leaf detail, switch to **Reduced-ringing Lanczos** to check the skyline for halos, then try **Balanced Mitchell**. Pick the one you like best while the camera moves.
+**Try it in motion.** Leave Colour on **Stock** and slowly pan across a treeline. Start with **Spatial Refined 36%** for leaf detail, switch to **High Detail Lanczos** to check the skyline for halos, then try **Balanced Mitchell**. Pick the one you like best while the camera moves.
 
 Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)** and **TV Hardware Filter (experimental)**.
 
