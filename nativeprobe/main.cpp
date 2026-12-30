@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.36 — preserve verified marker cache through menus.
+// Super64 Sheikah Slate U v0.1.37 — native GamePad stamp overlay probe (v0.1.35 baseline).
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.36");
+WUPS_PLUGIN_VERSION("0.1.37");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -430,7 +430,7 @@ struct Row {
 static Row rows[maxRows]{}, current{};
 static Surface lastTarget{};
 // Persistent move, not duplicate: the TV thread owns this state for one native pass.
-struct MarkerCache {uintptr_t map,placeholder,cut,root,child,info,screen,manager;bool retained;};
+struct MarkerCache {uintptr_t map,placeholder,cut,root,child,info;};
 // Experimental: secondary native navigation roots discovered in real map draws.
 // No inactive pane is made visible and no game-data record is manufactured.
 static constexpr unsigned navigationRootLimit=12;
@@ -443,7 +443,7 @@ struct NavigationCache {
 static NavigationCache navigationCache{};
 static bool navigationMoveFault=false;
 // Temporary, opt-in diagnostic. Only two settled frames are sampled; no SD I/O.
-enum StampProbePhase : unsigned { StampIdle,StampWaitFull,StampWaitLive,StampComplete };
+enum StampProbePhase : unsigned { StampIdle,StampWaitFull,StampWaitLive,StampWaitOverlay,StampComplete };
 static std::atomic<unsigned> stampProbePhase{StampIdle};
 static bool pendingStampProbe=false;
 struct StampDrawDetail {
@@ -466,6 +466,11 @@ struct StampProbeResult {
     MarkerCensusRow census[markerCensusLimit]{};
 };
 static StampProbeResult stampProbeResults[2];
+struct StampOverlayResult {
+    unsigned calls,detailCount,looseDraws,looseLists,looseCaller;
+    StampDrawDetail details[stampDetailLimit];
+};
+static StampOverlayResult stampDrcWorking{},stampDrcResult{};
 static unsigned stampProbeStablePhase=StampIdle;
 static uint32_t stampProbeStableSince=0;
 struct MarkerGpuState {float viewport[6];uint32_t scissor[4];unsigned vpSeen,scSeen,contextChanges;uintptr_t context;};
@@ -497,14 +502,13 @@ struct IconPickFrame {
 static constexpr float slateAspectX=(740.0f/460.0f)/(854.0f/480.0f);
 struct MarkerFrame {
     uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
-    uintptr_t screen,manager;
     Surface target;
     uintptr_t proTvImage,proMapRoot;bool proMapScope;
     MarkerGpuState gpu;
     unsigned sequence;uintptr_t geoFocus;bool terrainBG,terrainTile;
     float rebase[3];unsigned corrected,alreadyLocal,rejected;
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
-    bool terrainScope,aspectProjection,menuCacheHold;
+    bool terrainScope,aspectProjection;
     IconPickFrame pick;
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
@@ -988,7 +992,7 @@ static std::atomic<unsigned> publishedCount{0},publishBusy{0},routePasses{0},rou
 static std::atomic<uintptr_t> routeDrcOwner{0},routeTvOwner{0},routeBgPane{0},routeTextPane{0};
 static unsigned sourceMisses=0,bgMisses=0;
 // PadFrame is owned exclusively by the thread that owns routeDrcOwner, within its native DRC pass.
-struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; };
+struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; };
 static PadFrame pad{};
 static unsigned lastUsedSerial=0;
 static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
@@ -1554,21 +1558,6 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
     if(!tid||!markerTrial.load()||markerOwner.load())return false;
     markerFrame={};markerFrame.target=target;markerFrame.sequence=++markerFrameIndex;
     const auto ui=inspectUI();
-    markerFrame.screen=ui.screen;markerFrame.manager=ui.mapManager;
-    // A normal map/inventory transition can hide the layout for a frame.
-    // Hold only a previously validated cache, and never across a conflicting
-    // map/manager/screen identity or an explicit loading transition.
-    const auto menuButton=retainedMenuButton.load();
-    const auto menuTick=menuCopyTick.load(),now=uint32_t(OSGetTime());
-    const bool menu=(ui.modeOK&&ui.mapMode==1)||menuButton==VPAD_BUTTON_MINUS||
-        menuButton==VPAD_BUTTON_PLUS||inventoryReceiver.load()||
-        (menuTick&&now-menuTick<=uint32_t(OSMillisecondsToTicks(150)));
-    const auto& c=markerCache;
-    const bool noConflict=(!ui.screen||ui.screen==c.screen)&&(!ui.mapManager||ui.mapManager==c.manager)&&
-        (!ui.map.ptr||ui.map.ptr==c.map)&&(!ui.icon.ptr||ui.icon.ptr==c.placeholder);
-    markerFrame.menuCacheHold=c.root&&c.screen&&c.manager&&menu&&noConflict&&
-        !preGameMirror.load()&&!loadingMirrorState.load();
-    if(markerFrame.menuCacheHold)markerCache.retained=true;
     markerFrame.eligible=ui.modeOK&&(ui.mapMode==0||(ui.proGameplay&&proQueryActive.load()))&&ui.map.nameOK&&ui.icon.nameOK;
     if(markerFrame.eligible&&sensorPixelHookReady.load(std::memory_order_relaxed)){
         const auto tick=sensorLiveTick.load(),now=uint32_t(OSGetTime());
@@ -1607,15 +1596,11 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
             markerFrame.proMapRoot=cached.root;
             markerFrame.proTvImage=target.image;
         }else slateProMapRootCache={};
-        if(markerCache.map!=ui.map.ptr||markerCache.placeholder!=ui.icon.ptr||
-           markerCache.screen!=ui.screen||markerCache.manager!=ui.mapManager)markerCache={};
+        if(markerCache.map!=ui.map.ptr||markerCache.placeholder!=ui.icon.ptr)markerCache={};
         const auto& src=sourceDesc.surface; // caller holds capture lock; descriptor is from completed prior TV drawing
         if(src.width==192&&src.height==192&&unsigned(src.format)==0x19)
             markerFrame.sourceImage=reinterpret_cast<uintptr_t>(src.image);
-    } else {
-        if(!markerFrame.menuCacheHold)markerCache={};
-        slateProMapRootCache={};
-    }
+    } else {markerCache={};slateProMapRootCache={};}
     markerOwner.store(tid);
     prepareStampSample(ui);
     beginMapSnapFrame(ui);
@@ -2861,11 +2846,40 @@ static void prepareStampSample(const UI& ui) {
     if(now-stampProbeStableSince<uint32_t(OSMillisecondsToTicks(200)))return;
     markerFrame.stampSample=phase;markerFrame.stampCut=cut;
 }
+static void initStampDetail(StampDrawDetail& d,uintptr_t pane,const char* name) {
+    d={};strncpy(d.leaf,name,sizeof d.leaf-1);
+    copyPaneName(d.parent,readPtr(pane+0x0c));
+    uint32_t attrs=0,x=0,y=0;
+    if(readWord(pane+0x44,attrs))d.alpha=(attrs>>8)&255u;
+    // Display lists may upload matrix constants internally; keep the
+    // independently observed pane world XY even when no register hook fires.
+    if(readWord(pane+0x48+3*4,x)&&readWord(pane+0x48+7*4,y)){
+        float px=0,py=0;memcpy(&px,&x,4);memcpy(&py,&y,4);
+        if(std::isfinite(px)&&std::isfinite(py)&&std::fabs(px)<100000.0f&&std::fabs(py)<100000.0f){
+            d.x=px;d.y=py;
+        }
+    }
+}
 struct StampDrawScope {
-    bool active=false;
+    bool active=false,drc=false;
     unsigned previous=0;
     explicit StampDrawScope(void* p) {
         const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
+        if(phase==StampWaitOverlay){
+            const auto owner=routeDrcOwner.load(std::memory_order_relaxed);
+            if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!pad.stampOverlay)return;
+            const auto pane=reinterpret_cast<uintptr_t>(p);
+            char name[25]{};copyPaneName(name,pane);
+            if(!visiblePane(pane)||!strcmp(name,"Nt_GamePadBG_00"))return;
+            if(strncmp(name,"P_",2)&&!stampCandidateName(name)&&!strstr(name,"Pin")&&!strstr(name,"MapIcon"))return;
+            ++stampDrcWorking.calls;previous=pad.stampIndex;pad.stampIndex=0;active=drc=true;
+            if(stampDrcWorking.detailCount<stampDetailLimit){
+                auto& d=stampDrcWorking.details[stampDrcWorking.detailCount];
+                pad.stampIndex=++stampDrcWorking.detailCount;
+                initStampDetail(d,pane,name);
+            }
+            return;
+        }
         if(phase!=StampWaitFull&&phase!=StampWaitLive)return;
         const auto owner=markerOwner.load(std::memory_order_relaxed);
         if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
@@ -2877,9 +2891,17 @@ struct StampDrawScope {
         const bool picture=!strncmp(name,"P_",2);
         if((!groupCall&&!picture)||!visiblePane(pane))return;
         char group[25]{};
-        if(!worldMarkerScope(pane,name,f.stampCut,group))return;
-        censusMarker(group[0]?group:name,groupCall,f.relocating);
+        const bool world=worldMarkerScope(pane,name,f.stampCut,group);
+        if(world)censusMarker(group[0]?group:name,groupCall,f.relocating);
         if(groupCall)return;
+        // Include specifically named stamp/quest pictures outside N_Cut_01
+        // in the detail sample, without polluting the world-marker census.
+        if(!world){
+            char parent[25]{};copyPaneName(parent,readPtr(pane+0x0c));
+            if((!stampCandidateName(name)&&!stampCandidateName(parent))||
+               worldMarkerChrome(name)||worldMarkerChrome(parent))return;
+            memcpy(group,parent,sizeof group);
+        }
         // Detailed shader state only for probable stamp/quest objects.
         // Generic icon classes still appear in the census, even if their
         // artwork has no descriptive name.
@@ -2891,20 +2913,26 @@ struct StampDrawScope {
             // use of the same template by several player-placed stamps.
             previous=f.stampDetailIndex;f.stampDetailIndex=0;active=true;
             if(f.stampDetailCount<stampDetailLimit){
-                auto& d=stampWorkingDetails[f.stampDetailCount];d={};
+                auto& d=stampWorkingDetails[f.stampDetailCount];
                 f.stampDetailIndex=++f.stampDetailCount;
-                memcpy(d.leaf,name,sizeof d.leaf);
-                copyPaneName(d.parent,readPtr(pane+0x0c));
-                uint32_t attrs=0;
-                if(readWord(pane+0x44,attrs))d.alpha=(attrs>>8)&255u;
+                initStampDetail(d,pane,name);
             }
             return;
         }
     }
-    ~StampDrawScope(){if(active)markerFrame.stampDetailIndex=previous;}
+    ~StampDrawScope(){if(active){if(drc)pad.stampIndex=previous;else markerFrame.stampDetailIndex=previous;}}
 };
+static bool stampDrcScope(){
+    if(stampProbePhase.load(std::memory_order_relaxed)!=StampWaitOverlay)return false;
+    const auto owner=routeDrcOwner.load(std::memory_order_relaxed);
+    return owner&&owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&pad.stampOverlay;
+}
 static StampDrawDetail* stampDrawDetail(){
     const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
+    if(phase==StampWaitOverlay){
+        if(!stampDrcScope()||!pad.stampIndex||pad.stampIndex>stampDetailLimit)return nullptr;
+        return &stampDrcWorking.details[pad.stampIndex-1];
+    }
     if(phase!=StampWaitFull&&phase!=StampWaitLive)return nullptr;
     const auto owner=markerOwner.load(std::memory_order_relaxed);
     if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||
@@ -2952,7 +2980,7 @@ static void finishStampSample() {
     r.censusCount=f.stampCensusCount;r.censusOverflow=f.stampCensusOverflow;
     for(unsigned i=0;i<r.censusCount;++i)r.census[i]=markerCensusWorking[i];
     stampProbeStablePhase=StampIdle;
-    stampProbePhase.store(phase==StampWaitFull?StampWaitLive:StampComplete);
+    stampProbePhase.store(phase==StampWaitFull?StampWaitLive:StampWaitOverlay);
 }
 static void finishMarkerFrame() {
     finishStampSample();
@@ -2963,12 +2991,11 @@ static void finishMarkerFrame() {
     if(f.alreadyLocal)markerLocal.fetch_add(f.alreadyLocal,std::memory_order_relaxed);
     if(f.rejected)markerReject.fetch_add(f.rejected,std::memory_order_relaxed);
     if(f.eligible&&f.rootSeen&&f.childSeen&&f.cut1&&f.sawPlaceholder&&!f.moved)
-        markerCache={f.map,f.placeholder,f.cut1,f.rootSeen,f.childSeen,f.info,f.screen,f.manager,false};
-    if(f.moved&&f.suppressed&&!f.targetChanged)markerCache.retained=false;
+        markerCache={f.map,f.placeholder,f.cut1,f.rootSeen,f.childSeen,f.info};
     if(f.moved&&(!f.suppressed||f.targetChanged)) {
         ++markerFaults;markerTrial=false;markerDone=true; // preserve stock markers after a fault
     }
-    if(f.eligible&&!f.rootSeen&&!f.menuCacheHold)markerCache={};
+    if(f.eligible&&!f.rootSeen)markerCache={};
     // A relocated root must have had its original invocation suppressed.
     // Disable only the experimental secondary path on a mismatch.
     if(f.navigationMovedCount!=f.navigationSuppressed)navigationMoveFault=true;
@@ -3105,7 +3132,8 @@ static LayoutToken enterLayout(const int* step) {
     if(trial&&previewMode.load()==textureRouteMode&&drawStep==1&&pass==9&&isPadSize(target)) {
         uintptr_t free=0;
         if(routeDrcOwner.compare_exchange_strong(free,tid)) {
-            pad={0,generation,false,false,false,false,false,false};
+            pad={0,generation,false,false,false,false,false,false,false,0};
+            if(stampProbePhase.load()==StampWaitOverlay){pad.stampOverlay=true;stampDrcWorking={};}
             token.routeDrc=true;++routePasses;
         }
     }
@@ -3391,11 +3419,19 @@ static void stampTextureState(const GX2Texture* tex,uint32_t unit){
         ++d->textureBinds;d->texW=tex->surface.width;d->texH=tex->surface.height;
     }
 }
-static void stampActualDraw(bool list=false){
+static void finishStampDrcSample(){
+    if(!stampDrcScope()||!pad.touchMapReady||pad.frozen)return;
+    stampDrcResult=stampDrcWorking;
+    stampProbePhase=StampComplete;
+}
+static void stampActualDraw(bool list=false,uintptr_t caller=0){
     if(auto* d=stampDrawDetail()){
         if(list)++d->lists;else ++d->draws;
-        d->drawW=markerFrame.target.w;d->drawH=markerFrame.target.h;
-        d->hd=hdBound?1u:0u;
+        if(stampDrcScope()){d->drawW=854;d->drawH=480;d->hd=0;}
+        else {d->drawW=markerFrame.target.w;d->drawH=markerFrame.target.h;d->hd=hdBound?1u:0u;}
+    }else if(stampDrcScope()&&pad.touchMapReady){
+        if(list)++stampDrcWorking.looseLists;else ++stampDrcWorking.looseDraws;
+        if(!stampDrcWorking.looseCaller)stampDrcWorking.looseCaller=warpLink(caller);
     }
 }
 static void recordControlUniform(uint32_t offset,uint32_t count,const void* data) {
@@ -3581,8 +3617,6 @@ static void* takeMarkerMove(const MarkerVisit& v) {
     const auto ui=inspectUI();
     if(!ui.modeOK||ui.mapMode!=0||ui.map.ptr!=f.map||ui.icon.ptr!=f.placeholder||
        c.map!=f.map||c.placeholder!=f.placeholder||!c.root||!c.child||!c.cut||
-       !c.screen||!c.manager||c.screen!=ui.screen||c.manager!=ui.mapManager||
-       (c.retained&&(readPtr(ui.icon.ptr+0x0c)!=c.cut||readPtr(c.root+0x0c)!=c.cut||readPtr(c.child+0x0c)!=c.root))||
        c.info!=v.info||!dataPtr(v.info)||!mapped(v.info)||
        !named(f.cut0,"N_Cut_00")||!named(c.cut,"N_Cut_01")||
        !named(c.root,"N_MapIcon_00")||!named(c.child,"Pa_MapIcon_00")||
@@ -6733,8 +6767,25 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
         const auto phase=stampProbePhase.load();
         const char* status=phase==StampWaitFull?"Stamp test: open full map":
             phase==StampWaitLive?"Stamp test: return to gameplay":
+            phase==StampWaitOverlay?"Stamp test: sampling GamePad overlay":
             phase==StampComplete?"Stamp test: complete":"Stamp test: not armed";
         root.add(WUPSConfigItemStub::Create(status));
+        if(phase==StampComplete){
+            char summary[100]{};
+            snprintf(summary,sizeof summary,"DRC overlay: %u calls / %u detailed / loose %u+%u @%08X",
+                stampDrcResult.calls,stampDrcResult.detailCount,stampDrcResult.looseDraws,
+                stampDrcResult.looseLists,stampDrcResult.looseCaller);
+            root.add(WUPSConfigItemStub::Create(std::string(summary)));
+            for(unsigned j=0;j<stampDrcResult.detailCount;++j){
+                const auto& d=stampDrcResult.details[j];
+                char title[90]{},state[100]{};
+                snprintf(title,sizeof title,"D%u: %s / %s",j+1,d.leaf,d.parent);
+                snprintf(state,sizeof state,"D%u: XY %.1f %.1f M%u A%u tex %ux%u D%u L%u",
+                    j+1,double(d.x),double(d.y),d.modelSeen,d.alpha,d.texW,d.texH,d.draws,d.lists);
+                root.add(WUPSConfigItemStub::Create(std::string(title)));
+                root.add(WUPSConfigItemStub::Create(std::string(state)));
+            }
+        }
         // Put the useful class comparison first; compact one row per class.
         if(phase>=StampWaitLive){
             root.add(WUPSConfigItemStub::Create("Marker classes: group/picture calls F vs L"));
@@ -7295,6 +7346,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     if(token.markerTV)native::finishMarkerFrame();
     if(token.featureTV)native::finishFeature();
     if(token.routeDrc) {
+        native::finishStampDrcSample();
         if(native::liveRoute) {
             if(native::pad.seenBg)native::bgMisses=0;
             else if(++native::bgMisses>=4){native::routeBgPane=0;native::routeTextPane=0;native::bgMisses=0;}
@@ -7455,14 +7507,14 @@ DECL_FUNCTION(void,GX2SetVertexUniformBlock,uint32_t location,uint32_t size,cons
 DECL_FUNCTION(void,GX2DrawEx,GX2PrimitiveMode mode,uint32_t count,uint32_t offset,uint32_t instances) {
     if(native::hideEquipVisualDraw())return;
     if(native::insideReplay())++native::replayDraws;
-    native::stampActualDraw();
+    native::stampActualDraw(false,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2DrawEx(mode,count,offset,instances);
 }
 DECL_FUNCTION(void,GX2DrawIndexedEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
     if(native::hideEquipVisualDraw())return;
     if(native::hideSlateProMapDraw(mode,count,offset,instances))return;
     if(native::insideReplay())++native::replayIndexed;
-    native::stampActualDraw();
+    native::stampActualDraw(false,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2DrawIndexedEx(mode,count,type,indices,offset,instances);
     // Keep the known, GPU-visible native source. Change only the four
     // component selectors in a temporary CPU descriptor: every output
@@ -7487,19 +7539,19 @@ DECL_FUNCTION(void,GX2DrawIndexedEx,GX2PrimitiveMode mode,uint32_t count,GX2Inde
 DECL_FUNCTION(void,GX2DrawIndexedImmediateEx,GX2PrimitiveMode mode,uint32_t count,GX2IndexType type,const void* indices,uint32_t offset,uint32_t instances) {
     if(native::hideEquipVisualDraw())return;
     if(native::insideReplay())++native::replayImmediate;
-    native::stampActualDraw();
+    native::stampActualDraw(false,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2DrawIndexedImmediateEx(mode,count,type,indices,offset,instances);
 }
 DECL_FUNCTION(void,GX2CallDisplayList,const void* list,uint32_t bytes) {
     native::resolutionList(list,bytes,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),false);
     if(native::insideReplay())++native::replayLists;
-    native::stampActualDraw(true);
+    native::stampActualDraw(true,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2CallDisplayList(list,bytes);
 }
 DECL_FUNCTION(void,GX2DirectCallDisplayList,const void* list,uint32_t bytes) {
     native::resolutionList(list,bytes,reinterpret_cast<uintptr_t>(__builtin_return_address(0)),true);
     if(native::insideReplay())++native::replayDirectLists;
-    native::stampActualDraw(true);
+    native::stampActualDraw(true,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2DirectCallDisplayList(list,bytes);
 }
 DECL_FUNCTION(void,GX2SetDepthBuffer,const GX2DepthBuffer* b) {
