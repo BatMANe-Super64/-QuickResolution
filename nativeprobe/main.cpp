@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.39 — scoped native stamp viewport test.
+// Super64 Sheikah Slate U v0.1.40 — native glowing pin edge trial.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.39");
+WUPS_PLUGIN_VERSION("0.1.40");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -3583,6 +3583,40 @@ static const void* widescreenMapProjection(uint32_t offset,uint32_t count,const 
     if(terrain)f.aspectProjection=true;
     return out;
 }
+// Only adjust existing native pin pictures in the live capture. A shared
+// pin group anchor gives each glow/beam/base picture the same translation.
+// Intersect the ray with the inset screen rectangle, preserving bearing.
+static bool clampLivePinModel(float (&model)[12]){
+    auto& f=markerFrame;
+    if(!f.eligible||!f.relocating||!f.sourceImage||f.target.image!=f.sourceImage||
+       f.target.w!=192||f.target.h!=192||!hdOwner()||!hdBound)return false;
+    char leaf[25]{};
+    copyPaneName(leaf,f.current);
+    if(strncmp(leaf,"P_",2))return false;
+    uintptr_t group=0,p=f.current;
+    for(unsigned depth=0;p&&depth<12;++depth){
+        if(p==markerCache.root||p==markerCache.child||p==markerCache.cut)break;
+        char name[25]{};copyPaneName(name,p);
+        if(!strncmp(name,"Pa_MapIconPin_",14)||!strcmp(name,"Pa_MapIconPin")){
+            group=p;break;
+        }
+        p=readPtr(p+0x0c);
+    }
+    float x=model[3],y=model[7];
+    if(group){
+        float anchor[12]{};
+        if(!readAffine(group+0x48,anchor))return false;
+        x=anchor[3]+f.rebase[0];y=anchor[7]+f.rebase[1];
+    }else if(strncmp(leaf,"P_PinIcon_",10))return false;
+    if(!std::isfinite(x)||!std::isfinite(y)||std::fabs(x)>100000.0f||std::fabs(y)>100000.0f)return false;
+    // Keep an eight-logical-pixel inset for the native pin artwork.
+    const float bx=88.0f/(f.aspectProjection?slateAspectX:1.0f),by=88.0f;
+    const float ratio=std::max(std::fabs(x)/bx,std::fabs(y)/by);
+    if(ratio<=1.0f)return false;
+    model[3]+=x/ratio-x;
+    model[7]+=y/ratio-y;
+    return true;
+}
 static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const void* data,float (&out)[12]) {
     if(count!=12||(offset!=12&&offset!=16)||!data)return data;
     const auto owner=markerOwner.load(std::memory_order_relaxed);
@@ -3598,11 +3632,12 @@ static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const vo
         const float expect=world[i]+(i%4==3?f.rebase[i/4]:0.0f);
         local=local&&nearModel(out[i],expect);
     }
-    if(local){++f.alreadyLocal;return observeIconModel(out)?out:data;}
+    if(local){++f.alreadyLocal;const bool changed=observeIconModel(out);return clampLivePinModel(out)||changed?out:data;}
     if(!native){++f.rejected;return data;}
     out[3]+=f.rebase[0];out[7]+=f.rebase[1];out[11]+=f.rebase[2];
     ++f.corrected;
     observeIconModel(out);
+    clampLivePinModel(out);
     return out;
 }
 static void* takeMarkerMove(const MarkerVisit& v) {
