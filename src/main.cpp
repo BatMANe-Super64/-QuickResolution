@@ -18,6 +18,7 @@
 #include <cmath>
 #include <atomic>
 #include <gx2/sampler.h>
+#include <gx2/texture.h>
 #include <gx2/shaders.h>
 #include <gx2/displaylist.h>
 #include <mutex>
@@ -29,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.10-exp");
+WUPS_PLUGIN_VERSION("v2.1.11-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -743,15 +744,20 @@ static void saveProfiles(){
 static bool textureSupported=false;
 static unsigned textureMode=0;
 // Negative LOD bias magnitudes in software sampler units (1/64 mip).
-static constexpr uint32_t textureSteps[]={0,32,64,96,192,320};
+static constexpr uint32_t kForceMipZero=0xffffffffu;
+static constexpr uint32_t textureSteps[]={0,32,64,96,192,320,kForceMipZero};
 static std::atomic<uint32_t> textureBiasSteps{0};
 static std::atomic<uint32_t> textureCalls{0}, textureApplied{0}, textureListSkipped{0};
+static std::atomic<uint32_t> textureViews{0}, textureMultiMipViews{0}, textureShiftedViews{0};
 static OSTime textureNextRefresh=0;
 static void resetTextureCounters(){
     textureBiasSteps.store(0,std::memory_order_relaxed);
     textureCalls.store(0,std::memory_order_relaxed);
     textureApplied.store(0,std::memory_order_relaxed);
     textureListSkipped.store(0,std::memory_order_relaxed);
+    textureViews.store(0,std::memory_order_relaxed);
+    textureMultiMipViews.store(0,std::memory_order_relaxed);
+    textureShiftedViews.store(0,std::memory_order_relaxed);
     textureNextRefresh=0;
 }
 static bool isBotwTitle(){
@@ -763,10 +769,10 @@ static void updateTextureBias(){
         !colourMenuOpen && !gApplyOnMenuClose ? textureSteps[textureMode]:0u,std::memory_order_relaxed);
 }
 static constexpr WUPSConfigItemMultipleValues::ValuePair textureOptions[]={
-    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"},{4,"LOD Test (-3.0)"},{5,"LOD Test (-5.0)"}};
+    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"},{4,"LOD Test (-3.0)"},{5,"LOD Test (-5.0)"},{6,"Force Mip 0 (test)"}};
 static void OnTextureChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    if(textureSupported && value<=5 && textureMode!=value){resetTextureCounters();textureMode=value;}
+    if(textureSupported && value<=6 && textureMode!=value){resetTextureCounters();textureMode=value;}
 }
 static unsigned overlayRows(){return textureSupported?3u:2u;}
 static bool overlayReady=false, overlayOpen=false;
@@ -782,13 +788,18 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%"};
-    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)","LOD Test (-3.0)","LOD Test (-5.0)"};
+    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)","LOD Test (-3.0)","LOD Test (-5.0)","Force Mip 0 (test)"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:row==1?fn[desiredFilter]:tn[textureMode];
     if(row==2 && textureMode){
         const unsigned calls=textureCalls.load(std::memory_order_relaxed);
         const unsigned applied=textureApplied.load(std::memory_order_relaxed);
         const unsigned lists=textureListSkipped.load(std::memory_order_relaxed);
-        std::snprintf(out,n,"%c Texture: %s | Applied %u/%u | DL %u",overlayRow==row?'>':' ',name,applied,calls,lists);
+        if(textureMode==6){
+            const unsigned views=textureViews.load(std::memory_order_relaxed);
+            const unsigned multi=textureMultiMipViews.load(std::memory_order_relaxed);
+            const unsigned shifted=textureShiftedViews.load(std::memory_order_relaxed);
+            std::snprintf(out,n,"%c Mip0 A %u/%u DL %u | Multi %u/%u B %u",overlayRow==row?'>':' ',applied,calls,lists,multi,views,shifted);
+        }else std::snprintf(out,n,"%c Texture: %s | Applied %u/%u | DL %u",overlayRow==row?'>':' ',name,applied,calls,lists);
     }else std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":row==1?"Sharpness":"Texture Detail",name);
 }
 static void closeOverlay(){
@@ -935,7 +946,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.10 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.11 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1046,7 +1057,7 @@ DEINITIALIZE_PLUGIN()
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }else if(textureSupported){
          resetTextureCounters();
-         textureMode=(textureMode+6+direction)%6;
+         textureMode=(textureMode+7+direction)%7;
          updateTextureBias();
        }
        refreshOverlay();
@@ -1112,16 +1123,38 @@ DECL_FUNCTION(void, GX2SetPixelSampler, const GX2Sampler* sampler, uint32_t id){
         real_GX2SetPixelSampler(sampler,id);
         return;
     }
-    int bias=int((w1>>20)&4095u);
-    if(bias&2048) bias-=4096;
-    bias-=int(steps);
-    if(bias< -2048) bias=-2048;
     GX2Sampler adjusted=*sampler;
-    adjusted.regs[1]=(w1&0x000fffffu)|((uint32_t(bias)&4095u)<<20);
+    if(steps==kForceMipZero){
+        // Clamp both sampler LOD limits and bias to zero, relative to the
+        // texture view. Original texture/sampler objects remain unchanged.
+        adjusted.regs[1]=0u;
+    }else{
+        int bias=int((w1>>20)&4095u);
+        if(bias&2048) bias-=4096;
+        bias-=int(steps);
+        if(bias< -2048) bias=-2048;
+        adjusted.regs[1]=(w1&0x000fffffu)|((uint32_t(bias)&4095u)<<20);
+    }
     if(adjusted.regs[1]!=w1) textureApplied.fetch_add(1,std::memory_order_relaxed);
     real_GX2SetPixelSampler(&adjusted,id);
 }
 WUPS_MUST_REPLACE(GX2SetPixelSampler,WUPS_LOADER_LIBRARY_GX2,GX2SetPixelSampler);
+
+// Independent read-only view census during Force Mip 0. These calls are
+// not paired with sampler calls and include texture binds during list recording.
+DECL_FUNCTION(void, GX2SetPixelTexture, const GX2Texture* texture, uint32_t unit){
+    if(textureBiasSteps.load(std::memory_order_relaxed)==kForceMipZero && texture){
+        textureViews.fetch_add(1,std::memory_order_relaxed);
+        const uint32_t first=texture->viewFirstMip;
+        const uint32_t count=texture->viewNumMips;
+        const uint32_t available=texture->surface.numLevels;
+        if(first>0) textureShiftedViews.fetch_add(1,std::memory_order_relaxed);
+        if(count>1 && first<available && available-first>1)
+            textureMultiMipViews.fetch_add(1,std::memory_order_relaxed);
+    }
+    real_GX2SetPixelTexture(texture,unit);
+}
+WUPS_MUST_REPLACE(GX2SetPixelTexture,WUPS_LOADER_LIBRARY_GX2,GX2SetPixelTexture);
 
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t count, VPADReadError* error){
     const int32_t result=real_VPADRead(chan,buffers,count,error);
