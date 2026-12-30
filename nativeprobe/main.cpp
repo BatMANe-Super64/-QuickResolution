@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.43 — guarded native map-action entry observation.
+// Super64 Sheikah Slate U v0.1.44 — observe shared map dialog opener.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.43");
+WUPS_PLUGIN_VERSION("0.1.44");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -467,6 +467,8 @@ static uintptr_t mapEditActionSelf=0,mapEditActionWrapper=0;
 static unsigned mapEditActionType=0,mapEditActionClass=0;
 static float mapEditActionWorld[3]{};
 static bool mapEditActionWorldOK=false;
+static uint32_t mapEditOpenEntry[4]{},mapEditOpenContext[8]{};
+static unsigned mapEditOpenFlags=0,mapEditOpenReason=0;
 struct StampDrawDetail {
     char leaf[25],parent[25];
     unsigned alpha,textureBinds,texW,texH,draws,lists,modelSeen,projectionSeen,pixelSeen;
@@ -5188,7 +5190,7 @@ static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
         const uint32_t callGetter[]={0x4BFF6579u},gateStore[]={0x98FE0230u},openDialog[]={0x3860003Eu,0x38800000u,0x4819B729u};
         const uint32_t selectionStore[]={0x907F02A8u};
         const uint32_t nativeChecks[]={0x7FE3FB78u,0x4BFAD20Du,0x2C030000u,0x418202B8u,0x80FF002Cu,0x54E8BFFFu,0x418202ACu};
-        if(!directSignature(directConfirmSite,confirm,8,mapEditHookActive.load())||!directSignature(0x02edb66cu,getter,7)||
+        if(!directSignature(directConfirmSite,confirm,8)||!directSignature(0x02edb66cu,getter,7)||
            !directSignature(0x02ee50f4u,callGetter,1)||!directSignature(0x02ee539cu,gateStore,1)||
            !directSignature(0x02ee53c0u,gateStore,1)||!directSignature(0x02ee52e4u,openDialog,3)||
            !directSignature(0x02ee3120u,selectionStore,1)||!directSignature(0x02ee3224u,selectionStore,1)||
@@ -6962,17 +6964,20 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
                 root.add(WUPSConfigItemStub::Create(std::string(row)));
             }
             char actionRow[120]{};
-            snprintf(actionRow,sizeof actionRow,"Action hook %u / calls %u @%08X",unsigned(mapEditHookActive.load()),mapEditActionCalls,mapEditActionCaller);
+            snprintf(actionRow,sizeof actionRow,"Dialog hook %u / calls %u @%08X",unsigned(mapEditHookActive.load()),mapEditActionCalls,mapEditActionCaller);
             root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
             if(mapEditActionCalls){
-                snprintf(actionRow,sizeof actionRow,"Self %08X W%08X T%X C%X",unsigned(mapEditActionSelf),unsigned(mapEditActionWrapper),mapEditActionType,mapEditActionClass);
+                snprintf(actionRow,sizeof actionRow,"Slot 62 flags %08X",mapEditOpenFlags);
                 root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-                snprintf(actionRow,sizeof actionRow,"Action gate %08X -> %08X",mapEditActionGateBefore,mapEditActionGateAfter);
-                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-                if(mapEditActionWorldOK){
-                    snprintf(actionRow,sizeof actionRow,"Action world %.1f %.1f %.1f",double(mapEditActionWorld[0]),double(mapEditActionWorld[1]),double(mapEditActionWorld[2]));
+                for(unsigned j=0;j<8;j+=4){
+                    snprintf(actionRow,sizeof actionRow,"Code %08X %08X %08X %08X",mapEditOpenContext[j],mapEditOpenContext[j+1],mapEditOpenContext[j+2],mapEditOpenContext[j+3]);
                     root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
                 }
+            }else if(!mapEditHookActive.load()){
+                snprintf(actionRow,sizeof actionRow,"Opener guard %u / %08X %08X",mapEditOpenReason,mapEditOpenEntry[0],mapEditOpenEntry[1]);
+                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
+                snprintf(actionRow,sizeof actionRow,"Entry %08X %08X",mapEditOpenEntry[2],mapEditOpenEntry[3]);
+                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
             }
             unsigned newCount=0;
             for(unsigned j=0;j<mapEditProbe[1].count&&newCount<10;++j){
@@ -7122,6 +7127,7 @@ static void slateConfigClose(){
         mapEditProbe[0]={};mapEditProbe[1]={};mapEditProbeTick=0;
         mapEditActionCalls=mapEditActionCaller=mapEditActionGateBefore=mapEditActionGateAfter=0;
         mapEditActionSelf=mapEditActionWrapper=0;mapEditActionType=mapEditActionClass=0;mapEditActionWorldOK=false;
+        mapEditOpenFlags=0;memset(mapEditOpenContext,0,sizeof mapEditOpenContext);
         mapEditProbeRegistry=mapEditProbeScreen=0;mapEditProbePhase=1;mapEditProbeGate.clear();
     }
     if(pendingStampProbe){
@@ -7368,34 +7374,27 @@ DECL_FUNCTION(uint32_t,NativeDirectMapUpdate,uintptr_t self) {
     if(native::directRequestEpoch.load(std::memory_order_relaxed))native::serviceDirectTravel(self,caller);
     return r;
 }
-// Known single-receiver native action entry; retain the original return
-// register and invoke the original exactly once. Never trigger it ourselves.
-DECL_FUNCTION(uint32_t,NativeMapEditAction,uintptr_t self) {
+// The known travel call selects screen 62 with r3=62, r4=0. Observe
+// the shared screen opener rather than the travel-only action. Forward
+// all PPC integer argument registers and preserve the native return.
+DECL_FUNCTION(uint32_t,NativeMapDialogOpen,uintptr_t slot,uintptr_t flags,uintptr_t a5,uintptr_t a6,
+              uintptr_t a7,uintptr_t a8,uintptr_t a9,uintptr_t a10) {
     using namespace native;
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    bool observed=false;
-    if(mapEditProbePhase.load()==3&&!mapEditProbeGate.test_and_set()){
-        if(mapEditProbePhase.load()==3&&self==mapEditProbe[0].receiver&&self){
+    if(slot==62&&mapEditProbePhase.load()==3&&!mapEditProbeGate.test_and_set()){
+        if(mapEditProbePhase.load()==3){
             ++mapEditActionCalls;
             if(mapEditActionCalls==1){
-                observed=true;mapEditActionCaller=warpLink(caller);mapEditActionSelf=self;
-                readWord(self+0x230u,mapEditActionGateBefore);
-                mapEditActionWrapper=readPtr(self+0x2a8u);
-                const auto record=mapEditActionWrapper?readPtr(mapEditActionWrapper+8u):0;
-                if(record&&readPtr(record)==mapEditActionWrapper){
-                    readWord(record+0xcu,mapEditActionType);readWord(record+0x14u,mapEditActionClass);
-                    mapEditActionWorldOK=sampleActionVector(record+0x18u,mapEditActionWorld,3);
+                mapEditActionCaller=warpLink(caller);mapEditOpenFlags=unsigned(flags);
+                for(unsigned i=0;i<8;++i){
+                    const auto pc=caller-32u+4u*i;
+                    if(warpLink(pc))readWord(pc,mapEditOpenContext[i]);
                 }
             }
         }
         mapEditProbeGate.clear();
     }
-    const auto result=real_NativeMapEditAction(self);
-    if(observed&&mapEditProbePhase.load()==3&&!mapEditProbeGate.test_and_set()){
-        if(mapEditProbePhase.load()==3&&mapEditActionSelf==self)readWord(self+0x230u,mapEditActionGateAfter);
-        mapEditProbeGate.clear();
-    }
-    return result;
+    return real_NativeMapDialogOpen(slot,flags,a5,a6,a7,a8,a9,a10);
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error) {
     auto result=real_VPADRead(chan,buffers,count,error);
@@ -8166,15 +8165,22 @@ static bool install() {
 static bool installMapEditActionHook(){
     if(mapEditHookTried)return mapEditHookActive.load();
     mapEditHookTried=true;
-    static constexpr uint32_t confirm[]={0x9421FF68u,0xBF610084u,0x7C0802A6u,0x7C7E1B78u,0x9001009Cu,0x3F801098u,0x84DC0850u,0x81260014u};
+    const uint32_t knownCall[]={0x3860003Eu,0x38800000u,0x4819B729u};
+    constexpr uintptr_t opener=0x03080a14u;
     if(!verified||!patcherReady||hookCount>=sizeof handles/sizeof handles[0]||
-       !directSignature(directConfirmSite,confirm,8))return false;
+       !directSignature(0x02ee52e4u,knownCall,3)){mapEditOpenReason=1;return false;}
+    const auto entry=translateText(opener);
+    if(entry)for(unsigned i=0;i<4;++i)readWord(entry+4*i,mapEditOpenEntry[i]);
+    TravelGuardReport guard{};
+    if(!travelResearchCall(opener,0x02ee52ecu,1,guard)){
+        mapEditOpenReason=guard.reason;return false;
+    }
     static constexpr uint64_t ids[]={0x00050000101C9300ULL,0x00050000101C9400ULL,0x00050000101C9500ULL};
     function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(
-        NativeMapEditAction,ids,3,"U-King.rpx",directConfirmSite-0x02000000u,208,208);
+        NativeMapDialogOpen,ids,3,"U-King.rpx",opener-0x02000000u,208,208);
     bool active=false;
-    if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
-    ++hookCount;mapEditHookActive=active;
+    if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS){mapEditOpenReason=6;return false;}
+    ++hookCount;mapEditHookActive=active;mapEditOpenReason=active?8:7;
     return active;
 }
 static bool installDirectHook() {
