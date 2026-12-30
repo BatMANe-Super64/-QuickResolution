@@ -17,6 +17,10 @@
 
 #include <cmath>
 #include <atomic>
+#include <bit>
+#include <coreinit/cache.h>
+#include <coreinit/mcp.h>
+#include <coreinit/memorymap.h>
 #include <gx2/sampler.h>
 #include <gx2/texture.h>
 #include <gx2/shaders.h>
@@ -30,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.15-exp");
+WUPS_PLUGIN_VERSION("v2.1.16-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -771,7 +775,7 @@ static bool textureSupported=false;
 static unsigned textureMode=0;
 // Negative LOD bias magnitudes in software sampler units (1/64 mip).
 static constexpr uint32_t kForceMipZero=0xffffffffu;
-static constexpr uint32_t textureSteps[]={0,32,64,96,192,320,kForceMipZero};
+static constexpr uint32_t textureSteps[]={0,32,64,96,192,320,kForceMipZero,0,0};
 static std::atomic<uint32_t> textureBiasSteps{0};
 static std::atomic<uint32_t> textureCalls{0}, textureApplied{0}, textureListSkipped{0};
 static std::atomic<uint32_t> textureViews{0}, textureMultiMipViews{0}, textureShiftedViews{0};
@@ -790,15 +794,69 @@ static bool isBotwTitle(){
     const uint64_t id=OSGetTitleID();
     return id==0x00050000101C9300ULL || id==0x00050000101C9400ULL || id==0x00050000101C9500ULL;
 }
+// Engine grass distance/density candidate documented by Crementif's
+// v208 Wii U Draw Distance graphics pack. Do not assume relocations or
+// writable mappings on native hardware; only touch the exact stock word.
+static constexpr uint32_t kGrassAddr=0x1030A774u;
+static constexpr uint32_t kGrassStock=std::bit_cast<uint32_t>(1000.0f);
+static uint32_t grassOwned=0;
+static bool grassFault=false;
+static int grassVersion=-1;
+static const char* grassStatus="Not tested";
+static bool grassAddressWritable(){
+    if(!isBotwTitle() || !OSIsAddressValid(kGrassAddr) ||
+        OSQueryVirtAddr(kGrassAddr)!=OS_MAP_MEMORY_READ_WRITE) return false;
+    uint32_t base=0,size=0;
+    OSGetDataPhysAddrRange(&base,&size);
+    const uint32_t phys=OSEffectiveToPhysical(kGrassAddr);
+    return phys!=0 && size>=4 && phys>=base && phys-base<=size-4;
+}
+static bool verifyGrassVersion(){
+    if(grassVersion>=0) return grassVersion==208;
+    const int handle=MCP_Open();
+    if(handle<0){grassVersion=0;return false;}
+    alignas(64) MCPTitleListType info{};
+    const uint64_t updateId=OSGetTitleID()|0x0000000e00000000ULL;
+    const int result=MCP_GetTitleInfo(handle,updateId,&info);
+    MCP_Close(handle);
+    grassVersion=result==0?int(info.titleVersion):0;
+    return grassVersion==208;
+}
+static bool restoreGrass(){
+    if(!grassOwned) return !grassFault;
+    if(!grassAddressWritable() || rd(kGrassAddr)!=grassOwned){
+        grassFault=true;grassStatus="Restore refused - relaunch";return false;
+    }
+    wr(kGrassAddr,kGrassStock);
+    DCFlushRange(reinterpret_cast<void*>(kGrassAddr),4);
+    if(rd(kGrassAddr)!=kGrassStock){grassFault=true;grassStatus="Restore failed - relaunch";return false;}
+    grassOwned=0;grassStatus="Stock restored";return true;
+}
+static void applyGrass(unsigned mode){
+    if(grassFault) return;
+    const uint32_t target=std::bit_cast<uint32_t>(mode==7?900.0f:700.0f);
+    if(grassOwned==target && grassAddressWritable() && rd(kGrassAddr)==target) return;
+    if(grassOwned && !restoreGrass()) return;
+    if(!verifyGrassVersion()){grassStatus="Refused: v208 update not verified";return;}
+    if(!grassAddressWritable()){grassStatus="Refused: address not writable title data";return;}
+    if(rd(kGrassAddr)!=kGrassStock){grassStatus="Refused: stock value mismatch";return;}
+    wr(kGrassAddr,target);
+    DCFlushRange(reinterpret_cast<void*>(kGrassAddr),4);
+    if(rd(kGrassAddr)!=target){grassFault=true;grassStatus="Write not verified - relaunch";return;}
+    grassOwned=target;grassStatus="Applied";
+}
 static void updateTextureBias(){
-    textureBiasSteps.store(textureSupported && foregroundOwned && !exitRequested &&
-        !colourMenuOpen && !gApplyOnMenuClose ? textureSteps[textureMode]:0u,std::memory_order_relaxed);
+    const bool allowed=textureSupported && foregroundOwned && !exitRequested &&
+        !colourMenuOpen && !gApplyOnMenuClose;
+    textureBiasSteps.store(allowed?textureSteps[textureMode]:0u,std::memory_order_relaxed);
+    if(allowed && textureMode>=7) applyGrass(textureMode);
+    else if(grassOwned && foregroundOwned) restoreGrass();
 }
 static constexpr WUPSConfigItemMultipleValues::ValuePair textureOptions[]={
-    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"},{4,"LOD Test (-3.0)"},{5,"LOD Test (-5.0)"},{6,"Force Mip 0 (test)"}};
+    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"},{4,"LOD Test (-3.0)"},{5,"LOD Test (-5.0)"},{6,"Force Mip 0 (test)"},{7,"Engine Grass 900"},{8,"Engine Grass 700"}};
 static void OnTextureChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    if(textureSupported && value<=6 && textureMode!=value){resetTextureCounters();textureMode=value;}
+    if(textureSupported && value<=8 && textureMode!=value){resetTextureCounters();textureMode=value;}
 }
 static unsigned overlayRows(){return textureSupported?3u:2u;}
 static bool overlayReady=false, overlayOpen=false;
@@ -814,9 +872,11 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
-    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)","LOD Test (-3.0)","LOD Test (-5.0)","Force Mip 0 (test)"};
+    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)","LOD Test (-3.0)","LOD Test (-5.0)","Force Mip 0 (test)","Engine Grass 900","Engine Grass 700"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:row==1?fn[desiredFilter]:tn[textureMode];
-    if(row==2 && textureMode){
+    if(row==2 && textureMode>=7){
+        std::snprintf(out,n,"%c %s | %s",overlayRow==row?'>':' ',name,grassStatus);
+    }else if(row==2 && textureMode){
         const unsigned calls=textureCalls.load(std::memory_order_relaxed);
         const unsigned applied=textureApplied.load(std::memory_order_relaxed);
         const unsigned lists=textureListSkipped.load(std::memory_order_relaxed);
@@ -972,7 +1032,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.15 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.16 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -985,6 +1045,7 @@ ON_APPLICATION_START()
     textureBiasSteps.store(0,std::memory_order_relaxed);
     textureSupported=isBotwTitle();
     textureMode=0;
+    grassOwned=0; grassFault=false; grassVersion=-1; grassStatus="Not tested";
     resetTextureCounters();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
@@ -1015,6 +1076,7 @@ ON_APPLICATION_REQUESTS_EXIT()
     textureBiasSteps.store(0,std::memory_order_relaxed);
     std::unique_lock<std::mutex> lock(colourLifecycleMutex);
     textureBiasSteps.store(0,std::memory_order_relaxed);
+    if(grassOwned && foregroundOwned) restoreGrass();
     closeOverlay();
     incomingDisplayPending=false;
     colourChecks=0;
@@ -1031,6 +1093,7 @@ ON_RELEASE_FOREGROUND()
     textureBiasSteps.store(0,std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     textureBiasSteps.store(0,std::memory_order_relaxed);
+    if(grassOwned && foregroundOwned) restoreGrass();
     closeOverlay();
     colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
@@ -1083,7 +1146,7 @@ DEINITIALIZE_PLUGIN()
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }else if(textureSupported){
          resetTextureCounters();
-         textureMode=(textureMode+7+direction)%7;
+         textureMode=(textureMode+9+direction)%9;
          updateTextureBias();
        }
        refreshOverlay();
