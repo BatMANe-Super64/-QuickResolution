@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.27 — experimental native navigation markers.
+// Super64 Sheikah Slate U v0.1.28 — zoom controls independent of idle text fade.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -47,7 +47,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.27");
+WUPS_PLUGIN_VERSION("0.1.28");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -3169,8 +3169,11 @@ static void recordControlUniform(uint32_t offset,uint32_t count,const void* data
 }
 static bool makeControlModels(GX2PrimitiveMode mode,uint32_t count,const void* indices,uint32_t offset,
                               uint32_t instances,float (&out)[3][12]) {
+    // The native Tap-to-play text stops drawing at its breathing trough.
+    // Its cached pane is cleared at that point; it is not evidence for the
+    // zoom controls. The already-validated live map picture is sufficient.
     if(!controlScope()||!liveRoute||state!=recording||previewMode.load()!=textureRouteMode||
-       !didBind||!routeTextPane.load())return false;
+       !didBind)return false;
     auto& q=controlQuad;
     if(q.attempted)return false;
     q.attempted=true;
