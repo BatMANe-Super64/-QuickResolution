@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.23 — release build.
+// Super64 Sheikah Slate U v0.1.26 — experimental breathing settings.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -8,6 +8,8 @@
 #include <wups/config_api.h>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
+#include <wups/config/WUPSConfigItemMultipleValues.h>
+#include <span>
 #include <optional>
 #include <string>
 #undef DECL_FUNCTION
@@ -45,7 +47,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.25");
+WUPS_PLUGIN_VERSION("0.1.26");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -60,6 +62,9 @@ static bool pendingSlate=false;
 static std::atomic<bool> configInputResume{false},stockInputUntilSlate{false};
 static std::atomic<bool> configuredSlatePro{false};
 static bool pendingSlatePro=false;
+enum SlateBreathing : uint32_t { BreathingOff=0, BreathingSoft, BreathingReduced, BreathingOriginal };
+static std::atomic<uint32_t> configuredBreathing{BreathingOff};
+static uint32_t pendingBreathing=BreathingOff;
 // Preference I/O is never performed on the Aroma config-menu close callback.
 static std::atomic<bool> preferencesDirty{false},preferencesStop{false};
 static bool preferencesWorkerRunning=false;
@@ -5887,10 +5892,15 @@ static const void* sensorBreathColor(unsigned offset,unsigned count,const void* 
     const float breath=color[0];
     if(breath<0.0f||breath>1.01f||std::fabs(color[1]-0.988f*breath)>0.025f||
        std::fabs(color[2]-0.776f*breath)>0.025f||std::fabs(color[3]-1.0f)>0.002f)return data;
-    // Keep the map at its native peak brightness. The inherited idle
-    // fade is not part of Slate. Sensor and rune envelopes blend against
-    // this constant baseline; retained interior maps remain steady too.
-    color[0]=1.0f;color[1]=0.988f;color[2]=0.776f;
+    // Remap the native breathing amplitude without changing its phase or
+    // timing. OFF is the exact v0.1.25 constant-brightness baseline.
+    // Original preserves the native uniform; event effects remain enabled.
+    const auto mode=configuredBreathing.load(std::memory_order_relaxed);
+    if(mode!=BreathingOriginal){
+        const float floor=mode==BreathingSoft?0.75f:(mode==BreathingReduced?0.50f:1.0f);
+        const float level=floor+(1.0f-floor)*std::clamp(breath,0.0f,1.0f);
+        color[0]=level;color[1]=0.988f*level;color[2]=0.776f*level;
+    }
     if(pad.frozen||(!previewRune&&!sensor))return color;
     if(previewRune){
         // Same original DRC colour uniform; no additional GPU operation.
@@ -5919,8 +5929,8 @@ static const void* sensorBreathColor(unsigned offset,unsigned count,const void* 
     const float phase=float(sensorPulsePhase.load())/65536.0f;
     const float triangle=1.0f-std::fabs(2.0f*phase-1.0f);
     const float pulse=triangle*triangle*(3.0f-2.0f*triangle);
-    // A pulse goes from the steady bright map to a saturated blue
-    // trough and back, independent of the native idle breathing phase.
+    // Preserve the existing sensor pulse's bright-to-blue target envelope;
+    // blend it over the selected idle baseline.
     const float bright[]={1.0f,0.988f,0.776f};
     const float blue[]={0.16f,0.34f,1.0f};
     for(unsigned i=0;i<3;++i){
@@ -6335,12 +6345,23 @@ static bool resumeStockInputIfNeeded(const VPADStatus* buffers) {
 }
 static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
+static constexpr WUPSConfigItemMultipleValues::ValuePair breathingOptions[]={
+    {BreathingOff,"OFF (100%)"},{BreathingSoft,"Soft (75-100%)"},
+    {BreathingReduced,"Reduced (50-100%)"},{BreathingOriginal,"Original"}};
+static void slateBreathingChanged(ConfigItemMultipleValues*,uint32_t value){
+    if(value<=BreathingOriginal)pendingBreathing=value;
+}
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
     configMenuOpen=true;pendingSlate=configuredSlate.load();pendingSlatePro=configuredSlatePro.load();
+    pendingBreathing=configuredBreathing.load();
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("slate_pro_hud"),"Slate Pro HUD (game HUD:PRO)",false,pendingSlatePro,slateProSettingChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+            std::optional<const std::string>("gamepad_breathing"),"GamePad Breathing",
+            BreathingOff,pendingBreathing,
+            std::span<const WUPSConfigItemMultipleValues::ValuePair>(breathingOptions),slateBreathingChanged));
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
@@ -6350,7 +6371,8 @@ static void saveSlatePreferences() {
     const auto proValue=configuredSlatePro.load()?1u:0u;
     const bool enabledOK=WUPSStorageAPI_StoreU32(nullptr,"enabled",enabledValue)==WUPS_STORAGE_ERROR_SUCCESS;
     const bool proOK=WUPSStorageAPI_StoreU32(nullptr,"slate_pro_hud",proValue)==WUPS_STORAGE_ERROR_SUCCESS;
-    const bool saved=enabledOK&&proOK&&WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS;
+    const bool breathingOK=WUPSStorageAPI_StoreU32(nullptr,"gamepad_breathing",configuredBreathing.load())==WUPS_STORAGE_ERROR_SUCCESS;
+    const bool saved=enabledOK&&proOK&&breathingOK&&WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS;
     if(!saved)preferencesDirty=true; // retry on a later close or orderly title exit, not in a busy loop
 }
 static int preferencesWriter(int,const char**) {
@@ -6387,6 +6409,9 @@ static void slateConfigClose(){
     if(pendingSlatePro!=configuredSlatePro.load()){
         configuredSlatePro=pendingSlatePro;changed=true;
     }
+    if(pendingBreathing!=configuredBreathing.load()){
+        configuredBreathing=pendingBreathing;changed=true;
+    }
     if(changed)preferencesDirty=true;
     if(enabled.load())configInputResume=true;
     configMenuOpen=false;
@@ -6418,6 +6443,9 @@ INITIALIZE_PLUGIN() {
     native::configuredSlate=WUPSStorageAPI_GetU32(nullptr,"enabled",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value==1;
     value=0;
     native::configuredSlatePro=WUPSStorageAPI_GetU32(nullptr,"slate_pro_hud",&value)==WUPS_STORAGE_ERROR_SUCCESS&&value==1;
+    value=0;
+    native::configuredBreathing=WUPSStorageAPI_GetU32(nullptr,"gamepad_breathing",&value)==WUPS_STORAGE_ERROR_SUCCESS&&
+        value<=native::BreathingOriginal?value:static_cast<uint32_t>(native::BreathingOff);
     WUPSConfigAPIOptionsV1 options={.name="Sheikah Slate U"};
     (void)WUPSConfigAPI_Init(options,native::slateConfigOpen,native::slateConfigClose);
 }
