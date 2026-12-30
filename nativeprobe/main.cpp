@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.37 — native GamePad stamp overlay probe (v0.1.35 baseline).
+// Super64 Sheikah Slate U v0.1.38 — isolated stamp picture suppression trial.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.37");
+WUPS_PLUGIN_VERSION("0.1.38");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6231,6 +6231,20 @@ static bool slateProTvScope() {
         owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&markerFrame.eligible&&
         !markerFrame.relocating&&markerFrame.target.w==1280&&markerFrame.target.h==720;
 }
+// A/B only: the hardware trace named this exact picture and parent.
+// Suppress only its invocation inside the relocated native icon pass.
+// Leave ordinary full-map, original TV and DRC menu callbacks intact.
+static bool suppressRelocatedStampTrial(void* panePtr,void* infoPtr){
+    const auto owner=markerOwner.load(std::memory_order_relaxed);
+    if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerTrial.load())return false;
+    const auto& f=markerFrame;
+    if(!f.eligible||!f.relocating||!f.sourceImage||f.target.image!=f.sourceImage||
+       f.target.w!=192||f.target.h!=192)return false;
+    const auto pane=reinterpret_cast<uintptr_t>(panePtr);
+    const auto info=reinterpret_cast<uintptr_t>(infoPtr);
+    if(!info||info!=markerCache.info||!named(pane,"P_StampIcon_00"))return false;
+    return named(readPtr(pane+0x0c),"N_MapStampBtn_00");
+}
 static bool hideSlateProHudPane(void* panePtr,void* infoPtr) {
     if(!configuredSlatePro.load(std::memory_order_relaxed)||!sensorLiveHud)return false;
     const auto pane=reinterpret_cast<uintptr_t>(panePtr),info=reinterpret_cast<uintptr_t>(infoPtr);
@@ -7376,6 +7390,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::RuneIconScope runeIconScope(pane);
     native::observeLiveSensor(pane,drawInfo);
     if(native::hideSlateProHudPane(pane,drawInfo))return;
+    if(native::suppressRelocatedStampTrial(pane,drawInfo))return;
     native::captureMapSnapPane(pane);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
