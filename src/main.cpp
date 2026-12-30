@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.4-exp");
+WUPS_PLUGIN_VERSION("v2.1.5-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -390,12 +390,16 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
    // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
    if((p>=18 && p<=20)||p==16||p==17||p==22||p==23||p==kCinematicDetail){
-     const double sat=p==kCinematicDetail?1.08:p==18?0.65:p==19?1.15:p==20?1.30:0.18;
+     const double sat=p==kCinematicDetail?1.10:p==18?0.65:p==19?1.15:p==20?1.30:0.18;
+     static constexpr double rec709Luma[3]={0.2126,0.7152,0.0722};
      // Preserve original GamePad luminance for saturation profiles.
      for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
        unsigned i=1+4*row+c;
-       double v=sat*(row==c?1.0:0.0)+(1.0-sat)*double(matrixMono[0][1+c])/65536.0;
+       // Rec.709 luma-preserving saturation in the RGB-coded TV path;
+       // keep all legacy matrix profiles on their original coefficients.
+       const double luma=p==kCinematicDetail?rec709Luma[c]:double(matrixMono[0][1+c])/65536.0;
+       double v=sat*(row==c?1.0:0.0)+(1.0-sat)*luma;
        int q=int(std::round(v*2048.0))*32;
        matrixCurrent[0][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
      }
@@ -502,24 +506,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    colourStatus="Colour: stock reset verified";
    return true;
  }
- // Full-range fine-tone grade. Retain the shadow/lower-mid expansion,
- // refine the upper mids, and add highlight separation below peak white.
- // The highlight toe stays at or below Deep Tone; neutral RGB is preserved.
+ // Near-identity, symmetric contrast swing. Preserve the original tonal
+ // distribution rather than imposing separate compressed tonal zones.
  static double cinematicDetailCurve(double x){
-   if(x>=0.75){
-     const double t=(x-0.75)*4.0;
-     const double w=t*(1.0-t);
-     return std::pow(x,1.15)-0.192*w*w;
-   }
-   static constexpr double in[]={0.0,0.03125,0.125,0.25,0.34375,0.46875,0.5625,0.625,0.65625,0.75};
-   const double out[]={0.0,0.026,0.143,0.247,0.324,0.480,0.558,0.617,0.643,std::pow(0.75,1.15)};
-   for(unsigned i=1;i<sizeof(in)/sizeof(in[0]);++i){
-     if(x<=in[i]){
-       const double t=(x-in[i-1])/(in[i]-in[i-1]);
-       return out[i-1]+t*(out[i]-out[i-1]);
-     }
-   }
-   return out[sizeof(out)/sizeof(out[0])-1];
+   return x+0.12*x*(1.0-x)*(2.0*x-1.0);
  }
  static bool applyColour(unsigned p) {
    if(!validColour(p)) return false;
@@ -588,7 +578,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    }
    if((p==16||p==17||p==22||p==23)&&!applyMatrix(p)) return false;
    // OLED Cinema and Acid Trip keep their original matrix. Cinematic Detail
-   // uses the same matrix construction with a gentler 1.08x chroma gain.
+   // uses Rec.709 TV luma weights with a modest 1.10x chroma gain.
    if((p==21||p==25)&&!applyMatrix(19)) return false;
    if(p==kCinematicDetail&&!applyMatrix(kCinematicDetail)) return false;
    if(p>=26 && p<=34) {
@@ -881,7 +871,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.4 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.5 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
