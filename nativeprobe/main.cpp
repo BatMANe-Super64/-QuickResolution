@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.29 — opt-in native stamp visibility probe.
+// Super64 Sheikah Slate U v0.1.30 — reliable full-map stamp sample trigger.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.29");
+WUPS_PLUGIN_VERSION("0.1.30");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -2750,16 +2750,23 @@ static void prepareStampSample(const UI& ui) {
     if(phase!=StampWaitFull&&phase!=StampWaitLive){stampProbeStablePhase=StampIdle;return;}
     const auto now=uint32_t(OSGetTime());
     const auto cut=ui.icon.nameOK?readPtr(ui.icon.ptr+0x0c):0;
-    const auto tick=gameplaySourceTick.load();
-    const bool full=phase==StampWaitFull&&ui.modeOK&&ui.mapMode==1&&!ui.proGameplay;
+    const auto tick=gameplaySourceTick.load(),menuTick=menuFrameTick.load(),
+        copyTick=menuCopyTick.load(),touchTick=touchMapTick.load();
+    const auto fresh=[now](uint32_t value){return value&&now-value<=uint32_t(OSMillisecondsToTicks(150));};
+    // Use the proven full-map mirror or explicit native Minus ownership.
+    // raw mode 1 also occurs in Pro HUD: proGameplay alone is not a veto.
+    const bool fullEvidence=fresh(menuTick)||(menuTouchKind.load()==1&&fresh(copyTick))||
+        (fullMapTouchOwned()&&ui.rawMapMode==1);
+    const bool full=phase==StampWaitFull&&ui.modeOK&&fullEvidence;
     const bool live=phase==StampWaitLive&&ui.modeOK&&ui.mapMode==0&&
-        tick&&now-tick<=uint32_t(OSMillisecondsToTicks(150));
+        !fullMapTouchOwned()&&(fresh(tick)||fresh(touchTick));
+    if(stampProbeStablePhase!=phase){stampProbeStablePhase=phase;stampProbeStableSince=0;}
     if(configMenuOpen.load()||preGameMirror.load()||loadingMirrorState.load()||
-       (!full&&!live)||!ui.map.nameOK||!named(cut,"N_Cut_01")||!visiblePane(ui.map.ptr)){
-        stampProbeStablePhase=StampIdle;return;
-    }
-    if(stampProbeStablePhase!=phase){stampProbeStablePhase=phase;stampProbeStableSince=now;return;}
-    if(now-stampProbeStableSince<uint32_t(OSMillisecondsToTicks(750)))return;
+       (!full&&!live)||!ui.map.nameOK||!named(cut,"N_Cut_01"))return;
+    // Do not discard the first observation when an interleaved layout pass
+    // briefly changes the map's visibility. The named cut still guards reads.
+    if(!stampProbeStableSince){stampProbeStableSince=now;return;}
+    if(now-stampProbeStableSince<uint32_t(OSMillisecondsToTicks(200)))return;
     markerFrame.stampSample=phase;markerFrame.stampCut=cut;
 }
 static void observeStampSamplePane(void* p) {
