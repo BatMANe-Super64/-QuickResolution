@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.41 — project native bounded pins to panel edges.
+// Super64 Sheikah Slate U v0.1.42 — native map-edit menu identification.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.41");
+WUPS_PLUGIN_VERSION("0.1.42");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -446,6 +446,20 @@ static bool navigationMoveFault=false;
 enum StampProbePhase : unsigned { StampIdle,StampWaitFull,StampWaitLive,StampWaitOverlay,StampComplete };
 static std::atomic<unsigned> stampProbePhase{StampIdle};
 static bool pendingStampProbe=false;
+// One opt-in stock A observation; never sends input or writes game state.
+static bool pendingMapEditProbe=false;
+static std::atomic<unsigned> mapEditProbePhase{0}; // idle, wait map, baseline, after A, complete
+static std::atomic_flag mapEditProbeGate=ATOMIC_FLAG_INIT;
+struct MapEditProbeRow {uintptr_t pane,info;unsigned caller,slot;int delta;char name[25];};
+struct MapEditProbeState {
+    uintptr_t receiver,wrapper,record;
+    uint32_t gate,type,action;
+    unsigned count;
+    MapEditProbeRow rows[48];
+};
+static MapEditProbeState mapEditProbe[2]{};
+static uint32_t mapEditProbeTick=0;
+static uintptr_t mapEditProbeRegistry=0,mapEditProbeScreen=0;
 struct StampDrawDetail {
     char leaf[25],parent[25];
     unsigned alpha,textureBinds,texW,texH,draws,lists,modelSeen,projectionSeen,pixelSeen;
@@ -5066,6 +5080,78 @@ static uintptr_t lookupPromptCursorScreen(uintptr_t reg,uintptr_t screen,uintptr
     const auto array=readPtr(reg+0x18);
     return array?readPtr(array+68*4):0;
 }
+// Read the same verified receiver used by the native travel path.
+// The UI draw observation below is passive and only runs while armed.
+static void snapshotMapEditContext(MapEditProbeState& out,const UI& ui){
+    out.receiver=readMapReceiver(ui.screen);
+    if(!out.receiver)return;
+    readWord(out.receiver+0x230u,out.gate);
+    out.wrapper=readPtr(out.receiver+0x2a8u);
+    if(out.wrapper){
+        out.record=readPtr(out.wrapper+8u);
+        if(out.record&&readPtr(out.record)==out.wrapper){
+            readWord(out.record+0xcu,out.type);
+            readWord(out.record+0x14u,out.action);
+        }
+    }
+}
+static void serviceMapEditProbe(const VPADStatus& p){
+    const auto phase=mapEditProbePhase.load(std::memory_order_relaxed);
+    if(!phase||phase==4||mapEditProbeGate.test_and_set())return;
+    struct Unlock{~Unlock(){mapEditProbeGate.clear();}} unlock;
+    const auto ui=inspectUI();
+    const auto now=uint32_t(OSGetTime());
+    if(phase==2&&now-mapEditProbeTick>uint32_t(OSMillisecondsToTicks(20000))){
+        mapEditProbePhase=0;return;
+    }
+    if(phase==3&&now-mapEditProbeTick>uint32_t(OSMillisecondsToTicks(3000))){mapEditProbePhase=4;return;}
+    if(!ui.modeOK||!ui.screen||!ui.manager||!ui.map.nameOK||!ui.icon.nameOK)return;
+    if(phase!=3&&(!fullMapTouchOwned()||ui.mapMode!=1))return;
+    if(phase==1){
+        mapEditProbeRegistry=ui.manager;mapEditProbeScreen=ui.screen;
+        mapEditProbeTick=now;mapEditProbePhase=2;return;
+    }
+    if(ui.manager!=mapEditProbeRegistry||ui.screen!=mapEditProbeScreen)return;
+    if(phase==2&&!(p.hold&VPAD_BUTTON_TV)&&(p.trigger&VPAD_BUTTON_A)&&
+       now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(250))){
+        snapshotMapEditContext(mapEditProbe[0],ui);
+        mapEditProbeTick=now;mapEditProbePhase=3;
+    }else if(phase==3&&now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(800))){
+        auto& after=mapEditProbe[1];
+        snapshotMapEditContext(after,ui);
+        // Record nearest registry object only as an address correlation.
+        const auto array=readPtr(ui.manager+0x18);
+        if(array&&ui.count<=256)for(unsigned j=0;j<after.count;++j){
+            auto& d=after.rows[j];unsigned best=0x1000u;
+            for(unsigned k=0;k<ui.count;++k){
+                const auto screen=readPtr(array+4*k);
+                if(!screen)continue;
+                const int64_t delta=int64_t(d.info)-int64_t(screen);
+                const auto dist=uint64_t(delta<0?-delta:delta);
+                if(dist<best){best=dist;d.slot=k+1;d.delta=int(delta);}
+            }
+        }
+        mapEditProbePhase=4;
+    }
+}
+static void observeMapEditPane(void* panePtr,void* infoPtr,uintptr_t caller){
+    const unsigned phase=mapEditProbePhase.load(std::memory_order_relaxed);
+    if((phase!=2&&phase!=3)||mapEditProbeGate.test_and_set())return;
+    struct Unlock{~Unlock(){mapEditProbeGate.clear();}} unlock;
+    if(mapEditProbePhase.load()!=phase)return;
+    const auto pane=reinterpret_cast<uintptr_t>(panePtr),info=reinterpret_cast<uintptr_t>(infoPtr);
+    if(!dataPtr(pane)||!visiblePane(pane))return;
+    char name[25]{};copyPaneName(name,pane);
+    const bool root=!strcmp(name,"RootPane")&&!readPtr(pane+0xc);
+    const bool edit=(!strncmp(name,"N_",2)||!strncmp(name,"Pa_",3))&&
+        (strstr(name,"Stamp")||strstr(name,"Pin")||strstr(name,"Mark"));
+    if(!root&&!edit)return;
+    auto& row=mapEditProbe[phase-2];
+    if(row.count>=48)return;
+    for(unsigned i=0;i<row.count;++i)if(row.rows[i].pane==pane&&row.rows[i].info==info)return;
+    auto& d=row.rows[row.count++];
+    d.pane=pane;d.info=info;d.caller=warpLink(caller);memcpy(d.name,name,sizeof name);
+}
 static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
     const unsigned epoch=directRequestEpoch.load(std::memory_order_relaxed);
     if(!epoch||!enabled||!directHookActive.load()||!screen)return;
@@ -6830,6 +6916,7 @@ static bool resumeStockInputIfNeeded(const VPADStatus* buffers) {
 static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
 static void stampProbeSettingChanged(ConfigItemBoolean*,bool value){pendingStampProbe=value;}
+static void mapEditProbeSettingChanged(ConfigItemBoolean*,bool value){pendingMapEditProbe=value;}
 static constexpr WUPSConfigItemMultipleValues::ValuePair breathingOptions[]={
     {BreathingOff,"OFF (100%)"},{BreathingSoft,"Soft (75-100%)"},
     {BreathingReduced,"Reduced (50-100%)"},{BreathingOriginal,"Original"}};
@@ -6838,7 +6925,7 @@ static void slateBreathingChanged(ConfigItemMultipleValues*,uint32_t value){
 }
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
     configMenuOpen=true;pendingSlate=configuredSlate.load();pendingSlatePro=configuredSlatePro.load();
-    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;
+    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;pendingMapEditProbe=false;
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
@@ -6849,6 +6936,36 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             std::span<const WUPSConfigItemMultipleValues::ValuePair>(breathingOptions),slateBreathingChanged));
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_stamp_probe"),
             "Arm stamp test (temporary)",false,pendingStampProbe,stampProbeSettingChanged));
+        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_map_edit_probe"),
+            "Arm map edit test (temporary)",false,pendingMapEditProbe,mapEditProbeSettingChanged));
+        const auto editPhase=mapEditProbePhase.load();
+        root.add(WUPSConfigItemStub::Create(editPhase==4?"Map edit: complete":
+            editPhase==3?"Map edit: sampling selector":editPhase==2?"Map edit: press A on map":
+            editPhase==1?"Map edit: open full map":"Map edit: not armed"));
+        if(editPhase==4&&!mapEditProbeGate.test_and_set()){
+            struct Unlock{~Unlock(){mapEditProbeGate.clear();}} unlock;
+            for(unsigned i=0;i<2;++i){
+                const auto& m=mapEditProbe[i];char row[120]{};
+                snprintf(row,sizeof row,"%s G%08X W%08X T%X C%X N%u",i?"After":"Before",
+                    unsigned(m.gate),unsigned(m.wrapper),unsigned(m.type),unsigned(m.action),m.count);
+                root.add(WUPSConfigItemStub::Create(std::string(row)));
+            }
+            unsigned newCount=0;
+            for(unsigned j=0;j<mapEditProbe[1].count&&newCount<10;++j){
+                const auto& a=mapEditProbe[1].rows[j];bool seen=false;
+                for(unsigned k=0;k<mapEditProbe[0].count;++k)
+                    if(mapEditProbe[0].rows[k].pane==a.pane&&mapEditProbe[0].rows[k].info==a.info){seen=true;break;}
+                if(seen)continue;
+                ++newCount;char row[120]{};
+                snprintf(row,sizeof row,"%s P%08X I%08X @%08X",a.name,unsigned(a.pane),unsigned(a.info),a.caller);
+                root.add(WUPSConfigItemStub::Create(std::string(row)));
+                if(a.slot){
+                    snprintf(row,sizeof row,"Registry candidate %u / info delta %+d",a.slot-1,a.delta);
+                    root.add(WUPSConfigItemStub::Create(std::string(row)));
+                }
+            }
+            if(!newCount)root.add(WUPSConfigItemStub::Create("No newly visible root/edit panes"));
+        }
         const auto phase=stampProbePhase.load();
         const char* status=phase==StampWaitFull?"Stamp test: open full map":
             phase==StampWaitLive?"Stamp test: return to gameplay":
@@ -6977,6 +7094,10 @@ static void slateConfigClose(){
     }
     if(changed)preferencesDirty=true;
     if(enabled.load())configInputResume=true;
+    if(pendingMapEditProbe&&!mapEditProbeGate.test_and_set()){
+        mapEditProbe[0]={};mapEditProbe[1]={};mapEditProbeTick=0;
+        mapEditProbeRegistry=mapEditProbeScreen=0;mapEditProbePhase=1;mapEditProbeGate.clear();
+    }
     if(pendingStampProbe){
         const auto phase=stampProbePhase.load();
         if(phase==StampIdle||phase==StampComplete)stampProbePhase=StampWaitFull;
@@ -6988,7 +7109,7 @@ static void finish() {
     finishSlatePreferences();
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
     preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
-    travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
+    mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
@@ -7260,6 +7381,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const uint32_t numSamples=count<uint32_t(result)?count:uint32_t(result);
     serviceStockActionTicket(buffers,numSamples);
     const auto &p=buffers[0];
+    serviceMapEditProbe(p);
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
     if(!tv&&(p.trigger&(VPAD_BUTTON_B|VPAD_BUTTON_PLUS|VPAD_BUTTON_MINUS))){
@@ -7452,6 +7574,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if(native::hidePendingPromptPane(pane,drawInfo,caller)||native::hidePromptFocus(pane,drawInfo,caller))return;
     native::capturePromptPane(pane,drawInfo,caller);
+    native::observeMapEditPane(pane,drawInfo,caller);
     native::observeInventoryRoot(pane,drawInfo);
     native::EquipVisualScope equipVisualScope(pane,drawInfo,caller);
     native::observeEquipPopup(pane,drawInfo,caller);
