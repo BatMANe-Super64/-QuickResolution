@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.26 — experimental breathing settings.
+// Super64 Sheikah Slate U v0.1.27 — experimental native navigation markers.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -47,7 +47,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.26");
+WUPS_PLUGIN_VERSION("0.1.27");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -430,6 +430,17 @@ static Row rows[maxRows]{}, current{};
 static Surface lastTarget{};
 // Persistent move, not duplicate: the TV thread owns this state for one native pass.
 struct MarkerCache {uintptr_t map,placeholder,cut,root,child,info;};
+// Experimental: secondary native navigation roots discovered in real map draws.
+// No inactive pane is made visible and no game-data record is manufactured.
+static constexpr unsigned navigationRootLimit=12;
+struct NavigationRoot {uintptr_t pane,info;};
+struct NavigationCache {
+    uintptr_t map,cut;
+    unsigned sequence,count;
+    NavigationRoot roots[navigationRootLimit];
+};
+static NavigationCache navigationCache{};
+static bool navigationMoveFault=false;
 struct MarkerGpuState {float viewport[6];uint32_t scissor[4];unsigned vpSeen,scSeen,contextChanges;uintptr_t context;};
 struct IconPickVisit {
     uintptr_t pane,group;
@@ -463,6 +474,8 @@ struct MarkerFrame {
     float rebase[3];unsigned corrected,alreadyLocal,rejected;
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
     IconPickFrame pick;
+    unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
+    NavigationRoot navigationSeen[navigationRootLimit],navigationMoved[navigationRootLimit];
 };
 static MarkerCache markerCache{};
 static MarkerFrame markerFrame{};
@@ -2724,6 +2737,15 @@ static void finishMarkerFrame() {
         ++markerFaults;markerTrial=false;markerDone=true; // preserve stock markers after a fault
     }
     if(f.eligible&&!f.rootSeen)markerCache={};
+    // A relocated root must have had its original invocation suppressed.
+    // Disable only the experimental secondary path on a mismatch.
+    if(f.navigationMovedCount!=f.navigationSuppressed)navigationMoveFault=true;
+    navigationCache={};
+    if(f.eligible&&f.cut1){
+        navigationCache.map=f.map;navigationCache.cut=f.cut1;
+        navigationCache.sequence=f.sequence;navigationCache.count=f.navigationSeenCount;
+        for(unsigned i=0;i<f.navigationSeenCount;++i)navigationCache.roots[i]=f.navigationSeen[i];
+    }
     if(f.pick.active) {
         iconPickListening=false;
         if(f.pick.cancelOnly){
@@ -2970,6 +2992,35 @@ static void geoUniform(bool block,unsigned offset,unsigned count,const void* dat
     for(;r.copied<words;++r.copied)if(!readWord(reinterpret_cast<uintptr_t>(data)+r.copied*4,r.words[r.copied]))break;
 }
 static void copyPaneName(char (&out)[25],uintptr_t pane);
+static bool navigationRootName(const char* name) {
+    // Only native named group nodes under the independently verified N_Cut_01.
+    // Never include generic icon containers, cursor, selection or button chrome.
+    if(strncmp(name,"N_",2)&&strncmp(name,"Pa_",3))return false;
+    if(strstr(name,"Btn")||strstr(name,"Cursor")||strstr(name,"Label")||
+       strstr(name,"Select")||strstr(name,"Guide")||strstr(name,"Window"))return false;
+    return strstr(name,"Stamp")||strstr(name,"Pin")||strstr(name,"Quest")||
+           strstr(name,"Objective")||strstr(name,"Challenge");
+}
+static bool observeNavigationRoot(uintptr_t pane,uintptr_t info,uintptr_t parent) {
+    auto& f=markerFrame;
+    if(!f.cut1||parent!=f.cut1||readPtr(pane+0x0c)!=f.cut1||
+       !dataPtr(info)||!visiblePane(pane))return false;
+    char name[25]{};copyPaneName(name,pane);
+    if(!navigationRootName(name))return false;
+    bool present=false;
+    for(unsigned i=0;i<f.navigationSeenCount;++i)
+        if(f.navigationSeen[i].pane==pane){present=true;break;}
+    if(!present&&f.navigationSeenCount<navigationRootLimit)
+        f.navigationSeen[f.navigationSeenCount++]={pane,info};
+    for(unsigned i=0;i<f.navigationMovedCount;++i){
+        auto& root=f.navigationMoved[i];
+        if(root.pane==pane&&root.info==info){
+            // Suppress exactly one matched original invocation.
+            root.pane=0;++f.navigationSuppressed;return true;
+        }
+    }
+    return false;
+}
 static bool iconGroupName(const char* name) {
     return !strncmp(name,"Pa_MapIcon",10)&&name[10]&&name[10]!='_'&&strncmp(name+10,"Btn",3);
 }
@@ -3041,6 +3092,7 @@ struct MarkerVisit {
         if(previous==f.map&&f.cut0&&named(pane,"N_Field_00")&&named(previous,"Pa_Map_00"))
             mapPoint=true;
         if(f.cut1&&previous==f.cut1) {
+            if(observeNavigationRoot(pane,info,previous)){suppress=true;return;}
             if(pane==f.placeholder&&named(pane,"N_IconArea_00"))f.sawPlaceholder=true;
             if(named(pane,"N_MapIcon_00")&&f.sawPlaceholder) {
                 f.rootSeen=pane;f.info=info;
@@ -3262,6 +3314,27 @@ static void completeMarkerMove() {
         f.moved=false;++markerFaults;markerTrial=false;markerDone=true;return;
     }
     f.moved=true;
+}
+// Secondary roots use the same validated cut-to-capture rebase as the
+// primary icon tree. Each root must have been drawn by the game in the
+// immediately preceding eligible gameplay frame and still be visible.
+static void* takeNavigationMove(const MarkerVisit& v,unsigned index) {
+    auto& f=markerFrame;
+    const auto& c=markerCache;
+    const auto& nav=navigationCache;
+    if(navigationMoveFault||!markerTrial.load()||!v.mapPoint||!f.moved||
+       f.relocating||f.targetChanged||nav.sequence+1u!=f.sequence||
+       nav.map!=f.map||nav.cut!=c.cut||index>=nav.count||
+       f.target.w!=192||f.target.h!=192||f.target.image!=f.sourceImage)return nullptr;
+    const auto root=nav.roots[index];
+    if(!root.pane||root.pane==c.root||root.info!=v.info||
+       readPtr(root.pane+0x0c)!=c.cut||!visiblePane(root.pane))return nullptr;
+    char name[25]{};copyPaneName(name,root.pane);
+    if(!navigationRootName(name))return nullptr;
+    const auto slots=drawSlots(root.pane);
+    if(!slots.valid||slots.delta||slots.selfDelta||slots.draw!=paneEntry.address||
+       slots.drawSelf!=translateText(0x03C4ABDCu))return nullptr;
+    return reinterpret_cast<void*>(root.pane);
 }
 static void markerColor(const GX2ColorBuffer* b) {
     const auto owner=markerOwner.load(std::memory_order_relaxed);
@@ -6196,6 +6269,7 @@ static void activateSlate(bool manual) {
             const bool markers=installTargetHook()&&installMarkerModelHook();
             markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
             markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
+            navigationCache={};navigationMoveFault=false;
             touchZoomEnabled=true;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;controlsDrawn=0;clearIconTouch();
             visualControls=installMarkerModelHook()&&installControlDrawHook();
             installSensorPixelHook();
@@ -6466,7 +6540,7 @@ ON_APPLICATION_START() {
     state=idle;message=0;latched=0;liveRoute=false;
     hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
-    markerTrial=false;markerDone=false;markerCache={};geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
+    markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
@@ -6940,6 +7014,29 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     if(auto* marker=native::takeMarkerMove(markerVisit)) {
         real_PaneDraw(marker,drawInfo); // active TV capture DrawInfo, no new pass; later call is suppressed exactly once
         native::completeMarkerMove();
+        // Keep the proven primary relocation and its touch-pick transaction
+        // independent of experimental secondary roots.
+        auto& f=native::markerFrame;
+        for(unsigned i=0;i<native::navigationCache.count;++i){
+            auto* root=native::takeNavigationMove(markerVisit,i);
+            if(!root)continue;
+            const auto corrected=f.corrected,local=f.alreadyLocal,rejected=f.rejected;
+            const bool pick=f.pick.active;
+            const auto target=f.target;
+            f.pick.active=false;f.relocating=true;
+            real_PaneDraw(root,drawInfo);
+            f.relocating=false;f.pick.active=pick;
+            const bool changed=f.targetChanged||f.target.image!=target.image||
+                f.target.w!=target.w||f.target.h!=target.h;
+            const bool invalid=changed||f.rejected!=rejected;
+            const bool drew=f.corrected!=corrected||f.alreadyLocal!=local;
+            f.corrected=corrected;f.alreadyLocal=local;f.rejected=rejected;
+            // Preserve original TV callbacks on failures. A harmless empty
+            // navigation group is not suppressed or treated as a fault.
+            if(invalid){native::navigationMoveFault=true;break;}
+            if(drew&&f.navigationMovedCount<native::navigationRootLimit)
+                f.navigationMoved[f.navigationMovedCount++]={reinterpret_cast<uintptr_t>(root),reinterpret_cast<uintptr_t>(drawInfo)};
+        }
     }
     if(sourceScope)native::captureOwner=0;
     native::traceLeave(traced,previous);
