@@ -1,10 +1,14 @@
-# Quick Resolution v2.1
+# Quick Resolution v2.2 RC1
 
 https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
 ## Reshade Live / Sharpen Live
 
 **0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.**
+
+### New in v2.2 RC1
+
+Six Spatial Microcontrast profiles and three Cinematic colour profiles bring finer texture contrast and colour separation to the existing native hardware pipeline. **Spatial Refined 36%** is the flagship: a fine-weighted multi-scale kernel designed to improve perceived clarity while preserving flat-field brightness. The release candidate contains 38 colour and 20 sharpness settings (760 combinations including Stock).
 
 The game keeps its own rendering resolution and shaders. Quick Resolution changes how the Wii U displays the finished frame.
 
@@ -18,15 +22,15 @@ If the picture looks washed out, start with **Vivid Natural**. Look at the green
 
 If the GamePad picture feels soft, try **Reshade Live**. Switch Colour from **Stock** to **OLED Cinema** and watch how lettering stands out against a busy background. Deeper shadows and richer colour can make fine details look sharper at the GamePad’s native resolution. Try **Vivid Natural** for a gentler boost.
 
-Choose from **[35 colour settings](#colour)** on both screens and **[14 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
+Choose from **[38 colour settings](#colour)** on both screens and **[20 sharpness settings](#sharpness)** on the TV. Custom TV sharpness requires the Wii U to scale a 720p picture to 1080p.
 
-[**Download QuickResolution.wps**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
+[**Current stable download**](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest/download/QuickResolution.wps) · [v2.2 RC builds](https://github.com/BatMANe-Super64/-QuickResolution/actions) · [Install](#install) · [Release notes](https://github.com/BatMANe-Super64/-QuickResolution/releases/latest)
 
 ## How the Wii U does the work
 
 **Reshade Live** uses the Wii U’s built-in colour processor. When you select a profile, Quick Resolution prepares the settings separately for the TV and GamePad. For a colour matrix, the CPU calculates how much red, green and blue to mix into each output channel. Some profiles also use lookup tables to adjust tones such as shadows and highlights.
 
-**Sharpen Live** uses the Wii U’s TV scaler. Quick Resolution calculates the weights that tell the scaler how to blend neighbouring pixels when it resizes the image. Switching from Balanced Mitchell to High Detail Lanczos changes those weights while the game keeps rendering normally.
+**Sharpen Live** uses the Wii U’s TV scaler. Quick Resolution calculates the weights that tell the scaler how to blend neighbouring pixels when it resizes the image. Switching from Balanced Mitchell to High Detail Lanczos changes those weights while the game keeps rendering normally. Spatial Microcontrast adds normalized, zero-sum spatial enhancement to the interpolation kernel. It improves the visibility of existing detail, rather than increasing the game's rendering resolution.
 
 Quick Resolution writes these settings directly to the display controller. Once configured, the hardware applies them to each frame on its way to the display. The CPU doesn’t have to process every pixel, and the game doesn’t need an extra shader pass or draw call for the filters.
 
@@ -55,12 +59,12 @@ Your selections persist across game launches and reboots and are restored after 
 
 | Setting | Output | Choices, including Stock |
 | --- | --- | --- |
-| Colour | TV and GamePad | 35 |
-| Sharpness | TV hardware scaler | 14 |
+| Colour | TV and GamePad | 38 |
+| Sharpness | TV hardware scaler | 20 |
 
 ### Colour
 
-**One scene, 35 settings.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
+**One scene, 38 settings.** Find a spot where sunlight cuts across a shadow. Press **TV + ZL**, select **Colour** and tap **← / →**. Watch the same light turn amber in **Golden Hour**, ice blue in **Arctic**, then split into cool shadows and warm highlights in **Cinema 35**. You can do it all while the game keeps running.
 
 Here’s every setting in Quick Menu order, available on both TV and GamePad.
 
@@ -101,6 +105,9 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 | **Silver Gelatin** | High-contrast monochrome. Compare it with Silver Screen on clouds and stonework. |
 | **Cinematic Teal & Orange** | Cool shadows and warm highlights pull in opposite directions. Try a sunset over water. |
 | **Velvia** | Strong saturation and punchy contrast bring out foliage and blue skies. |
+| **Cinematic Detail** | Rec.709-weighted TV colour separation and a gentle S-curve; native GamePad luma retained. |
+| **Cinematic Matrix** | The Cinematic colour matrix with the stock tone response. |
+| **Cinematic Tone** | Gentle, near-stock S-curve contrast with the stock colour matrix. |
 
 **HDR (SDR)** and **HDR Ultra (SDR)** adjust the brightness curve within SDR. They do not enable HDR output.
 
@@ -108,7 +115,7 @@ Here’s every setting in Quick Menu order, available on both TV and GamePad.
 
 ### Sharpness
 
-**14 ways to see the same scene.** Look past your character at the grain in a wooden door, the rigging on a ship or the lettering on a distant sign. Open **TV + ZL**, select **Sharpness** and tap **← / →** to compare how the Wii U scales those details in real time.
+**20 ways to see the same scene.** Look past your character at the grain in a wooden door, the rigging on a ship or the lettering on a distant sign. Open **TV + ZL**, select **Sharpness** and tap **← / →** to compare how the Wii U scales those details in real time.
 
 > **TV only · Requires 720p → 1080p scaling.** Set the Wii U’s TV output to **1080p**. Custom sharpness profiles apply when the TV scaler receives a 720p picture and scales it to 1080p. A native 1080p signal skips that step, so selecting 1080p alone doesn’t guarantee the filters will engage.
 
@@ -130,6 +137,12 @@ Here’s every setting in Quick Menu order.
 | **Smoothstep Clean** | Combined sharpening preset. |
 | **Smoothstep Detail** | Combined sharpening preset. |
 | **Smoothstep Boost** | Combined sharpening preset. |
+| **Spatial Microcontrast 12%** | Gentle spatial enhancement of fine texture differences. |
+| **Spatial Microcontrast 24%** | Stronger natural-looking texture definition. |
+| **Spatial Fine 24%** | Favors smaller spatial features at fractional sampling phases. |
+| **Spatial Multi-scale 24%** | Combines fine, medium and wide spatial enhancement. |
+| **Spatial Multi-scale 36%** | Stronger multi-scale detail with less wide-radius emphasis. |
+| **Spatial Refined 36%** | Flagship fine-weighted multi-scale detail, with first-moment-aware coefficient quantization to minimize sampling-phase error. |
 
 **Try it in motion.** Leave Colour on **Stock** and slowly pan across a treeline. Start with **High Detail Lanczos** for leaf detail, switch to **Reduced-ringing Lanczos** to check the skyline for halos, then try **Balanced Mitchell**. Pick the one you like best while the camera moves.
 
@@ -139,7 +152,7 @@ Both settings are also available in Aroma under **V Ultra Colour (TV + GamePad)*
 
 **Save your game first.** Applying a resolution restarts the current game. Unsaved progress may be lost. If you’re on the Wii U Menu, Quick Resolution restarts the Menu instead.
 
-1. Open the Aroma plugin configuration menu and select **Quick Resolution v2.1**.
+1. Open the Aroma plugin configuration menu and select **Quick Resolution v2.2 RC1**.
 2. Under **Display Resolution (staged until Apply)**, choose **1080p**, **1080i**, **720p**, **480p** or **480p 4:3**. Selecting a mode alone leaves the current output unchanged.
 3. Select **Apply Resolution & Restart Game**.
 

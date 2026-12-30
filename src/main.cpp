@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1");
+WUPS_PLUGIN_VERSION("v2.2-rc1");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -87,7 +87,7 @@ static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
 
 // All profiles use the validated 8H/6V layout and identical phase offsets.
 static const char* profileName(unsigned profile) {
-    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost"};
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     return names[profile];
 }
 static double cubicWeight(double x,double B,double C) {
@@ -118,13 +118,45 @@ static void combinedWeights(unsigned taps,unsigned p,unsigned profile,double (&w
     }
 }
 static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
-    if(profile>7 || (taps!=6 && taps!=8)) return false;
+    if(profile>18 || (taps!=6 && taps!=8)) return false;
     for(unsigned p=0;p<9;p++) {
         if(!profile) {
             for(unsigned k=0;k<taps/2;k++) out[p][k]=lanczosWord(taps,p,k);
         } else {
             double w[8]{},sum=0; int q[8]{},total=0;
-            if(profile>=5) {
+            if(profile>=8) {
+                 static constexpr double strengths[]={0.12,0.06,0.18,0.24};
+                 const double strength=profile<=11?strengths[profile-8]:(profile==15||profile==17)?0.30:(profile==16||profile==18)?0.36:0.24;
+                // Zero-sum high boost with the same first moment as linear interpolation.
+                // Keep both central coefficients nonnegative for the hardware encoding.
+                const double t=double(p)/16.0;
+                const int center=int(taps/2)-1;
+                for(unsigned j=0;j<taps;j++){
+                    const int k=int(j);
+                    auto linear=[&](int n){return n==center?1-t:n==center+1?t:0.0;};
+                    const double l=linear(k);
+                    const double medium=0.5*(linear(k-2)+linear(k+2));
+                    double outer=medium;
+                    if(profile>=12){
+                        // Central taps cannot be negative. Blend the nearest
+                        // representable outer pair in at fractional phases,
+                        // keeping integer-phase symmetry and first moment.
+                        const double phaseBlend=4*t*(1-t);
+                        const double nearPair=k==center-1?(2-t)/3:k==center+2?(1+t)/3:0.0;
+                        const double fine=medium+phaseBlend*(nearPair-medium);
+                        // 8H has room for a symmetric radius-3 pair; 6V uses
+                        // the outermost pair at fractional phases instead.
+                        const double widePair=k==0?(double(taps-1-center)-t)/double(taps-1):
+                            k==int(taps-1)?(double(center)+t)/double(taps-1):0.0;
+                        const double wide=taps==8?0.5*(linear(k-3)+linear(k+3)):
+                            medium+phaseBlend*(widePair-medium);
+                        outer=profile==12?fine:profile==13?wide:profile==14?0.40*fine+0.35*medium+0.25*wide:profile<=16?0.55*fine+0.35*medium+0.10*wide:0.65*fine+0.30*medium+0.05*wide;
+                    }
+                    const double c=cubicWeight(double(k-center)-t,0,0.5);
+                    w[j]=0.80*c+0.20*l+strength*(l-outer);
+                    sum+=w[j];
+                }
+            } else if(profile>=5) {
                 combinedWeights(taps,p,profile,w);
                 for(unsigned j=0;j<taps;j++) sum+=w[j];
             } else for(unsigned j=0;j<taps;j++) {
@@ -143,6 +175,17 @@ static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
             }
             int residual=4096-total;
             if(p==8) { if(residual%16) return false; q[0]+=residual/2; q[taps-1]+=residual/2; }
+            else if(profile>=8 && p==0) { if(residual%16) return false; q[taps/2-3]+=residual/2; q[taps/2+1]+=residual/2; }
+            else if(profile>=17) {
+                // Quantized DC and first-moment correction on the nearest
+                // representable outer taps. Central quantization is unchanged.
+                const int center=int(taps/2)-1;
+                int moment=0;
+                for(unsigned j=0;j<taps;j++) moment+=(int(j)-center)*q[j];
+                const int right=int(std::round(double(int(p)*256-moment+residual)/24.0))*8;
+                q[center-1]+=residual-right;
+                q[center+2]+=right;
+            }
             else q[0]+=residual;
             for(unsigned k=0;k<taps/2;k++) out[p][k]=(uint32_t(q[2*k])&0x3fff)|((uint32_t(q[2*k+1])&0x3fff)<<16);
         }
@@ -255,7 +298,7 @@ static bool applyScaler(unsigned filter) {
  if(!restoreScaler()) return false;
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
- if(filter>13 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
+ if(filter>24 || !geometryOK() || rd(EN)!=1 || rd(TAP)!=0x303 || rd(HP0)!=0x2D400 || rd(HP1)!=0x2D400 || rd(VP0)!=0x2D400) { filterStatus="Refused: requires stock 720p to 1080p"; return false; }
  if(filter==10) {
  wr(H,1); wr(V,0x01000001u);
  if(rd(H)!=1 || rd(V)!=0x01000001u) { wr(H,0); wr(V,0x01000000u); recoveryFailed=rd(H)!=0||rd(V)!=0x01000000u; return false; }
@@ -273,7 +316,7 @@ static bool applyScaler(unsigned filter) {
  uint32_t now[4][9][4]{}, next[4][9][4]{};
  ok=snapshot(now,next)&&ok;
  for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) if(now[b][p][k]!=target[b][p][b<2&&k==3?2:k]) ok=false;
- if(filter>=6 && ok) {
+ if(filter>=6 && filter<=13 && ok) {
  unsigned bank3=filter==8?2:3;
     uint32_t aux[9][2]{};
     for(unsigned p=0;p<9;p++) {
@@ -321,8 +364,27 @@ static bool applyScaler(unsigned filter) {
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
  return rd(EN)==1;
 }
-constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"}};
-void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) { pendingFilter=value; filterPending=true; } }
+constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"},{14,"Spatial Microcontrast 12%"},{17,"Spatial Microcontrast 24%"},{18,"Spatial Fine 24%"},{20,"Spatial Multi-scale 24%"},{22,"Spatial Multi-scale 36%"},{24,"Spatial Refined 36%"}};
+// Preserve profile IDs and kernel math. Removed experimental strengths
+// migrate to a retained choice rather than invalidating saved profiles.
+static constexpr unsigned visibleFilterIds[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,17,18,20,22,24};
+static unsigned normalizeFilter(unsigned p){
+    switch(p){
+        case 15:return 14;
+        case 16:case 19:return 17;
+        case 21:return 22;
+        case 23:return 24;
+        default:return p<=24?p:0;
+    }
+}
+static unsigned stepFilter(unsigned p,int direction){
+    constexpr unsigned n=sizeof(visibleFilterIds)/sizeof(visibleFilterIds[0]);
+    p=normalizeFilter(p);
+    unsigned i=0;
+    for(;i<n;++i) if(visibleFilterIds[i]==p) break;
+    return visibleFilterIds[(i+n+direction)%n];
+}
+void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 && normalizeFilter(value)==value) { pendingFilter=value; filterPending=true; } }
 
 
  // Independent TV PWL experiment. No scaler register writes.
@@ -330,6 +392,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
  static uint32_t colourStock[2][384]{}, colourCurrent[2][384]{};
  static bool colourActive=false, colourFault=false, colourPending=false;
  static bool colourQueued=false;
+ // ID 35 is reserved for migration of the former OLED Cinema profile.
+ static constexpr unsigned kCinematicDetail=36;
+ static constexpr unsigned kCinematicMatrix=37, kCinematicTone=38;
+ static bool validColour(unsigned p) {return p<=34 || (p>=kCinematicDetail && p<=kCinematicTone);}
  static unsigned pendingColour=0;
  static unsigned desiredColour=0;
  static std::mutex colourLifecycleMutex;
@@ -386,13 +452,17 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    }
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
    // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
-   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23){
-     const double sat=p==18?0.65:p==19?1.15:p==20?1.30:0.18;
+   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23||p==kCinematicDetail||p==kCinematicMatrix){
+     const double sat=(p==kCinematicDetail||p==kCinematicMatrix)?1.10:p==18?0.65:p==19?1.15:p==20?1.30:0.18;
+     static constexpr double rec709Luma[3]={0.2126,0.7152,0.0722};
      // Preserve original GamePad luminance for saturation profiles.
      for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
      for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
        unsigned i=1+4*row+c;
-       double v=sat*(row==c?1.0:0.0)+(1.0-sat)*double(matrixMono[0][1+c])/65536.0;
+       // Rec.709 luma-preserving saturation in the RGB-coded TV path;
+       // keep all legacy matrix profiles on their original coefficients.
+       const double luma=(p==kCinematicDetail||p==kCinematicMatrix)?rec709Luma[c]:double(matrixMono[0][1+c])/65536.0;
+       double v=sat*(row==c?1.0:0.0)+(1.0-sat)*luma;
        int q=int(std::round(v*2048.0))*32;
        matrixCurrent[0][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
      }
@@ -499,13 +569,18 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    colourStatus="Colour: stock reset verified";
    return true;
  }
+ // Near-identity, symmetric contrast swing. Preserve the original tonal
+ // distribution rather than imposing separate compressed tonal zones.
+ static double cinematicDetailCurve(double x){
+   return x+0.12*x*(1.0-x)*(2.0*x-1.0);
+ }
  static bool applyColour(unsigned p) {
+   if(!validColour(p)) return false;
    if(colourFault || (colourActive && !restoreColour())) {
      if(!recoverColourAtForeground()){colourStatus="Colour: reset not stock - retry in foreground";return false;}
    }
    if(!p) return true;
-   if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
-   if(p>34) return false;
+   if(p==15 || (p>=18 && p<=20) || p==kCinematicMatrix) return applyMatrix(p);
    uint32_t check[384]{};
    // Serialized by colourLifecycleMutex; avoid enlarged LUT workspace on game render stacks.
    static uint32_t target[2][384]{};
@@ -554,6 +629,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
        const double t=x+g[2]*x*(1-x)*(2*x-1);
        y=g[0]+(g[1]-g[0])*(t+t*(1-t)*(g[3+c]*(1-t)+g[6+c]*t));
      }
+     if(p==kCinematicDetail||p==kCinematicTone) y=cinematicDetailCurve(x);
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -564,7 +640,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[b][3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
    }
    if((p==16||p==17||p==22||p==23)&&!applyMatrix(p)) return false;
+   // OLED Cinema and Acid Trip keep their original matrix. Cinematic Detail
+   // uses Rec.709 TV luma weights with a modest 1.10x chroma gain.
    if((p==21||p==25)&&!applyMatrix(19)) return false;
+   if(p==kCinematicDetail&&!applyMatrix(kCinematicDetail)) return false;
    if(p>=26 && p<=34) {
      static constexpr unsigned matrixProfile[9]={18,18,19,18,0,19,15,19,20};
      const unsigned m=matrixProfile[p-26];
@@ -582,8 +661,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<384;i++) colourCurrent[b][i]=target[b][i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"}};
- void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(value<=34){pendingColour=value;desiredColour=value;colourPending=true;} }
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"},{kCinematicDetail,"Cinematic Detail"},{kCinematicMatrix,"Cinematic Matrix"},{kCinematicTone,"Cinematic Tone"}};
+ void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(validColour(value)){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 constexpr uint32_t k480p43 = 0x100u; // Menu only, never passed to AVM.
@@ -687,11 +766,11 @@ static uint32_t savedProfiles=0xffffffffu;
 static void loadProfiles(){
     uint32_t value=0;
     if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
-       (value>>8)<=13 && (value&255u)<=35){
+       (value>>8)<=24 && (validColour(value&255u) || (value&255u)==35u)){
         // Earlier cinematic builds stored OLED Cinema at 35, identical to profile 21.
         const unsigned savedColour=value&255u;
         desiredColour=pendingColour=(savedColour==35u ? 21u : savedColour);
-        desiredFilter=pendingFilter=value>>8;
+        desiredFilter=pendingFilter=normalizeFilter(value>>8);
         savedProfiles=value;
     }
 }
@@ -712,9 +791,9 @@ static bool compactOverlay(){
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
 }
 static void overlayText(unsigned row,char* out,size_t n){
-    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia"};
-    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost"};
-    const char* name=row==0?cn[desiredColour]:fn[desiredFilter];
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
+    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
+    const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
@@ -855,7 +934,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC1"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -944,10 +1023,12 @@ DEINITIALIZE_PLUGIN()
        foregroundOwned=true;
        colourChecks=0;
        if(overlayRow==0){
-         unsigned next=(desiredColour+35+direction)%35;
+         const unsigned index=desiredColour>=kCinematicDetail?desiredColour-1:desiredColour;
+         const unsigned nextIndex=(index+38+direction)%38;
+         const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else{
-         unsigned next=(desiredFilter+14+direction)%14;
+         unsigned next=stepFilter(desiredFilter,direction);
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }
        refreshOverlay();
