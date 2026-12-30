@@ -8,15 +8,35 @@ https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
 ### New in v2.2 RC1
 
-Six Spatial Microcontrast profiles and three Cinematic colour profiles bring finer texture contrast and colour separation to the existing native hardware pipeline. **Spatial Refined 36%** is the flagship: a fine-weighted multi-scale kernel designed to improve perceived clarity while preserving flat-field brightness. The release candidate contains 38 colour and 20 sharpness settings (760 combinations including Stock).
+**Richer colour. Clearer textures. Wii U hardware unleashed.**
 
-The game keeps its own rendering resolution and shaders. Quick Resolution changes how the Wii U displays the finished frame.
+Quick Resolution now addresses both colour separation and the soft appearance of scaled Wii U output, using the console's native display hardware.
+
+- **Spatial Microcontrast** — six new sharpness profiles enhance small differences between neighbouring pixels, revealing existing texture detail across shadows, midtones and highlights.
+- **Multi-scale spatial enhancement** — combines fine and broader spatial responses to bring out surface definition in grass, rocks, buildings, distant terrain, icons and lettering.
+- **Spatial Refined 36%** — the flagship profile, refined through real Wii U testing to emphasize fine texture detail rather than broad edge sharpening. Its normalized kernel preserves flat-field brightness and minimizes sampling-phase error.
+- **Three Cinematic colour profiles** — Cinematic Detail combines improved colour separation with a gentle contrast curve; Cinematic Matrix and Cinematic Tone let you use each component independently.
+- **38 colour settings × 20 sharpness settings = 760 combinations**, including Stock. All previous colour and sharpness profiles are retained.
+
+### Recommended: Spatial Refined 36%
+
+1. Set TV output to **1080p** and open a game that uses 720p → 1080p scaling.
+2. Press **TV + ZL** and select **Sharpness**.
+3. Compare **Stock** with **Spatial Refined 36%** in the same scene.
+4. Try **Spatial Microcontrast 24%** for a gentler alternative, or **Spatial Multi-scale 36%** for a different balance of fine and broader detail.
+5. Choose your preferred Colour profile independently.
+
+Look at the texture *inside* surfaces, not just their outlines. In real-hardware testing with Breath of the Wild, the refined profile made small surface features, distant ridges and interface icons appear more clearly defined, without the overly sharpened appearance of the wider experimental kernel.
+
+The game keeps its own rendering resolution, texture assets, LOD and shaders. Quick Resolution changes how the Wii U displays the finished frame. Colour changes are available on both screens; spatial enhancement applies wherever the supported TV scaling path is active, not just in Breath of the Wild.
+
+**No additional image-processing shader passes or draw calls.** The display controller performs the enhancement.
 
 Press **TV + ZL** on the GamePad and use **← / →** to see the picture change as you play. Press **↑ / ↓** to switch between the two controls.
 
 ### TV · Bring back the colour and bring out the texture
 
-If the picture looks washed out, start with **Vivid Natural**. Look at the greens in a sunlit field or the warm tones in a wooden deck. Then leave Colour where it is and switch **Sharpen Live** from **Stock** to **High Detail Lanczos**. Look again at the blades of grass, the wood grain and the rigging against the sky.
+If the picture looks washed out, start with **Vivid Natural**. Look at the greens in a sunlit field or the warm tones in a wooden deck. Then leave Colour where it is and switch **Sharpen Live** from **Stock** to **Spatial Refined 36%**. Look again at the blades of grass, the wood grain and the rigging against the sky. Compare with **High Detail Lanczos** to see the difference between conventional interpolation and spatial microcontrast.
 
 ### GamePad · Richer colour and clearer detail
 
@@ -51,7 +71,7 @@ Quick Resolution writes these settings directly to the display controller. Once 
 | D-pad ← / → | Apply the previous or next profile |
 | B | Close the menu |
 
-**Try it first.** Leave Colour on **Stock** and switch Sharpness from **Stock** to **High Detail Lanczos**. Look at distant textures or fine lettering. Then try **Vivid Natural** for colour. Set either row back to **Stock** to restore its original look.
+**Try it first.** Leave Colour on **Stock** and switch Sharpness from **Stock** to **Spatial Refined 36%** or **High Detail Lanczos**. Look at distant textures or fine lettering. Then try **Vivid Natural** or **Cinematic Detail** for colour. Set either row back to **Stock** to restore its original look.
 
 ## Picture settings
 
@@ -142,7 +162,7 @@ Here’s every setting in Quick Menu order.
 | **Spatial Fine 24%** | Favors smaller spatial features at fractional sampling phases. |
 | **Spatial Multi-scale 24%** | Combines fine, medium and wide spatial enhancement. |
 | **Spatial Multi-scale 36%** | Stronger multi-scale detail with less wide-radius emphasis. |
-| **Spatial Refined 36%** | Flagship fine-weighted multi-scale detail, with first-moment-aware coefficient quantization to minimize sampling-phase error. |
+| **Spatial Refined 36%** | Recommended flagship: fine-weighted multi-scale microcontrast for natural-looking texture definition, with first-moment-aware coefficient quantization to minimize sampling-phase error. |
 
 **Try it in motion.** Leave Colour on **Stock** and slowly pan across a treeline. Start with **High Detail Lanczos** for leaf detail, switch to **Reduced-ringing Lanczos** to check the skyline for halos, then try **Balanced Mitchell**. Pick the one you like best while the camera moves.
 
