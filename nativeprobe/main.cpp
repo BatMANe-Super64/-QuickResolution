@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.35 — native world-marker class census.
+// Super64 Sheikah Slate U v0.1.36 — preserve verified marker cache through menus.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.35");
+WUPS_PLUGIN_VERSION("0.1.36");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -430,7 +430,7 @@ struct Row {
 static Row rows[maxRows]{}, current{};
 static Surface lastTarget{};
 // Persistent move, not duplicate: the TV thread owns this state for one native pass.
-struct MarkerCache {uintptr_t map,placeholder,cut,root,child,info;};
+struct MarkerCache {uintptr_t map,placeholder,cut,root,child,info,screen,manager;bool retained;};
 // Experimental: secondary native navigation roots discovered in real map draws.
 // No inactive pane is made visible and no game-data record is manufactured.
 static constexpr unsigned navigationRootLimit=12;
@@ -497,13 +497,14 @@ struct IconPickFrame {
 static constexpr float slateAspectX=(740.0f/460.0f)/(854.0f/480.0f);
 struct MarkerFrame {
     uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
+    uintptr_t screen,manager;
     Surface target;
     uintptr_t proTvImage,proMapRoot;bool proMapScope;
     MarkerGpuState gpu;
     unsigned sequence;uintptr_t geoFocus;bool terrainBG,terrainTile;
     float rebase[3];unsigned corrected,alreadyLocal,rejected;
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
-    bool terrainScope,aspectProjection;
+    bool terrainScope,aspectProjection,menuCacheHold;
     IconPickFrame pick;
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
@@ -1553,6 +1554,21 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
     if(!tid||!markerTrial.load()||markerOwner.load())return false;
     markerFrame={};markerFrame.target=target;markerFrame.sequence=++markerFrameIndex;
     const auto ui=inspectUI();
+    markerFrame.screen=ui.screen;markerFrame.manager=ui.mapManager;
+    // A normal map/inventory transition can hide the layout for a frame.
+    // Hold only a previously validated cache, and never across a conflicting
+    // map/manager/screen identity or an explicit loading transition.
+    const auto menuButton=retainedMenuButton.load();
+    const auto menuTick=menuCopyTick.load(),now=uint32_t(OSGetTime());
+    const bool menu=(ui.modeOK&&ui.mapMode==1)||menuButton==VPAD_BUTTON_MINUS||
+        menuButton==VPAD_BUTTON_PLUS||inventoryReceiver.load()||
+        (menuTick&&now-menuTick<=uint32_t(OSMillisecondsToTicks(150)));
+    const auto& c=markerCache;
+    const bool noConflict=(!ui.screen||ui.screen==c.screen)&&(!ui.mapManager||ui.mapManager==c.manager)&&
+        (!ui.map.ptr||ui.map.ptr==c.map)&&(!ui.icon.ptr||ui.icon.ptr==c.placeholder);
+    markerFrame.menuCacheHold=c.root&&c.screen&&c.manager&&menu&&noConflict&&
+        !preGameMirror.load()&&!loadingMirrorState.load();
+    if(markerFrame.menuCacheHold)markerCache.retained=true;
     markerFrame.eligible=ui.modeOK&&(ui.mapMode==0||(ui.proGameplay&&proQueryActive.load()))&&ui.map.nameOK&&ui.icon.nameOK;
     if(markerFrame.eligible&&sensorPixelHookReady.load(std::memory_order_relaxed)){
         const auto tick=sensorLiveTick.load(),now=uint32_t(OSGetTime());
@@ -1591,11 +1607,15 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
             markerFrame.proMapRoot=cached.root;
             markerFrame.proTvImage=target.image;
         }else slateProMapRootCache={};
-        if(markerCache.map!=ui.map.ptr||markerCache.placeholder!=ui.icon.ptr)markerCache={};
+        if(markerCache.map!=ui.map.ptr||markerCache.placeholder!=ui.icon.ptr||
+           markerCache.screen!=ui.screen||markerCache.manager!=ui.mapManager)markerCache={};
         const auto& src=sourceDesc.surface; // caller holds capture lock; descriptor is from completed prior TV drawing
         if(src.width==192&&src.height==192&&unsigned(src.format)==0x19)
             markerFrame.sourceImage=reinterpret_cast<uintptr_t>(src.image);
-    } else {markerCache={};slateProMapRootCache={};}
+    } else {
+        if(!markerFrame.menuCacheHold)markerCache={};
+        slateProMapRootCache={};
+    }
     markerOwner.store(tid);
     prepareStampSample(ui);
     beginMapSnapFrame(ui);
@@ -2943,11 +2963,12 @@ static void finishMarkerFrame() {
     if(f.alreadyLocal)markerLocal.fetch_add(f.alreadyLocal,std::memory_order_relaxed);
     if(f.rejected)markerReject.fetch_add(f.rejected,std::memory_order_relaxed);
     if(f.eligible&&f.rootSeen&&f.childSeen&&f.cut1&&f.sawPlaceholder&&!f.moved)
-        markerCache={f.map,f.placeholder,f.cut1,f.rootSeen,f.childSeen,f.info};
+        markerCache={f.map,f.placeholder,f.cut1,f.rootSeen,f.childSeen,f.info,f.screen,f.manager,false};
+    if(f.moved&&f.suppressed&&!f.targetChanged)markerCache.retained=false;
     if(f.moved&&(!f.suppressed||f.targetChanged)) {
         ++markerFaults;markerTrial=false;markerDone=true; // preserve stock markers after a fault
     }
-    if(f.eligible&&!f.rootSeen)markerCache={};
+    if(f.eligible&&!f.rootSeen&&!f.menuCacheHold)markerCache={};
     // A relocated root must have had its original invocation suppressed.
     // Disable only the experimental secondary path on a mismatch.
     if(f.navigationMovedCount!=f.navigationSuppressed)navigationMoveFault=true;
@@ -3560,6 +3581,8 @@ static void* takeMarkerMove(const MarkerVisit& v) {
     const auto ui=inspectUI();
     if(!ui.modeOK||ui.mapMode!=0||ui.map.ptr!=f.map||ui.icon.ptr!=f.placeholder||
        c.map!=f.map||c.placeholder!=f.placeholder||!c.root||!c.child||!c.cut||
+       !c.screen||!c.manager||c.screen!=ui.screen||c.manager!=ui.mapManager||
+       (c.retained&&(readPtr(ui.icon.ptr+0x0c)!=c.cut||readPtr(c.root+0x0c)!=c.cut||readPtr(c.child+0x0c)!=c.root))||
        c.info!=v.info||!dataPtr(v.info)||!mapped(v.info)||
        !named(f.cut0,"N_Cut_00")||!named(c.cut,"N_Cut_01")||
        !named(c.root,"N_MapIcon_00")||!named(c.child,"Pa_MapIcon_00")||
