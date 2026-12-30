@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.16-exp");
+WUPS_PLUGIN_VERSION("v2.1.17-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -803,6 +803,7 @@ static uint32_t grassOwned=0;
 static bool grassFault=false;
 static int grassVersion=-1;
 static const char* grassStatus="Not tested";
+static char grassDiagnostic[96]{};
 static bool grassAddressWritable(){
     if(!isBotwTitle() || !OSIsAddressValid(kGrassAddr) ||
         OSQueryVirtAddr(kGrassAddr)!=OS_MAP_MEMORY_READ_WRITE) return false;
@@ -810,6 +811,20 @@ static bool grassAddressWritable(){
     OSGetDataPhysAddrRange(&base,&size);
     const uint32_t phys=OSEffectiveToPhysical(kGrassAddr);
     return phys!=0 && size>=4 && phys>=base && phys-base<=size-4;
+}
+// Diagnostic only. No access if the address is not validated/mapped.
+static void reportGrassGuard(){
+    const bool valid=OSIsAddressValid(kGrassAddr);
+    const unsigned query=unsigned(OSQueryVirtAddr(kGrassAddr));
+    uint32_t base=0,size=0;
+    OSGetDataPhysAddrRange(&base,&size);
+    const uint32_t phys=valid?OSEffectiveToPhysical(kGrassAddr):0;
+    const bool data=phys!=0 && size>=4 && phys>=base && phys-base<=size-4;
+    if(valid && phys!=0){
+        const uint32_t word=rd(kGrassAddr);
+        std::snprintf(grassDiagnostic,sizeof(grassDiagnostic),"Refused V%u Q%u P%u W%08X",unsigned(valid),query,unsigned(data),unsigned(word));
+    }else std::snprintf(grassDiagnostic,sizeof(grassDiagnostic),"Refused V%u Q%u P%u W--------",unsigned(valid),query,unsigned(data));
+    grassStatus=grassDiagnostic;
 }
 static bool verifyGrassVersion(){
     if(grassVersion>=0) return grassVersion==208;
@@ -838,7 +853,7 @@ static void applyGrass(unsigned mode){
     if(grassOwned==target && grassAddressWritable() && rd(kGrassAddr)==target) return;
     if(grassOwned && !restoreGrass()) return;
     if(!verifyGrassVersion()){grassStatus="Refused: v208 update not verified";return;}
-    if(!grassAddressWritable()){grassStatus="Refused: address not writable title data";return;}
+    if(!grassAddressWritable()){reportGrassGuard();return;}
     if(rd(kGrassAddr)!=kGrassStock){grassStatus="Refused: stock value mismatch";return;}
     wr(kGrassAddr,target);
     DCFlushRange(reinterpret_cast<void*>(kGrassAddr),4);
@@ -1032,7 +1047,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.16 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.17 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
