@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.11-exp");
+WUPS_PLUGIN_VERSION("v2.1.12-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -946,7 +946,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.11 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.12 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1147,7 +1147,7 @@ DECL_FUNCTION(void, GX2SetPixelTexture, const GX2Texture* texture, uint32_t unit
         textureViews.fetch_add(1,std::memory_order_relaxed);
         const uint32_t first=texture->viewFirstMip;
         const uint32_t count=texture->viewNumMips;
-        const uint32_t available=texture->surface.numLevels;
+        const uint32_t available=texture->surface.mipLevels;
         if(first>0) textureShiftedViews.fetch_add(1,std::memory_order_relaxed);
         if(count>1 && first<available && available-first>1)
             textureMultiMipViews.fetch_add(1,std::memory_order_relaxed);
