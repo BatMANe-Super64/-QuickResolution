@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.40 — native glowing pin edge trial.
+// Super64 Sheikah Slate U v0.1.41 — project native bounded pins to panel edges.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.40");
+WUPS_PLUGIN_VERSION("0.1.41");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -3609,10 +3609,16 @@ static bool clampLivePinModel(float (&model)[12]){
         x=anchor[3]+f.rebase[0];y=anchor[7]+f.rebase[1];
     }else if(strncmp(leaf,"P_PinIcon_",10))return false;
     if(!std::isfinite(x)||!std::isfinite(y)||std::fabs(x)>100000.0f||std::fabs(y)>100000.0f)return false;
-    // Keep an eight-logical-pixel inset for the native pin artwork.
-    const float bx=88.0f/(f.aspectProjection?slateAspectX:1.0f),by=88.0f;
+    // The game already bounds distant pins to its small minimap ring.
+    // Hardware image places that ring around 70-80 logical units. Trial:
+    // treat the outer ring as directional, then intersect the panel rectangle.
+    // Equal 28-pixel physical insets on all edges of the 854x480 display.
+    const float bx=(96.0f-28.0f*192.0f/854.0f)/(f.aspectProjection?slateAspectX:1.0f);
+    const float by=96.0f-28.0f*192.0f/480.0f;
     const float ratio=std::max(std::fabs(x)/bx,std::fabs(y)/by);
-    if(ratio<=1.0f)return false;
+    constexpr float stockRingTrial=66.0f;
+    if(ratio<=1.0f&&x*x+y*y<stockRingTrial*stockRingTrial)return false;
+    if(ratio<=0.0f)return false;
     model[3]+=x/ratio-x;
     model[7]+=y/ratio-y;
     return true;
