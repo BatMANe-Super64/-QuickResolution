@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.33 — stamp picture draw-state probe.
+// Super64 Sheikah Slate U v0.1.34 — multi-stamp picture draw-state probe.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.33");
+WUPS_PLUGIN_VERSION("0.1.34");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -452,10 +452,14 @@ struct StampDrawDetail {
     unsigned hd,drawW,drawH;
     float x,y,projX,projY,pixelAlpha;
 };
+static constexpr unsigned stampDetailLimit=16;
+// Working storage is touched only during the two sampled frames.
+static StampDrawDetail stampWorkingDetails[stampDetailLimit]{};
 struct StampProbeResult {
     std::atomic<unsigned> groups{0},leaves{0},visible{0},calls{0},relocated{0},limited{0};
     // Published only when the associated sample advances its atomic phase.
-    StampDrawDetail detail{};
+    unsigned detailCount=0;
+    StampDrawDetail details[stampDetailLimit]{};
 };
 static StampProbeResult stampProbeResults[2];
 static unsigned stampProbeStablePhase=StampIdle;
@@ -499,8 +503,8 @@ struct MarkerFrame {
     IconPickFrame pick;
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
-    uintptr_t stampCut,stampDetailOwner;
-    StampDrawDetail stampDetail;
+    uintptr_t stampCut;
+    unsigned stampDetailCount,stampDetailIndex;
     NavigationRoot navigationSeen[navigationRootLimit],navigationMoved[navigationRootLimit];
 };
 static MarkerCache markerCache{};
@@ -2784,7 +2788,7 @@ static void prepareStampSample(const UI& ui) {
 }
 struct StampDrawScope {
     bool active=false;
-    uintptr_t previous=0;
+    unsigned previous=0;
     explicit StampDrawScope(void* p) {
         const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
         if(phase!=StampWaitFull&&phase!=StampWaitLive)return;
@@ -2801,28 +2805,29 @@ struct StampDrawScope {
             if(parent!=f.stampCut)continue;
             ++f.stampDrawCalls;
             if(f.relocating)++f.stampRelocatedCalls;
-            // Detail for exactly the first matched callback, not a mixture of
-            // shader state from multiple reused marker templates.
-            if(f.stampDrawCalls==1){
-                auto& d=f.stampDetail;
+            // Each native invocation gets its own row, including repeated
+            // use of the same template by several player-placed stamps.
+            previous=f.stampDetailIndex;f.stampDetailIndex=0;active=true;
+            if(f.stampDetailCount<stampDetailLimit){
+                auto& d=stampWorkingDetails[f.stampDetailCount];d={};
+                f.stampDetailIndex=++f.stampDetailCount;
                 memcpy(d.leaf,name,sizeof d.leaf);
                 copyPaneName(d.parent,readPtr(pane+0x0c));
                 uint32_t attrs=0;
                 if(readWord(pane+0x44,attrs))d.alpha=(attrs>>8)&255u;
-                previous=f.stampDetailOwner;f.stampDetailOwner=pane;active=true;
             }
             return;
         }
     }
-    ~StampDrawScope(){if(active)markerFrame.stampDetailOwner=previous;}
+    ~StampDrawScope(){if(active)markerFrame.stampDetailIndex=previous;}
 };
 static StampDrawDetail* stampDrawDetail(){
     const unsigned phase=stampProbePhase.load(std::memory_order_relaxed);
     if(phase!=StampWaitFull&&phase!=StampWaitLive)return nullptr;
     const auto owner=markerOwner.load(std::memory_order_relaxed);
     if(!owner||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||
-       !markerFrame.stampDetailOwner)return nullptr;
-    return &markerFrame.stampDetail;
+       !markerFrame.stampDetailIndex||markerFrame.stampDetailIndex>stampDetailLimit)return nullptr;
+    return &stampWorkingDetails[markerFrame.stampDetailIndex-1];
 }
 struct StampTreeCounts {unsigned groups,leaves,visible,visited;bool limited;};
 static void inspectStampTree(uintptr_t pane,bool parentVisible,unsigned depth,StampTreeCounts& result) {
@@ -2855,7 +2860,8 @@ static void finishStampSample() {
     auto& r=stampProbeResults[phase==StampWaitFull?0:1];
     r.groups=counts.groups;r.leaves=counts.leaves;r.visible=counts.visible;
     r.calls=f.stampDrawCalls;r.relocated=f.stampRelocatedCalls;r.limited=counts.limited?1u:0u;
-    r.detail=f.stampDetail;
+    r.detailCount=f.stampDetailCount;
+    for(unsigned i=0;i<r.detailCount;++i)r.details[i]=stampWorkingDetails[i];
     stampProbeStablePhase=StampIdle;
     stampProbePhase.store(phase==StampWaitFull?StampWaitLive:StampComplete);
 }
@@ -6644,24 +6650,25 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             snprintf(row,sizeof row,"%s: groups %u / leaves %u / visible %u%s",
                 i?"Live":"Full",r.groups.load(),r.leaves.load(),r.visible.load(),
                 r.limited.load()?" (limit)":"");
-            snprintf(row2,sizeof row2,"%s: stamp calls %u / moved %u",
-                i?"Live":"Full",r.calls.load(),r.relocated.load());
+            snprintf(row2,sizeof row2,"%s: calls %u / moved %u / detailed %u",
+                i?"Live":"Full",r.calls.load(),r.relocated.load(),r.detailCount);
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             root.add(WUPSConfigItemStub::Create(std::string(row2)));
-            const auto& d=r.detail;
-            if(d.leaf[0]){
-                char name[90]{},model[90]{},draw[90]{},color[90]{};
-                snprintf(name,sizeof name,"%s: %s / %s",i?"Live":"Full",d.leaf,d.parent);
-                snprintf(model,sizeof model,"%s: XY %.1f %.1f (M%u) / P %.4f %.4f (%u)",
-                    i?"Live":"Full",double(d.x),double(d.y),d.modelSeen,double(d.projX),double(d.projY),d.projectionSeen);
-                snprintf(color,sizeof color,"%s: alpha %u / shader %.2f (%u) / tex %ux%u (%u)",
-                    i?"Live":"Full",d.alpha,double(d.pixelAlpha),d.pixelSeen,d.texW,d.texH,d.textureBinds);
-                snprintf(draw,sizeof draw,"%s: draws %u / lists %u / target %ux%u HD%u",
-                    i?"Live":"Full",d.draws,d.lists,d.drawW,d.drawH,d.hd);
+            for(unsigned j=0;j<r.detailCount&&j<stampDetailLimit;++j){
+                const auto& d=r.details[j];
+                char name[90]{},model[90]{},state[100]{},target[90]{};
+                const char* mode=i?"L":"F";
+                snprintf(name,sizeof name,"%s%u: %s / %s",mode,j+1,d.leaf,d.parent);
+                snprintf(model,sizeof model,"%s%u: XY %.1f %.1f M%u / P %.4f %.4f (%u)",
+                    mode,j+1,double(d.x),double(d.y),d.modelSeen,double(d.projX),double(d.projY),d.projectionSeen);
+                snprintf(state,sizeof state,"%s%u: A%u / shader %.2f (%u) / tex %ux%u (%u)",
+                    mode,j+1,d.alpha,double(d.pixelAlpha),d.pixelSeen,d.texW,d.texH,d.textureBinds);
+                snprintf(target,sizeof target,"%s%u: draws %u lists %u / target %ux%u HD%u",
+                    mode,j+1,d.draws,d.lists,d.drawW,d.drawH,d.hd);
                 root.add(WUPSConfigItemStub::Create(std::string(name)));
                 root.add(WUPSConfigItemStub::Create(std::string(model)));
-                root.add(WUPSConfigItemStub::Create(std::string(color)));
-                root.add(WUPSConfigItemStub::Create(std::string(draw)));
+                root.add(WUPSConfigItemStub::Create(std::string(state)));
+                root.add(WUPSConfigItemStub::Create(std::string(target)));
             }
         }
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
