@@ -25,7 +25,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.1-exp");
+WUPS_PLUGIN_VERSION("v2.1.2-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -502,16 +502,22 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=13) {
    colourStatus="Colour: stock reset verified";
    return true;
  }
- // Neutral three-region tone mapping. Expand shadow, midtone and highlight
- // separation with compensating compression between zones. Black/white
- // remain anchored; use the same curve for every RGB channel and output.
+ // Preserve Cinematic Detail's shadow/lower-mid response and chroma matrix.
+ // Smoothly blend upper midtones into Deep Tone's exact highlight curve,
+ // avoiding the original bright highlight lift and preserving black/white.
  static double cinematicDetailCurve(double x){
    static constexpr double in[]={0.0,0.03125,0.125,0.25,0.375,0.625,0.75,0.875,0.96875,1.0};
    static constexpr double out[]={0.0,0.027,0.144,0.239,0.355,0.655,0.755,0.865,0.975,1.0};
    for(unsigned i=1;i<sizeof(in)/sizeof(in[0]);++i){
      if(x<=in[i]){
        const double t=(x-in[i-1])/(in[i]-in[i-1]);
-       return out[i-1]+t*(out[i]-out[i-1]);
+       const double cinematic=out[i-1]+t*(out[i]-out[i-1]);
+       if(x<=0.45) return cinematic;
+       const double deep=std::pow(x,1.15);
+       if(x>=0.75) return deep;
+       const double u=(x-0.45)/0.30;
+       const double blend=u*u*(3.0-2.0*u);
+       return cinematic+(deep-cinematic)*blend;
      }
    }
    return 1.0;
@@ -874,7 +880,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.1 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.2 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
