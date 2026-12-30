@@ -16,6 +16,10 @@
 #include <proc_ui/procui.h>
 
 #include <cmath>
+#include <atomic>
+#include <gx2/sampler.h>
+#include <gx2/shaders.h>
+#include <gx2/displaylist.h>
 #include <mutex>
 #include <coreinit/time.h>
 #include <cstdint>
@@ -25,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.6-exp");
+WUPS_PLUGIN_VERSION("v2.1.7-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -733,10 +737,29 @@ static void saveProfiles(){
     if(WUPSStorageAPI_StoreU32(nullptr,"displayProfiles",value)==WUPS_STORAGE_ERROR_SUCCESS &&
        WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS) savedProfiles=value;
 }
+// Per-title opt-in sampler experiment. Never persist an experimental bias.
+static bool textureSupported=false;
+static unsigned textureMode=0;
+static std::atomic<uint32_t> textureBiasSteps{0};
+static bool isBotwTitle(){
+    const uint64_t id=OSGetTitleID();
+    return id==0x00050000101C9300ULL || id==0x00050000101C9400ULL || id==0x00050000101C9500ULL;
+}
+static void updateTextureBias(){
+    textureBiasSteps.store(textureSupported && foregroundOwned && !exitRequested &&
+        !colourMenuOpen && !gApplyOnMenuClose ? textureMode*32u:0u,std::memory_order_relaxed);
+}
+static constexpr WUPSConfigItemMultipleValues::ValuePair textureOptions[]={
+    {0,"Stock"},{1,"HD Detail (-0.5)"},{2,"Ultra HD Detail (-1.0)"},{3,"Extreme Detail (-1.5)"}};
+static void OnTextureChanged(ConfigItemMultipleValues*,uint32_t value){
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    if(textureSupported && value<=3) textureMode=value;
+}
+static unsigned overlayRows(){return textureSupported?3u:2u;}
 static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
-static NotificationModuleHandle overlayHandles[2]{};
+static NotificationModuleHandle overlayHandles[3]{};
 static int overlayRequest=0;
 static bool overlayChordHeld=false;
 static bool compactOverlay(){
@@ -746,13 +769,14 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast"};
-    const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
-    std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
+    static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)"};
+    const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:row==1?fn[desiredFilter]:tn[textureMode];
+    std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":row==1?"Sharpness":"Texture Detail",name);
 }
 static void closeOverlay(){
     overlayOpen=false; overlayRequest=0;
     float delay=0;
-    for(int i=1;i>=0;--i) if(overlayHandles[i]){
+    for(int i=2;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
         overlayHandles[i]=0; delay+=0.04f;
     }
@@ -762,7 +786,7 @@ static void refreshOverlay(){
     if(compactOverlay()){
         overlayText(overlayRow,line,sizeof(line));
         if(overlayHandles[0]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[0],line);
-    }else for(unsigned i=0;i<2;i++){
+    }else for(unsigned i=0;i<overlayRows();i++){
         overlayText(i,line,sizeof(line));
         if(overlayHandles[i]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[i],line);
     }
@@ -772,7 +796,7 @@ static void toggleOverlay(){
     if(overlayOpen){closeOverlay();return;}
     overlayRow=0;overlayHeld=0;
     char line[128]{};
-    for(int i=compactOverlay()?0:1;i>=0;--i){
+    for(int i=compactOverlay()?0:int(overlayRows())-1;i>=0;--i){
         overlayText(i,line,sizeof(line));
         if(NotificationModule_AddDynamicNotification(line,&overlayHandles[i])!=NOTIFICATION_MODULE_RESULT_SUCCESS){closeOverlay();return;}
     }
@@ -784,6 +808,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
     colourMenuOpen=true;
+    updateTextureBias();
     WUPSConfigCategory root(rootHandle);
     try
     {
@@ -792,6 +817,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create(colourStatus));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
+        if(textureSupported) root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("texture"),"Texture Detail (BOTW experimental)",0,textureMode,std::span<const WUPSConfigItemMultipleValues::ValuePair>(textureOptions),OnTextureChanged));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
             std::optional<const std::string>("resolution"),
@@ -811,6 +837,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     catch (...)
     {
         colourMenuOpen=false;
+        updateTextureBias();
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
@@ -832,6 +859,7 @@ void ConfigMenuClosedCallback()
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
+        updateTextureBias();
         return;
     }
     colourQueued=false; colourPending=false;
@@ -844,12 +872,14 @@ void ConfigMenuClosedCallback()
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
         filterStatus="Resolution blocked: unsafe scaler state - reboot";
+        updateTextureBias();
         return;
     }
     pendingFilter=desiredFilter;
 
     // One-shot: never repeat the launch on a subsequent menu close.
     exitRequested=true;
+    updateTextureBias();
     gApplyOnMenuClose = false;
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
@@ -887,7 +917,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.6 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.7 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -897,6 +927,9 @@ ON_APPLICATION_START()
 {
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
+    textureBiasSteps.store(0,std::memory_order_relaxed);
+    textureSupported=isBotwTitle();
+    textureMode=0;
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
     if(colourActive) colourFault=true;
@@ -913,6 +946,8 @@ ON_ACQUIRED_FOREGROUND()
     armColourChecks();
     foregroundOwned=true;
     exitRequested=false;
+    textureSupported=isBotwTitle();
+    updateTextureBias();
     if(colourFault || colourActive) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
@@ -921,7 +956,9 @@ ON_ACQUIRED_FOREGROUND()
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     std::unique_lock<std::mutex> lock(colourLifecycleMutex);
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     closeOverlay();
     incomingDisplayPending=false;
     colourChecks=0;
@@ -935,7 +972,9 @@ ON_APPLICATION_REQUESTS_EXIT()
 }
 ON_RELEASE_FOREGROUND()
 {
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     closeOverlay();
     colourChecks=0;
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
@@ -947,7 +986,9 @@ ON_RELEASE_FOREGROUND()
 }
 ON_APPLICATION_ENDS()
 {
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     closeOverlay();
     incomingDisplayPending=false;
     colourChecks=0;
@@ -960,6 +1001,7 @@ ON_APPLICATION_ENDS()
 }
 DEINITIALIZE_PLUGIN()
 {
+    textureBiasSteps.store(0,std::memory_order_relaxed);
     saveProfiles();
     closeOverlay();
     if(overlayReady) NotificationModule_DeInitLibrary();
@@ -980,9 +1022,12 @@ DEINITIALIZE_PLUGIN()
          const unsigned nextIndex=(index+38+direction)%38;
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
-       }else{
+       }else if(overlayRow==1){
          unsigned next=(desiredFilter+15+direction)%15;
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
+       }else if(textureSupported){
+         textureMode=(textureMode+4+direction)%4;
+         updateTextureBias();
        }
        refreshOverlay();
      }
@@ -991,6 +1036,8 @@ DEINITIALIZE_PLUGIN()
       !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
      incomingDisplayPending=false;
      foregroundOwned=true;
+     textureSupported=isBotwTitle();
+     updateTextureBias();
      armColourChecks();
    }
    if(!lock.owns_lock() || !colourChecks || colourMenuOpen || !desiredColour || exitRequested || gApplyOnMenuClose || !foregroundOwned) return;
@@ -1008,6 +1055,34 @@ DEINITIALIZE_PLUGIN()
    applyColour(desiredColour);
  }
  WUPS_MUST_REPLACE(GX2SwapScanBuffers,WUPS_LOADER_LIBRARY_GX2,GX2SwapScanBuffers);
+
+// Latte sampler word 1: minLOD[9:0], maxLOD[19:10], signed fixed-point
+// LOD bias[31:20] (1/64). Modify a local copy, never the game's sampler.
+// Skip display-list recording to avoid baking bias into cached commands.
+DECL_FUNCTION(void, GX2SetPixelSampler, const GX2Sampler* sampler, uint32_t id){
+    const uint32_t steps=textureBiasSteps.load(std::memory_order_relaxed);
+    if(!steps || !sampler || id>=16){
+        real_GX2SetPixelSampler(sampler,id);
+        return;
+    }
+    const uint32_t w0=sampler->regs[0], w1=sampler->regs[1];
+    const uint32_t mip=(w0>>17)&3u, minFilter=(w0>>12)&7u, depthCompare=(w0>>26)&7u;
+    const uint32_t minLod=w1&1023u, maxLod=(w1>>10)&1023u;
+    if((mip!=1u && mip!=2u) || (minFilter!=1u && minFilter!=5u) ||
+        depthCompare!=0 || maxLod<=minLod || maxLod-minLod<64u ||
+        GX2GetDisplayListWriteStatus()){
+        real_GX2SetPixelSampler(sampler,id);
+        return;
+    }
+    int bias=int((w1>>20)&4095u);
+    if(bias&2048) bias-=4096;
+    bias-=int(steps);
+    if(bias< -2048) bias=-2048;
+    GX2Sampler adjusted=*sampler;
+    adjusted.regs[1]=(w1&0x000fffffu)|((uint32_t(bias)&4095u)<<20);
+    real_GX2SetPixelSampler(&adjusted,id);
+}
+WUPS_MUST_REPLACE(GX2SetPixelSampler,WUPS_LOADER_LIBRARY_GX2,GX2SetPixelSampler);
 
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t count, VPADReadError* error){
     const int32_t result=real_VPADRead(chan,buffers,count,error);
@@ -1027,7 +1102,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
         if(wasOpen||overlayOpen){
             if(overlayOpen){
                 if(pressed&VPAD_BUTTON_B)closeOverlay();
-                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
+                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow=(overlayRow+overlayRows()+((pressed&VPAD_BUTTON_UP)?-1:1))%overlayRows();overlayRequest=0;refreshOverlay();}
                 else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
                 else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
             }
