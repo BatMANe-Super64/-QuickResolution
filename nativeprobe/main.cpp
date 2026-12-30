@@ -45,7 +45,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.23");
+WUPS_PLUGIN_VERSION("0.1.24");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -1350,8 +1350,14 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     return true;
 }
 static void clearTouchSamples(VPADStatus* data,uint32_t count) {
+    // Ownership is of a physical touch contact, not of the entire native
+    // controller sample. Preserve untouched samples (including native
+    // validity/release information) for ordinary UI focus acquisition.
     for(uint32_t i=0;i<count;++i) {
-        data[i].tpNormal={};data[i].tpFiltered1={};data[i].tpFiltered2={};
+        auto& p=data[i];
+        if(p.tpNormal.touched)p.tpNormal={};
+        if(p.tpFiltered1.touched)p.tpFiltered1={};
+        if(p.tpFiltered2.touched)p.tpFiltered2={};
     }
 }
 // The existing scan path publishes menu kind. No native pane or inventory
