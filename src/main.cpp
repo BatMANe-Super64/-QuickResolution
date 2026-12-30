@@ -34,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.1.17-exp");
+WUPS_PLUGIN_VERSION("v2.1.18-exp");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -96,7 +96,7 @@ static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
 
 // All profiles use the validated 8H/6V layout and identical phase offsets.
 static const char* profileName(unsigned profile) {
-    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     return names[profile];
 }
 static double cubicWeight(double x,double B,double C) {
@@ -373,8 +373,27 @@ static bool applyScaler(unsigned filter) {
  filterStatus=rd(EN)==1?profileName(filter-1):"Enable failed - reboot";
  return rd(EN)==1;
 }
-constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"},{14,"Spatial Microcontrast"},{15,"Spatial Microcontrast 6%"},{16,"Spatial Microcontrast 18%"},{17,"Spatial Microcontrast 24%"},{18,"Spatial Fine 24%"},{19,"Spatial Wide 24%"},{20,"Spatial Multi-scale 24%"},{21,"Spatial Multi-scale 30%"},{22,"Spatial Multi-scale 36%"},{23,"Spatial Refined 30%"},{24,"Spatial Refined 36%"}};
-void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24) { pendingFilter=value; filterPending=true; } }
+constexpr WUPSConfigItemMultipleValues::ValuePair filterOptions[]={{0,"Stock"},{1,"High Detail Lanczos"},{2,"Balanced Mitchell"},{3,"Crisp Catmull-Rom"},{4,"Reduced-ringing Lanczos"},{5,"Soft B-spline"},{6,"V Precision + Y"},{7,"V Ultra + Y"},{8,"X Catmull-Rom"},{9,"Y Smoothstep"},{10,"Nearest"},{11,"Smoothstep Clean"},{12,"Smoothstep Detail"},{13,"Smoothstep Boost"},{14,"Spatial Microcontrast 12%"},{17,"Spatial Microcontrast 24%"},{18,"Spatial Fine 24%"},{20,"Spatial Multi-scale 24%"},{22,"Spatial Multi-scale 36%"},{24,"Spatial Refined 36%"}};
+// Preserve profile IDs and kernel math. Removed experimental strengths
+// migrate to a retained choice rather than invalidating saved profiles.
+static constexpr unsigned visibleFilterIds[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,17,18,20,22,24};
+static unsigned normalizeFilter(unsigned p){
+    switch(p){
+        case 15:return 14;
+        case 16:case 19:return 17;
+        case 21:return 22;
+        case 23:return 24;
+        default:return p<=24?p:0;
+    }
+}
+static unsigned stepFilter(unsigned p,int direction){
+    constexpr unsigned n=sizeof(visibleFilterIds)/sizeof(visibleFilterIds[0]);
+    p=normalizeFilter(p);
+    unsigned i=0;
+    for(;i<n;++i) if(visibleFilterIds[i]==p) break;
+    return visibleFilterIds[(i+n+direction)%n];
+}
+void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 && normalizeFilter(value)==value) { pendingFilter=value; filterPending=true; } }
 
 
  // Independent TV PWL experiment. No scaler register writes.
@@ -760,7 +779,7 @@ static void loadProfiles(){
         // Earlier cinematic builds stored OLED Cinema at 35, identical to profile 21.
         const unsigned savedColour=value&255u;
         desiredColour=pendingColour=(savedColour==35u ? 21u : savedColour);
-        desiredFilter=pendingFilter=value>>8;
+        desiredFilter=pendingFilter=normalizeFilter(value>>8);
         savedProfiles=value;
     }
 }
@@ -886,7 +905,7 @@ static bool compactOverlay(){
 }
 static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
-    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
+    static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     static const char* const tn[]={"Stock","HD Detail (-0.5)","Ultra HD Detail (-1.0)","Extreme Detail (-1.5)","LOD Test (-3.0)","LOD Test (-5.0)","Force Mip 0 (test)","Engine Grass 900","Engine Grass 700"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:row==1?fn[desiredFilter]:tn[textureMode];
     if(row==2 && textureMode>=7){
@@ -1047,7 +1066,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.17 Experimental"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.1.18 Experimental"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1157,7 +1176,7 @@ DEINITIALIZE_PLUGIN()
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else if(overlayRow==1){
-         unsigned next=(desiredFilter+25+direction)%25;
+         unsigned next=stepFilter(desiredFilter,direction);
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
        }else if(textureSupported){
          resetTextureCounters();
