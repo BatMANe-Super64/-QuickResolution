@@ -35,7 +35,7 @@ jobs:
         id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref_name == 'experiment/full-rgb-native' && 'QuickResolution-FullRGB-Probe8' || format('QuickResolution-Plugin-{0}', (github.ref_name == 'experiment/combined-sharpness' || github.ref_name == 'experiment/hardware-scaler' || github.ref_name == 'experiment/v-ultra-colour') && 'experimental' || 'standard') }}
+          name: ${{ github.ref_name == 'experiment/full-rgb-native' && 'QuickResolution-FullRGB-Probe9' || format('QuickResolution-Plugin-{0}', (github.ref_name == 'experiment/combined-sharpness' || github.ref_name == 'experiment/hardware-scaler' || github.ref_name == 'experiment/v-ultra-colour') && 'experimental' || 'standard') }}
           path: QuickResolution.wps
           if-no-files-found: error
           compression-level: 0

@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rgb-probe8");
+WUPS_PLUGIN_VERSION("v2.2-rgb-probe9");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -674,10 +674,12 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
 // No display-controller, DMCU, or vWii-specific register writes.
 static uint32_t rgbRequested=0, rgbSaved=0;
 static bool rgbArmed=false, rgbOwned=false;
-static uint32_t rgbOwnedFormat=0, rgbOwnedAVI=0;
+static uint32_t rgbOwnedFormat=0, rgbOwnedAVI=0, rgbStatePtr=0;
+static bool rgbActivationAttempted=false;
+static char rgbOutputStatus[128]{};
 static const char* rgbStatus="HDMI range: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair rgbOptions[]={
-    {0,"Stock"},{1,"Inspect TVE (read-only)"},{2,"Full RGB (instruction patch test)"}
+    {0,"Stock"},{1,"Inspect TVE (read-only)"},{2,"Full RGB (HD activation test)"}
 };
 static bool nativeHD(uint32_t res){
     return res==AVM_TV_RESOLUTION_720P || res==AVM_TV_RESOLUTION_1080P || res==AVM_TV_RESOLUTION_1080I;
@@ -686,25 +688,15 @@ static void OnRGBChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(value<=2) rgbRequested=value;
 }
-// One-shot, read-only trace in Aroma storage instead of stdio/devoptab.
-// Persist every checkpoint before the next TVE operation. No RGB preference
-// is persisted; the trace is diagnostics only.
+// RAM-only checkpoints in this probe. Do not rewrite Aroma config for tracing.
 static char rgbTraceBuffer[8192]{};
 static bool rgbTrace(const char* stage,uint32_t a=0,uint32_t b=0,bool reset=false){
     if(reset) rgbTraceBuffer[0]='\0';
-    if(!reset && !rgbTraceBuffer[0]){
-        uint32_t outSize=0;
-        if(WUPSStorageAPI_GetString(nullptr,"rgbProbeTrace",rgbTraceBuffer,sizeof(rgbTraceBuffer),&outSize)!=WUPS_STORAGE_ERROR_SUCCESS)
-            rgbTraceBuffer[0]='\0';
-        rgbTraceBuffer[sizeof(rgbTraceBuffer)-1]='\0';
-    }
-    size_t used=std::strlen(rgbTraceBuffer);
+    const size_t used=std::strlen(rgbTraceBuffer);
     if(used>=sizeof(rgbTraceBuffer)-1) return false;
     const int n=std::snprintf(rgbTraceBuffer+used,sizeof(rgbTraceBuffer)-used,
         "%s  a=%08lX b=%08lX\n",stage,static_cast<unsigned long>(a),static_cast<unsigned long>(b));
-    if(n<0 || static_cast<size_t>(n)>=sizeof(rgbTraceBuffer)-used) return false;
-    if(WUPSStorageAPI_StoreString(nullptr,"rgbProbeTrace",rgbTraceBuffer)!=WUPS_STORAGE_ERROR_SUCCESS) return false;
-    return WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS;
+    return n>=0 && static_cast<size_t>(n)<sizeof(rgbTraceBuffer)-used;
 }
 static bool rgbReadTrace(uint32_t address,uint32_t& value){
     if(!rgbTrace("address validation begin",address)) return false;
@@ -773,7 +765,7 @@ static bool restoreNativeRGB(){
     const bool avi=rgbWriteTrace(rgbOwnedAVI,0x39000018u,0x39000010u,true);
     const bool format=rgbWriteTrace(rgbOwnedFormat,0x39800005u,0x39800004u,true);
     rgbTrace("PATCH rollback END",format,avi);
-    if(avi && format){rgbOwned=false;rgbOwnedAVI=rgbOwnedFormat=0;return true;}
+    if(avi && format){rgbOwned=false;rgbOwnedAVI=rgbOwnedFormat=rgbStatePtr=0;rgbActivationAttempted=false;return true;}
     rgbStatus="HDMI range: rollback failed - power off";return false;
 }
 static bool inspectNativeRGB(bool apply){
@@ -818,6 +810,7 @@ static bool inspectNativeRGB(bool apply){
             const uint32_t ptr=((hi&0xFFFFu)<<16)+static_cast<int16_t>(lo&0xFFFFu);
             uint32_t state=0;
             if(rgbReadTrace(ptr,state) && state && state<=0xFFFFFF00u){
+                rgbStatePtr=ptr;
                 rgbTrace("TVE state base",state);
                 uint32_t status=0,inFmt=0,outFmt=0,aviWord=0;
                 if(rgbReadTrace(state,status) && status==6u){
@@ -846,7 +839,7 @@ static bool inspectNativeRGB(bool apply){
                 rgbOwned=true;rgbOwnedFormat=format;rgbOwnedAVI=avi;
                 if(rgbWriteTrace(format,0x39800004u,0x39800005u) &&
                    rgbWriteTrace(avi,0x39000010u,0x39000018u)){
-                    ok=true;rgbStatus="HDMI range: both instruction patches verified";
+                    ok=true;rgbActivationAttempted=false;rgbStatus="HDMI range: both instruction patches verified";
                 }else if(restoreNativeRGB()) rgbStatus="HDMI range: patch failed - stock restored";
             }else rgbStatus="HDMI range: patch preflight refused";
         }
@@ -861,6 +854,24 @@ static bool inspectNativeRGB(bool apply){
     rgbTrace("OSDynLoad_Release END");
     rgbTrace("PROBE COMPLETE",ok);
     return ok;
+}
+
+// Inspect the already-resolved live TVE state only when the menu is reopened.
+static void updateRGBOutputStatus(){
+    if(!rgbOwned || !rgbActivationAttempted || !rgbStatePtr || !OSIsAddressValid(rgbStatePtr)) return;
+    uint32_t state=*reinterpret_cast<volatile const uint32_t*>(rgbStatePtr);
+    if(!state || state>0xFFFFFF00u || !OSIsAddressValid(state) ||
+       !OSIsAddressValid(state+0x78) || !OSIsAddressValid(state+0x7C) || !OSIsAddressValid(state+0xA6)){
+        rgbStatus="HDMI range: live state unavailable";return;
+    }
+    const uint32_t status=*reinterpret_cast<volatile const uint32_t*>(state);
+    const uint32_t in=*reinterpret_cast<volatile const uint32_t*>(state+0x78);
+    const uint32_t out=*reinterpret_cast<volatile const uint32_t*>(state+0x7C);
+    const uint8_t avi=*reinterpret_cast<volatile const uint8_t*>(state+0xA6);
+    const bool full=status==6u && in==5u && out==5u && (avi&0x0Cu)==0x08u;
+    std::snprintf(rgbOutputStatus,sizeof(rgbOutputStatus),"HDMI range: %s (in=%lu out=%lu AVI=%02X)",
+        full?"FULL VERIFIED":"not full yet",static_cast<unsigned long>(in),static_cast<unsigned long>(out),static_cast<unsigned>(avi));
+    rgbStatus=rgbOutputStatus;
 }
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
@@ -953,6 +964,12 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     gApplyOnMenuClose = true;
     // Isolate the RGB instruction patch from AVM and title relaunch.
     if((rgbRequested!=rgbSaved || rgbArmed) && gPendingResolution==gCurrentResolution) return;
+    if(rgbOwned && (desiredColour || desiredFilter || pendingColour || pendingFilter ||
+       !nativeHD(gPendingResolution) || gPendingResolution==gCurrentResolution)){
+        gApplyOnMenuClose=false;gRelaunchTitleId=0;
+        rgbStatus="HDMI range: use stock filters and select a different HD resolution";
+        return;
+    }
     if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
@@ -1038,6 +1055,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
+        updateRGBOutputStatus();
         root.add(WUPSConfigItemStub::Create(rgbStatus));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI TVE Probe (apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
@@ -1080,7 +1098,7 @@ void ConfigMenuClosedCallback()
         }else{
             rgbArmed=rgbRequested!=rgbSaved;
             rgbStatus=rgbArmed?"HDMI range: armed - launch another Wii U title":"HDMI range: selection unchanged";
-            if(rgbArmed && rgbRequested && !rgbTrace("PROBE 8 ARMED",gCurrentResolution,0,true)){
+            if(rgbArmed && rgbRequested && !rgbTrace("PROBE 9 ARMED",gCurrentResolution,0,true)){
                 rgbArmed=false;rgbRequested=rgbSaved;rgbStatus="TVE probe: Aroma trace storage unavailable";
             }
         }
@@ -1119,7 +1137,7 @@ void ConfigMenuClosedCallback()
     gRelaunchTitleId = 0;
 
     // Absolutely no TVE access from the Aroma callback in probe 4.
-    if(rgbArmed || rgbRequested!=rgbSaved || rgbOwned){
+    if(rgbArmed || rgbRequested!=rgbSaved || (rgbOwned && !nativeHD(gPendingResolution))){
         rgbStatus="HDMI range: finish patch test before changing resolution";
         exitRequested=false;
         return;
@@ -1131,6 +1149,14 @@ void ConfigMenuClosedCallback()
         return;
     }
 
+    if(rgbOwned){
+        // Use only the proven AVM resolution change; keep the title running
+        // to observe the HDMI state without unpatching during a relaunch.
+        rgbActivationAttempted=true;
+        rgbStatus="HDMI range: HD mode changed - reopen menu for readback";
+        exitRequested=false;
+        return;
+    }
     if (titleId != 0)
     {
         SYSLaunchTitle(titleId);
@@ -1157,7 +1183,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 8"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 9"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
