@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.67 — test distant pin boundary contact with verified full-map records.
+// Super64 Sheikah Slate U v0.1.68 — restore v0.1.63 automatic map steering.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.67");
+WUPS_PLUGIN_VERSION("0.1.68");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -543,7 +543,7 @@ struct IconPickFrame {
     float x,y,bestDist;
     uintptr_t group,bestPane,bestGroup,playerPane,playerGroup;
     char bestName[25];
-    bool calibrate,playerSeen,cancelOnly,bestSecondary,edgePin;
+    bool calibrate,playerSeen,cancelOnly,bestSecondary;
     unsigned selectionEpoch,bestPriority;
     float bestX,bestY,playerX,playerY,playerDist;
     IconPickVisit* visit;
@@ -555,35 +555,6 @@ struct IconPickFrame {
 // Apply a further 4% horizontal correction shared by terrain, markers,
 // edge projection, stamp viewport and inverse touchscreen coordinates.
 static constexpr float slateAspectX=(740.0f/460.0f)/(854.0f/480.0f)*0.96f;
-// Hit rectangles are sampled from the actual forwarded native model,
-// before reused pane instances move to their next marker.
-struct RenderedPinHit {
-    uintptr_t pane=0,group=0;
-    float x=0,y=0,rx=0,ry=0,baseX=0,baseY=0;
-    bool secondary=false;
-    char name[25]{};
-    ShrineTouchEvidence evidence{};
-};
-static constexpr unsigned renderedPinLimit=48;
-struct RenderedPinFrame {
-    uintptr_t map=0,icon=0;
-    uint32_t tick=0;
-    bool aspect=false;
-    unsigned count=0;
-    RenderedPinHit hits[renderedPinLimit]{};
-};
-static RenderedPinFrame renderedPinCache{};
-// Short-lived read-only evidence from the actual full-map draw.
-struct FullPinWitness {ShrineTouchEvidence evidence{};uintptr_t owner=0;float world[3]{};char name[25]{};uint32_t tick=0;};
-static constexpr unsigned fullPinLimit=12;
-static FullPinWitness fullPinWitness[fullPinLimit]{};
-static uintptr_t fullPinManager=0;
-static unsigned fullPinCount=0;
-static std::atomic<unsigned> fullPinObserved{0},edgePinResult{0};
-struct NativePinNear {float dist=1.0e10f;char name[25]{},parent[25]{};};
-static NativePinNear nativePinNearLast[3]{};
-static std::atomic_flag nativePinNearGate=ATOMIC_FLAG_INIT;
-static std::atomic<unsigned> renderedPinCount{0},renderedPinLast{0},pinLayoutSeen{0},pinLayoutCached{0},pinNativeSeen{0},pinNativeCached{0};
 struct MarkerFrame {
     uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
     Surface target;
@@ -594,11 +565,6 @@ struct MarkerFrame {
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
     bool terrainScope,aspectProjection,secondaryPick;
     IconPickFrame pick;
-    unsigned renderedPins=0,layoutPinsSeen=0,layoutPinsCached=0,nativePinsSeen=0,nativePinsCached=0;
-    uintptr_t fullPinCut=0;
-    bool nativePinNearSample=false;
-    NativePinNear nativePinNear[3]{};
-    RenderedPinHit pinHits[renderedPinLimit]{};
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
     uintptr_t stampCut;
@@ -1705,15 +1671,6 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
         if(ui.modeOK&&ui.mapMode==1&&ui.map.nameOK&&ui.icon.nameOK&&visiblePane(ui.map.ptr))
             stockPanFrameTick=uint32_t(OSGetTime());
         else stockPanFrameTick=0;
-    }
-    if(ui.modeOK&&ui.mapManager&&ui.map.nameOK&&ui.icon.nameOK){
-        if(fullPinManager!=ui.mapManager){
-            fullPinManager=ui.mapManager;fullPinCount=0;fullPinObserved=0;
-        }
-        if(ui.mapMode==1&&visiblePane(ui.map.ptr)){
-            const auto cut=readPtr(ui.icon.ptr+0x0c);
-            if(named(cut,"N_Cut_01"))markerFrame.fullPinCut=cut;
-        }
     }
     if(markerFrame.eligible) {
         markerFrame.map=ui.map.ptr;markerFrame.placeholder=ui.icon.ptr;
@@ -2848,13 +2805,9 @@ static void capturePanTrace(const PanInput& raw,const PanInput& rawLast,
         }
     }
 }
-static bool nativePinGroupName(const char* name) {
-    return name&&((!strncmp(name,"Pa_MapIcon",10)&&(strstr(name+10,"Pin")||strstr(name+10,"pin")))||
-                  !strncmp(name,"N_MapPin_",9)||!strncmp(name,"Pa_MapPin_",10));
-}
 static bool glowingPinName(const char* name) {
-    return name&&(nativePinGroupName(name)||!strncmp(name,"P_PinIcon_",10)||
-                  !strncmp(name,"P_MapPin_",9)||!strncmp(name,"P_Pin_",6));
+    return name&&(!strncmp(name,"Pa_MapIconPin_",14)||!strcmp(name,"Pa_MapIconPin")||
+                  !strncmp(name,"P_PinIcon_",10));
 }
 // Some user-pin records are not in the general world-marker table.
 // Accept the native draw's own private wrapper only when its exact
@@ -2927,76 +2880,6 @@ static bool liveTerrainWorldScale(const UI& ui,const ActionSample& a,float& sx,f
         }
     }
     return false;
-}
-// Collect only a named native pin with a verified private record, in the full-map cut.
-static void captureFullPinWitness(void* raw){
-    const auto tid=markerOwner.load(std::memory_order_relaxed);
-    if(!tid||tid!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerFrame.fullPinCut)return;
-    const auto pane=reinterpret_cast<uintptr_t>(raw);
-    char name[25]{};copyPaneName(name,pane);
-    if(strncmp(name,"Pa_MapIcon",10)||!nativePinGroupName(name)||!visiblePane(pane))return;
-    auto parent=readPtr(pane+0xc);
-    for(unsigned depth=0;parent&&parent!=markerFrame.fullPinCut&&depth<16;++depth){
-        const auto next=readPtr(parent+0xc);if(next==parent)return;parent=next;
-    }
-    if(parent!=markerFrame.fullPinCut)return;
-    const auto evidence=sampleShrineTouch(pane,name);
-    ShrineIdentity id{};
-    if(!resolvePrivatePin(evidence,id))return;
-    const auto now=uint32_t(OSGetTime());
-    unsigned slot=fullPinCount;
-    for(unsigned i=0;i<fullPinCount;++i){
-        if(fullPinWitness[i].evidence.privateRecord==id.record){slot=i;break;}
-        if(now-fullPinWitness[i].tick>uint32_t(OSMillisecondsToTicks(60000)))slot=i;
-    }
-    if(slot>=fullPinLimit)return;
-    if(slot==fullPinCount)++fullPinCount;
-    auto& w=fullPinWitness[slot];w={};w.evidence=evidence;w.owner=id.owner;
-    memcpy(w.world,id.world,sizeof w.world);strncpy(w.name,name,sizeof w.name-1);w.tick=now;
-    fullPinObserved=fullPinCount;
-}
-// The native minimap's off-screen compass indicators are bounded by the
-// circular minimap, not by the pin's true world location. Test that ring
-// independently, without changing the drawing or sending automatic input.
-static void tryDistantPinContact(MarkerFrame& f){
-    auto& p=f.pick;
-    edgePinResult=0;
-    if(p.bestPane||p.cancelOnly||!fullPinCount)return;
-    if(!p.playerSeen){edgePinResult=3;return;}
-    const auto ui=inspectUI();
-    if(!verified||!ui.modeOK||ui.mapMode!=0||ui.mapManager!=fullPinManager)return;
-    ActionSample a{};a.playerSeen=p.playerSeen;a.playerX=p.playerX;a.playerY=p.playerY;
-    a.boundsOK=sampleActionVector(ui.mapManager+0x4d4,a.bounds,4);
-    const uintptr_t playerGlobal=ui.rootEA==screenMgrGlobal?0x10463f38u:translateData(0x10463f38u);
-    if(playerGlobal)a.playerManager=readPtr(playerGlobal);
-    if(a.playerManager)a.playerOK=sampleActionVector(a.playerManager+0x4c,a.playerWorld,3);
-    float sx=0,sy=0;
-    if(!a.boundsOK||!a.playerOK||std::fabs(a.playerX)>2||std::fabs(a.playerY)>2||
-       !liveTerrainWorldScale(ui,a,sx,sy)||sx<=0||sy<=0){edgePinResult=3;return;}
-    const auto now=uint32_t(OSGetTime());
-    constexpr float ring=76.0f;
-    constexpr float tolerance=13.0f;
-    const FullPinWitness* winner=nullptr;
-    float best=1.0e10f,next=1.0e10f,bx=0,by=0;
-    for(unsigned i=0;i<fullPinCount;++i){
-        const auto& w=fullPinWitness[i];
-        if(!w.tick||now-w.tick>uint32_t(OSMillisecondsToTicks(60000)))continue;
-        ShrineIdentity exact{};
-        if(!resolvePrivatePin(w.evidence,exact)||exact.owner!=w.owner||
-           std::fabs(exact.world[0]-w.world[0])>0.1f||std::fabs(exact.world[2]-w.world[2])>0.1f)continue;
-        const float x=(exact.world[0]-a.playerWorld[0])/sx,y=-(exact.world[2]-a.playerWorld[2])/sy;
-        const float radius=std::sqrt(x*x+y*y);
-        if(!std::isfinite(radius)||radius<=ring+4)continue;
-        const float cx=x*ring/radius,cy=y*ring/radius;
-        const float dx=p.x-cx,dy=p.y-cy,d=dx*dx+dy*dy;
-        if(d<best){next=best;best=d;winner=&w;bx=cx;by=cy;}else if(d<next)next=d;
-    }
-    if(!winner||best>tolerance*tolerance){edgePinResult=2;return;}
-    if(next<=tolerance*tolerance&&next-best<36.0f){edgePinResult=4;return;}
-    p.edgePin=true;p.bestPriority=3;p.bestDist=best;p.bestPane=winner->evidence.pane;
-    p.bestGroup=winner->evidence.pane;p.bestX=bx;p.bestY=by;p.shrineTouch=winner->evidence;
-    memcpy(p.bestName,winner->name,sizeof p.bestName);
-    edgePinResult=1;
 }
 static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdentity& resolved) {
     resolved={};
@@ -3327,28 +3210,6 @@ static void finishMarkerFrame() {
     // A relocated root must have had its original invocation suppressed.
     // Disable only the experimental secondary path on a mismatch.
     if(f.navigationMovedCount!=f.navigationSuppressed)navigationMoveFault=true;
-    if(f.eligible){
-        renderedPinCache={};
-        if(f.moved&&f.suppressed&&!f.targetChanged&&!f.rejected&&markerTrial.load()){
-            auto& cache=renderedPinCache;
-            cache.map=f.map;cache.icon=f.placeholder;cache.aspect=f.aspectProjection;
-            cache.tick=uint32_t(OSGetTime());
-            for(unsigned i=0;i<f.renderedPins;++i){
-                const auto& h=f.pinHits[i];
-                if(h.secondary&&f.navigationMovedCount!=f.navigationSuppressed)continue;
-                cache.hits[cache.count++]=h;
-            }
-        }
-        if(renderedPinCache.count)renderedPinCount=renderedPinCache.count;
-        if(f.layoutPinsSeen)pinLayoutSeen=f.layoutPinsSeen;
-        if(f.layoutPinsCached)pinLayoutCached=f.layoutPinsCached;
-        if(f.nativePinsSeen)pinNativeSeen=f.nativePinsSeen;
-        if(f.nativePinsCached)pinNativeCached=f.nativePinsCached;
-        if(f.nativePinNearSample&&!nativePinNearGate.test_and_set()){
-            memcpy(nativePinNearLast,f.nativePinNear,sizeof nativePinNearLast);
-            nativePinNearGate.clear();
-        }
-    }
     navigationCache={};
     if(f.eligible&&f.cut1){
         navigationCache.map=f.map;navigationCache.cut=f.cut1;
@@ -3371,14 +3232,10 @@ static void finishMarkerFrame() {
         // Only publish a hit if the complete native relocation and later
         // original-draw suppression both succeeded.
         if(f.moved&&f.suppressed&&!f.targetChanged&&!f.rejected&&markerTrial) {
-            tryDistantPinContact(f);
             ShrineIdentity resolved{};captureActionSample(f,f.pick.bestPane?1u:2u,resolved);
-            renderedPinLast=f.pick.bestPane?(glowingPinName(f.pick.bestName)?1u:3u):2u;
             if(f.pick.bestPane) {
-                if(!f.pick.edgePin){
-                    iconPulseUntil=uint32_t(OSGetTime())+uint32_t(OSMillisecondsToTicks(1200));
-                    iconPulsePane=f.pick.bestPane;
-                }
+                iconPulseUntil=uint32_t(OSGetTime())+uint32_t(OSMillisecondsToTicks(1200));
+                iconPulsePane=f.pick.bestPane;
                 publishIconResult(1,f.pick.bestName,f.pick.selectionEpoch,&resolved);
             } else publishIconResult(2,nullptr,f.pick.selectionEpoch);
         } else publishIconResult(3,nullptr,f.pick.selectionEpoch);
@@ -3654,7 +3511,7 @@ static uintptr_t livePinGroup(uintptr_t pane){
     for(unsigned depth=0;pane&&depth<12;++depth){
         if(pane==markerCache.root||pane==markerCache.child||pane==markerCache.cut)break;
         char name[25]{};copyPaneName(name,pane);
-        if(nativePinGroupName(name))return pane;
+        if(!strncmp(name,"Pa_MapIconPin_",14)||!strcmp(name,"Pa_MapIconPin"))return pane;
         const auto parent=readPtr(pane+0x0c);
         if(parent==pane)break;
         pane=parent;
@@ -3718,81 +3575,6 @@ static void scoreIconPick(const IconPickVisit& v) {
         }
     }
 }
-// Snapshot the closest native picture names only during a pending live touch.
-static void observeNativePinNear(uintptr_t pane,const char* name){
-    auto& f=markerFrame;
-    const auto touch=iconTouchRequest.load(std::memory_order_relaxed);
-    if(f.relocating||!touch||!f.sourceImage||f.target.image!=f.sourceImage||
-       f.target.w!=192||f.target.h!=192)return;
-    f.nativePinNearSample=true;
-    if(strncmp(name,"P_",2)||!visiblePane(pane))return;
-    float m[12]{};
-    if(!readAffine(pane+0x48,m))return;
-    const float x=(float(touch&0xFFFFu)*192.0f/854.0f-96.0f)/(f.aspectProjection?slateAspectX:1.0f);
-    const float y=96.0f-float((touch>>16)&0x3FFFu)*192.0f/480.0f;
-    const float dx=m[3]-x,dy=m[7]-(iconTouchFlipY.load()?-y:y);
-    const float d=dx*dx+dy*dy;
-    if(d>32.0f*32.0f)return;
-    char parent[25]{};copyPaneName(parent,readPtr(pane+0x0c));
-    for(auto& row:f.nativePinNear)
-        if(!strcmp(row.name,name)&&!strcmp(row.parent,parent)){
-            if(d<row.dist)row.dist=d;
-            return;
-        }
-    NativePinNear hit{};hit.dist=d;
-    strncpy(hit.name,name,sizeof hit.name-1);memcpy(hit.parent,parent,sizeof hit.parent);
-    for(auto& row:f.nativePinNear)if(hit.dist<row.dist){const auto old=row;row=hit;hit=old;}
-}
-// The native pane callbacks are independent of the shader upload witness.
-static void cacheLayoutPin(uintptr_t pane,const char* name,uintptr_t group){
-    auto& f=markerFrame;
-    if(!f.eligible||!f.sourceImage||f.target.image!=f.sourceImage||
-       f.target.w!=192||f.target.h!=192||!visiblePane(pane))return;
-    const bool isGroup=nativePinGroupName(name);
-    if(!isGroup&&strncmp(name,"P_",2))return;
-    if(!group&&!glowingPinName(name))return;
-    if(f.relocating)++f.layoutPinsSeen;else ++f.nativePinsSeen;
-    if(f.renderedPins>=renderedPinLimit)return;
-    float model[12]{},anchor[12]{};
-    if(!readAffine(pane+0x48,model))return;
-    if(group&&!readAffine(group+0x48,anchor))return;
-    // The native minimap capture uses its own original local coordinates.
-    // Only the separately relocated icon tree needs the verified rebase.
-    const float dx=f.relocating?f.rebase[0]:0.0f,dy=f.relocating?f.rebase[1]:0.0f;
-    const float baseX=(group?anchor[3]:model[3])+dx;
-    const float baseY=(group?anchor[7]:model[7])+dy;
-    const float x=model[3]+dx,y=model[7]+dy;
-    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(baseX)||!std::isfinite(baseY))return;
-    const float bx=(96.0f-28.0f*192.0f/854.0f)/(f.aspectProjection?slateAspectX:1.0f);
-    const float by=96.0f-28.0f*192.0f/480.0f;
-    if(std::fabs(baseX)>192.0f||std::fabs(baseY)>192.0f)return;
-    RenderedPinHit h{};
-    h.pane=pane;h.group=group;h.secondary=f.secondaryPick;
-    h.x=x;h.y=y;h.baseX=baseX;h.baseY=baseY;
-    h.rx=10.0f;h.ry=12.0f;
-    if(!isGroup){
-        float size[2]{};
-        if(!sampleActionVector(pane+0x3c,size,2)||size[0]<=0||size[1]<=0||size[0]>256||size[1]>256)return;
-        h.rx=std::fmax(9.0f,std::fmin(30.0f,(std::fabs(model[0])*size[0]+std::fabs(model[1])*size[1])*0.5f)+4.0f);
-        h.ry=std::fmax(10.0f,std::fmin(48.0f,(std::fabs(model[4])*size[0]+std::fabs(model[5])*size[1])*0.5f)+4.0f);
-    }
-    copyPaneName(h.name,group?group:pane);
-    // Match only the existing clamp path; do not change any rendered model.
-    const bool stockPin=!strncmp(h.name,"Pa_MapIconPin_",14)||!strcmp(h.name,"Pa_MapIconPin")||
-                        !strncmp(h.name,"P_PinIcon_",10);
-    const float ratio=std::fmax(std::fabs(baseX)/bx,std::fabs(baseY)/by);
-    if(f.relocating&&stockPin&&hdOwner()&&hdBound&&ratio>0.0f&&(ratio>1.0f||baseX*baseX+baseY*baseY>=66.0f*66.0f)){
-        h.x+=baseX/ratio-baseX;h.y+=baseY/ratio-baseY;
-        h.baseX=baseX/ratio;h.baseY=baseY/ratio;
-    }
-    for(unsigned i=0;i<f.renderedPins;++i){
-        const auto& old=f.pinHits[i];
-        if(old.pane==h.pane&&std::fabs(old.x-h.x)<0.25f&&std::fabs(old.y-h.y)<0.25f)return;
-    }
-    h.evidence=sampleShrineTouch(group?group:pane,h.name);
-    f.pinHits[f.renderedPins++]=h;
-    if(f.relocating)++f.layoutPinsCached;else ++f.nativePinsCached;
-}
 struct MarkerVisit {
     uintptr_t previous=0,pane=0,info=0,previousFocus=0,previousGroup=0;
     IconPickVisit sample;IconPickVisit* previousVisit=nullptr;
@@ -3805,26 +3587,16 @@ struct MarkerVisit {
         f.current=pane;active=true;previousFocus=f.geoFocus;f.geoFocus=0;
         previousProMapScope=f.proMapScope;previousTerrainScope=f.terrainScope;
         if(f.proMapRoot&&pane==f.proMapRoot)f.proMapScope=true;
-        if(f.relocating||(f.sourceImage&&f.target.image==f.sourceImage&&f.target.w==192&&f.target.h==192)) {
-            char name[25]{};copyPaneName(name,pane);
-            if(!f.relocating)observeNativePinNear(pane,name);
-            if(nativePinGroupName(name)){
-                cacheLayoutPin(pane,name,pane);
-            }else if(!strncmp(name,"P_",2)){
-                const auto pin=livePinGroup(pane);
-                if(pin||glowingPinName(name))cacheLayoutPin(pane,name,pin);
-            }
-        }
         if(f.relocating) {
             if(f.pick.active) {
-                char name[25]{};copyPaneName(name,pane);
                 auto& p=f.pick;pickScoped=true;previousGroup=p.group;previousVisit=p.visit;sample={};
+                char name[25]{};copyPaneName(name,pane);
                 if(iconGroupName(name))p.group=pane;
                 sample.pane=pane;sample.group=p.group;sample.secondary=f.secondaryPick;
                 if(!strncmp(name,"P_",2)){
                     const auto pin=livePinGroup(pane);
                     if(pin){sample.pin=true;sample.group=pin;}
-                    else if(glowingPinName(name)){sample.pin=true;sample.group=0;}
+                    else if(!strncmp(name,"P_PinIcon_",10)){sample.pin=true;sample.group=0;}
                 }
                 sample.candidate=sample.pin||(!f.secondaryPick&&iconLeafName(name,p.group));
                 p.visit=&sample;
@@ -4059,22 +3831,6 @@ static void startIconPick(uintptr_t info) {
     p.x=(float(touch&0xFFFFu)*192.0f/854.0f-96.0f)/(f.aspectProjection?slateAspectX:1.0f);
     const float y=96.0f-float((touch>>16)&0x3FFFu)*192.0f/480.0f;
     p.y=iconTouchFlipY?-y:y;iconPickListening=true;
-    // Use the last completed visible pin geometry instead of requiring a
-    // touch to coincide with the next native picture's texture/model draw.
-    const auto pickCachedPin=[&p](const RenderedPinHit& h){
-        const float dx=p.x-h.x,dy=p.y-h.y,d=dx*dx+dy*dy;
-        if(std::fabs(dx)>h.rx||std::fabs(dy)>h.ry||d>=p.bestDist)return;
-        p.bestPriority=3;p.bestDist=d;p.bestPane=h.pane;p.bestGroup=h.group;
-        p.bestX=h.baseX;p.bestY=h.baseY;p.bestSecondary=false;
-        memcpy(p.bestName,h.name,sizeof p.bestName);p.shrineTouch=h.evidence;
-    };
-    // Original source panes may have drawn before the pick transaction began.
-    for(unsigned i=0;i<f.renderedPins;++i)pickCachedPin(f.pinHits[i]);
-    const auto& cache=renderedPinCache;
-    if(cache.map==f.map&&cache.icon==f.placeholder&&cache.aspect==f.aspectProjection&&
-       cache.tick&&uint32_t(OSGetTime())-cache.tick<=uint32_t(OSMillisecondsToTicks(160))){
-        for(unsigned i=0;i<cache.count;++i)pickCachedPin(cache.hits[i]);
-    }
 }
 // Only the existing orthographic projection upload in the verified native
 // 480x270 map target is modified. Preserve the vertical extent and expand
@@ -4099,12 +3855,10 @@ static const void* widescreenMapProjection(uint32_t offset,uint32_t count,const 
 // Only adjust existing native pin pictures in the live capture. A shared
 // pin group anchor gives each glow/beam/base picture the same translation.
 // Intersect the ray with the inset screen rectangle, preserving bearing.
-static void cacheRenderedPin(const float (&model)[12],const float (&world)[12],uintptr_t group);
-static bool clampLivePinModel(float (&model)[12],const float (&world)[12]){
+static bool clampLivePinModel(float (&model)[12]){
     auto& f=markerFrame;
     if(!f.eligible||!f.relocating||!f.sourceImage||f.target.image!=f.sourceImage||
-       f.target.w!=192||f.target.h!=192)return false;
-    const bool canClamp=hdOwner()&&hdBound;
+       f.target.w!=192||f.target.h!=192||!hdOwner()||!hdBound)return false;
     char leaf[25]{};
     copyPaneName(leaf,f.current);
     if(strncmp(leaf,"P_",2))return false;
@@ -4132,9 +3886,8 @@ static bool clampLivePinModel(float (&model)[12],const float (&world)[12]){
     const float by=96.0f-28.0f*192.0f/480.0f;
     const float ratio=std::max(std::fabs(x)/bx,std::fabs(y)/by);
     constexpr float stockRingTrial=66.0f;
-    const bool clamp=canClamp&&ratio>0.0f&&(ratio>1.0f||x*x+y*y>=stockRingTrial*stockRingTrial);
+    const bool clamp=ratio>0.0f&&(ratio>1.0f||x*x+y*y>=stockRingTrial*stockRingTrial);
     if(clamp){model[3]+=x/ratio-x;model[7]+=y/ratio-y;}
-    cacheRenderedPin(model,world,group);
     // This is the validated model upload actually used for the displayed
     // pin in the current capture. Some native leaf draws bypass the
     // regular picture visit or reuse an existing texture binding.
@@ -4147,38 +3900,6 @@ static bool clampLivePinModel(float (&model)[12],const float (&world)[12]){
         scoreIconPick(hit);
     }
     return clamp;
-}
-static void cacheRenderedPin(const float (&model)[12],const float (&world)[12],uintptr_t group){
-    auto& f=markerFrame;
-    if(!f.eligible||!f.relocating||!f.sourceImage||f.target.image!=f.sourceImage||
-       f.target.w!=192||f.target.h!=192||f.renderedPins>=renderedPinLimit)return;
-    if(!visiblePane(f.current))return;
-    float size[2]{};
-    if(!sampleActionVector(f.current+0x3c,size,2)||size[0]<=0||size[1]<=0||
-       size[0]>256||size[1]>256)return;
-    RenderedPinHit h{};
-    h.pane=f.current;h.group=group;h.secondary=f.secondaryPick;
-    h.x=h.baseX=model[3];h.y=h.baseY=model[7];
-    h.rx=std::fmax(10.0f,std::fmin(30.0f,(std::fabs(model[0])*size[0]+std::fabs(model[1])*size[1])*0.5f)+4.0f);
-    h.ry=std::fmax(11.0f,std::fmin(48.0f,(std::fabs(model[4])*size[0]+std::fabs(model[5])*size[1])*0.5f)+4.0f);
-    if(group){
-        float anchor[12]{};
-        if(readAffine(group+0x48,anchor)){
-            // Reuse the ACTUAL model's clamp translation, not an estimate
-            // based on the original (possibly bounded) world marker.
-            h.baseX=anchor[3]+model[3]-world[3];
-            h.baseY=anchor[7]+model[7]-world[7];
-        }
-    }
-    if(!std::isfinite(h.x)||!std::isfinite(h.y)||!std::isfinite(h.baseX)||!std::isfinite(h.baseY))return;
-    // Deduplicate multiple model uploads for one picture in one position.
-    for(unsigned i=0;i<f.renderedPins;++i){
-        const auto& old=f.pinHits[i];
-        if(old.pane==h.pane&&std::fabs(old.x-h.x)<0.25f&&std::fabs(old.y-h.y)<0.25f)return;
-    }
-    copyPaneName(h.name,group?group:f.current);
-    h.evidence=sampleShrineTouch(group?group:f.current,h.name);
-    f.pinHits[f.renderedPins++]=h;
 }
 static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const void* data,float (&out)[12]) {
     if(count!=12||(offset!=12&&offset!=16)||!data)return data;
@@ -4195,11 +3916,11 @@ static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const vo
         const float expect=world[i]+(i%4==3?f.rebase[i/4]:0.0f);
         local=local&&nearModel(out[i],expect);
     }
-    if(local){++f.alreadyLocal;const bool clamped=clampLivePinModel(out,world);const bool changed=observeIconModel(out);return clamped||changed?out:data;}
+    if(local){++f.alreadyLocal;const bool clamped=clampLivePinModel(out);const bool changed=observeIconModel(out);return clamped||changed?out:data;}
     if(!native){++f.rejected;return data;}
     out[3]+=f.rebase[0];out[7]+=f.rebase[1];out[11]+=f.rebase[2];
     ++f.corrected;
-    clampLivePinModel(out,world);
+    clampLivePinModel(out);
     observeIconModel(out);
     return out;
 }
@@ -8132,22 +7853,6 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             "Arm map edit test (temporary)",false,pendingMapEditProbe,mapEditProbeSettingChanged));
         {
             char row[100]{};
-            snprintf(row,sizeof row,"Pin contact: %u hits / last %u",renderedPinCount.load(),renderedPinLast.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Pin layout: %u seen / %u cached",pinLayoutSeen.load(),pinLayoutCached.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Pin native: %u seen / %u cached",pinNativeSeen.load(),pinNativeCached.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Full pins: %u / edge %u",fullPinObserved.load(),edgePinResult.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            NativePinNear nearRows[3]{};
-            if(!nativePinNearGate.test_and_set()){
-                memcpy(nearRows,nativePinNearLast,sizeof nearRows);nativePinNearGate.clear();
-            }
-            for(const auto& n:nearRows)if(n.name[0]){
-                snprintf(row,sizeof row,"Native near: %s / %s",n.name,n.parent);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));
-            }
             snprintf(row,sizeof row,"Live selector: P%u R%u ID%X Vis%u",liveSelectorPhase.load(),liveSelectorResult.load(),liveSelectorStateID.load(),liveSelectorVisible.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             snprintf(row,sizeof row,"State %08X > %08X",liveSelectorBefore.load(),liveSelectorAfter.load());
@@ -8595,9 +8300,14 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             showSelectionNotice(selection.name,(exact.valid||exact.travelCandidate)?&exact:nullptr,selection.nativeLabel);
             travelSelectionEpoch=exact.travelCandidate?selection.epoch:0;
             if(exact.travelCandidate&&directHookActive.load())prepareEpoch=selection.epoch;
-            // Contact-isolation build: a recognized glowing pin only
-            // selects/flashes; no automatic Minus or synthetic stick.
-            // Terrain placement and original shrine travel are unchanged.
+            const auto phase=liveSelectorPhase.load();
+            if(!exact.travelCandidate&&glowingPinName(selection.name)&&(phase==0||phase==5)&&
+               !promptState.load()){
+                liveSelectorPinRoute=true;
+                liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
+                liveSelectorScreen=0;liveSelectorEpoch=selection.epoch;
+                liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
+            }
         }
         else {
             clearSelectionNotice();
@@ -8844,7 +8554,6 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     if(native::hideSlateProHudPane(pane,drawInfo))return;
     native::StampViewportTrial stampViewportTrial(pane,drawInfo);
     native::captureMapSnapPane(pane);
-    native::captureFullPinWitness(pane);
     native::capturePinTouchPane(pane,drawInfo);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
@@ -8903,7 +8612,6 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
             if(!root)continue;
             const auto corrected=f.corrected,local=f.alreadyLocal,rejected=f.rejected;
             const auto savedPick=f.pick;
-            const unsigned savedPins=f.renderedPins;
             const auto target=f.target;
             // Only glowing pins are eligible on secondary roots. Preserve
             // the primary pass's player calibration and all shrine hits.
@@ -8917,10 +8625,10 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
             f.corrected=corrected;f.alreadyLocal=local;f.rejected=rejected;
             // Preserve original TV callbacks on failures. A harmless empty
             // navigation group is not suppressed or treated as a fault.
-            if(invalid){f.pick=savedPick;f.renderedPins=savedPins;native::navigationMoveFault=true;break;}
+            if(invalid){f.pick=savedPick;native::navigationMoveFault=true;break;}
             if(drew&&f.navigationMovedCount<native::navigationRootLimit)
                 f.navigationMoved[f.navigationMovedCount++]={reinterpret_cast<uintptr_t>(root),reinterpret_cast<uintptr_t>(drawInfo)};
-            else {f.pick=savedPick;f.renderedPins=savedPins;}
+            else f.pick=savedPick;
         }
     }
     if(sourceScope)native::captureOwner=0;
