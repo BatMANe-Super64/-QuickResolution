@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.79 — 560px terrain at the widest outdoor zoom.
+// Super64 Sheikah Slate U v0.1.80 — retain valid native map during far-zoom tile refresh.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.79");
+WUPS_PLUGIN_VERSION("0.1.80");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -1109,7 +1109,7 @@ static std::atomic<unsigned> publishedCount{0},publishBusy{0},routePasses{0},rou
 static std::atomic<uintptr_t> routeDrcOwner{0},routeTvOwner{0},routeBgPane{0},routeTextPane{0};
 static unsigned sourceMisses=0,bgMisses=0;
 // PadFrame is owned exclusively by the thread that owns routeDrcOwner, within its native DRC pass.
-struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; bool selector=false; };
+struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; bool selector=false,zoomHeld=false; };
 static PadFrame pad{};
 static unsigned lastUsedSerial=0;
 static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
@@ -3472,6 +3472,17 @@ static void associateLayout(const Surface& bindTarget) {
         return;
     }
 }
+// Only retain a completed plugin-owned frame in the known far-zoom gameplay
+// path. Real menus, loading, title changes, prompts and interiors are excluded.
+static bool farZoomHoldAllowed(){
+    if(terrainFileIntent.load()!=0||!liveRoute.load()||!slateWanted.load()||!hdRequested.load()||
+       !hdFrameValid.load()||interiorScene.load()>=2||preGameMirror.load()||loadingMirrorState.load()||
+       configMenuOpen.load()||retainedMenuButton.load()||inventoryReceiver.load()||promptState.load()||
+       fullMapTouchOwned())return false;
+    const auto now=uint32_t(OSGetTime()),menu=menuFrameTick.load(),intent=inventoryIntentTick.load();
+    return !(menu&&now-menu<=uint32_t(OSMillisecondsToTicks(150)))&&
+           !(intent&&now-intent<=uint32_t(OSMillisecondsToTicks(4000)));
+}
 static void previewFinishTV(const LayoutToken& token) {
     if(!token.previewTV||state!=recording||!previewMode.load()||lock.test_and_set())return;
     const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
@@ -3490,17 +3501,18 @@ static void previewFinishTV(const LayoutToken& token) {
                 else {
                     // During a manual zoom, a brief stock-resolution capture must not
                     // replace a still-valid native HD frame from the same map session.
-                    // Do not renew its timestamp; normal fallback resumes after 80ms.
+                    // Do not renew its timestamp. The far-zoom streaming guard is bounded to 1200ms.
                     // Each completed fresh HD render is published immediately.
                     const auto zoom=nativeZoomRefreshTick.load();
+                    const bool farHold=farZoomHoldAllowed();
                     const bool hold=preview.sampledTier>=hdTierCount&&liveRoute&&hdRequested.load()&&
                         hdFrameValid.load()&&interiorScene.load()<2&&!loadingMirrorState.load()&&!preGameMirror.load()&&
-                        zoom&&uint32_t(preview.finished)-zoom<=uint32_t(OSMillisecondsToTicks(250))&&
+                        (farHold||(zoom&&uint32_t(preview.finished)-zoom<=uint32_t(OSMillisecondsToTicks(250))))&&
                         published.serial&&published.epoch==generation&&published.pane==picture&&
                         published.map==map&&published.icon==icon&&
                         published.desc.surface.image==hdTargets[0].texture.surface.image&&
                         hdSupportedSize(published.desc.surface.width,published.desc.surface.height)&&
-                        preview.finished>=published.tick&&preview.finished-published.tick<=OSMillisecondsToTicks(80);
+                        preview.finished>=published.tick&&preview.finished-published.tick<=OSMillisecondsToTicks(farHold?1200:80);
                     if(hold){routeSourceLock.clear();lock.clear();return;}
                     // Publish exactly the texture the native TV picture used in this pass.
                     // The DRC never re-resolves a mutable global tier for an older ticket.
@@ -4312,7 +4324,9 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     }
     routeBgPane=pane;pad.seenBg=true;++routeBgCalls;
     const auto ui=inspectUI();
-    if(!ui.modeOK||ui.mapMode!=0){
+    const bool zoomGuard=farZoomHoldAllowed();
+    const bool proZoomGap=zoomGuard&&ui.modeOK&&ui.proGameplay&&proQueryActive.load();
+    if(!ui.modeOK||(ui.mapMode!=0&&!proZoomGap)){
         ++routeModeSkip;
         if(ui.modeOK&&ui.mapMode==1&&prepareSelectorBackground(owner,info,ui))return true;
         return prepareFrozenInterior(owner,info,ui);
@@ -4328,7 +4342,12 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     if(!published.serial||published.epoch!=pad.epoch||!published.desc.surface.image) {
         ++routeNoSource;routeSourceLock.clear();return prepareFrozenInterior(owner,info,ui);
     }
-    if(now<published.tick||now-published.tick>OSMillisecondsToTicks(120)){
+    const bool stale=now>=published.tick&&now-published.tick>OSMillisecondsToTicks(120);
+    const bool zoomRetained=zoomGuard&&(stale||ui.mapMode!=0)&&now>=published.tick&&
+        now-published.tick<=OSMillisecondsToTicks(1200)&&
+        published.desc.surface.image==hdTargets[0].texture.surface.image&&
+        hdSupportedSize(published.desc.surface.width,published.desc.surface.height);
+    if(now<published.tick||((stale||ui.mapMode!=0)&&!zoomRetained)){
         ++routeExpired;routeSourceLock.clear();return prepareFrozenInterior(owner,info,ui);
     }
     if(published.map!=ui.map.ptr||published.icon!=ui.icon.ptr) {
@@ -4339,13 +4358,13 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     swapDesc=published.desc; // immutable descriptor from the completed TV ticket
     routeSourceLock.clear();
     // Fresh source identity and exact native picture; do not retain stale pointers on title/UI transitions.
-    if(!named(sourcePane,"P_MapCapture_00")||!visiblePane(sourcePane)||
+    if(!named(sourcePane,"P_MapCapture_00")||(!zoomRetained&&!visiblePane(sourcePane))||
        previewMode.load()!=textureRouteMode||state!=recording) {
         ++routeIdentitySkip;return prepareFrozenInterior(owner,info,ui);
     }
     if(serial==lastUsedSerial)++routeReuse;
     lastUsedSerial=serial;
-    pad.info=info;pad.used=true;pad.swapped=false;
+    pad.info=info;pad.used=true;pad.swapped=false;pad.zoomHeld=zoomRetained;
     controlQuad={};
     if(liveRoute&&visualControls) {
         const auto* layout=currentLayout(owner);
@@ -4389,6 +4408,7 @@ static void finishSwap(void* drawInfo) {
            pad.info==reinterpret_cast<uintptr_t>(drawInfo)&&state==recording) {
             pad.swapped=true;
             if(pad.selector){ /* Retained background belongs to a native selector, not live gameplay. */ }
+            else if(pad.zoomHeld){ /* Keep the picture, but do not accept map touches on old coordinates. */ }
             else if(pad.frozen){pad.frozenDrawn=true;frozenMapTick=uint32_t(OSGetTime());if(!frozenNoticeShown.exchange(true))frozenNoticePending=true;}
             else {
                 frozenScanTick=0; // a real new native map draw is ready
@@ -6136,7 +6156,7 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.79 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.80 terrain report; title=%08X; native target=854x480\n",titleID);
     out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
     out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
@@ -9066,7 +9086,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
             if(native::pad.swapped)native::routeTextPane=0;
             if(!native::pad.touchMapReady)native::touchMapTick=0;
             if(!native::pad.frozenDrawn)native::frozenMapTick=0;
-            if(native::pad.seenBg&&!native::pad.touchMapReady&&!native::pad.swapped&&!native::pad.frozenDrawn)native::placeholderTick=uint32_t(OSGetTime());
+            if(native::pad.zoomHeld||(native::pad.seenBg&&!native::pad.touchMapReady&&!native::pad.swapped&&!native::pad.frozenDrawn))native::placeholderTick=uint32_t(OSGetTime());
             else native::placeholderTick=0;
         }
         native::routeDrcOwner=0;
