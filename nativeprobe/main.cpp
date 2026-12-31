@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.75 — robust native SD report export.
+// Super64 Sheikah Slate U v0.1.76 — stdio-only SD report export.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.75");
+WUPS_PLUGIN_VERSION("0.1.76");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6089,52 +6089,28 @@ static void observeTerrainFile(const char* path,unsigned api,uintptr_t caller){
 static unsigned terrainReadyMask(){
     unsigned mask=0;for(unsigned z=0;z<4;++z)if(terrainDetailReady[z].load(std::memory_order_acquire))mask|=1u<<z;return mask;
 }
-// Export via the modern WUT filesystem device, legacy alias, then the native
-// Cafe FS client. The direct fallback uses one aligned buffer and no mounts,
-// changes to the game's FS client, or recurring file writes.
+// Export solely through standard stdio on the existing mounted WUT devices.
+// Never initialize, mount, or use a separate native FS client.
 struct TerrainReportWriter {
-    FILE* fp=nullptr;FSClient* client=nullptr;FSCmdBlock* block=nullptr;uint8_t* buffer=nullptr;
-    FSFileHandle handle{};bool added=false,opened=false;unsigned used=0;int error=0;unsigned method=0;
-    static constexpr unsigned capacity=0x4000;
+    FILE* fp=nullptr;int error=0;unsigned method=0;
     bool open(){
-        errno=0;fp=std::fopen("fs:/vol/external01/wiiu/SheikahSlateU-terrain.txt","w");
-        if(fp){method=1;return true;}
-        const int nativeAlias=errno;errno=0;
+        errno=0;method=1;
+        fp=std::fopen("fs:/vol/external01/wiiu/SheikahSlateU-terrain.txt","w");
+        if(fp)return true;
+        const int nativeAlias=errno;errno=0;method=2;
         fp=std::fopen("sd:/wiiu/SheikahSlateU-terrain.txt","w");
-        if(fp){method=2;return true;}
-        error=errno?errno:nativeAlias;method=3;
-        client=static_cast<FSClient*>(memalign(64,sizeof(FSClient)));
-        block=static_cast<FSCmdBlock*>(memalign(64,sizeof(FSCmdBlock)));
-        buffer=static_cast<uint8_t*>(memalign(64,capacity));
-        if(!client||!block||!buffer){error=ENOMEM;return false;}
-        std::memset(client,0,sizeof *client);std::memset(block,0,sizeof *block);
-        FSInit();const auto a=FSAddClient(client,FS_ERROR_FLAG_ALL);
-        if(a<0){error=int(a);return false;}added=true;FSInitCmdBlock(block);
-        const auto o=FSOpenFile(client,block,"/vol/external01/wiiu/SheikahSlateU-terrain.txt","w",&handle,FS_ERROR_FLAG_ALL);
-        if(o<0){error=int(o);return false;}opened=true;error=0;return true;
-    }
-    void flush(){
-        if(!opened||!used||error)return;
-        const auto n=FSWriteFile(client,block,buffer,1,used,handle,0,FS_ERROR_FLAG_ALL);
-        if(int(n)!=int(used)){error=n<0?int(n):EIO;return;}used=0;
+        if(fp)return true;
+        error=errno?errno:(nativeAlias?nativeAlias:EIO);return false;
     }
     template<typename... A> void print(const char* fmt,A... args){
         if(error)return;
-        if(fp){if(std::fprintf(fp,fmt,args...)<0)error=errno?errno:EIO;return;}
-        if(!opened){error=EIO;return;}
-        char line[512];const int n=std::snprintf(line,sizeof line,fmt,args...);
-        if(n<0||unsigned(n)>=sizeof line){error=EOVERFLOW;return;}
-        if(used+unsigned(n)>capacity)flush();if(error)return;
-        std::memcpy(buffer+used,line,unsigned(n));used+=unsigned(n);
+        if(!fp){error=EIO;return;}
+        if(std::fprintf(fp,fmt,args...)<0)error=errno?errno:EIO;
     }
     bool finish(){
         if(fp){if(std::ferror(fp)&&!error)error=errno?errno:EIO;
             if(std::fclose(fp)&&!error)error=errno?errno:EIO;fp=nullptr;
         }
-        if(opened){flush();const auto f=FSFlushFile(client,block,handle,FS_ERROR_FLAG_ALL);if(f<0&&!error)error=int(f);
-            const auto c=FSCloseFile(client,block,handle,FS_ERROR_FLAG_ALL);if(c<0&&!error)error=int(c);opened=false;}
-        if(added){FSDelClient(client,FS_ERROR_FLAG_ALL);added=false;}
-        free(buffer);free(block);free(client);buffer=nullptr;block=nullptr;client=nullptr;
         return !error;
     }
 };
@@ -6153,7 +6129,7 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.75 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.76 terrain report; title=%08X; native target=854x480\n",titleID);
     if(mainModule>=0){const auto& m=modules[mainModule];
         out.print("U-King text=%08X+%08X data=%08X+%08X read=%08X+%08X\n",m.text,m.textSize,m.data,m.dataSize,m.read,m.readSize);}
     for(unsigned z=0;z<4;++z){const auto& f=terrainDetailLevels[z];
