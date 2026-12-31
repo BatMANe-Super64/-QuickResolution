@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.62 — hit-test visible glowing pins in both native marker passes.
+// Super64 Sheikah Slate U v0.1.63 — settle native map entry and pick the final pin model.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.62");
+WUPS_PLUGIN_VERSION("0.1.63");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -528,7 +528,7 @@ static uint32_t stampProbeStableSince=0;
 struct MarkerGpuState {float viewport[6];uint32_t scissor[4];unsigned vpSeen,scSeen,contextChanges;uintptr_t context;};
 struct IconPickVisit {
     uintptr_t pane,group;
-    bool candidate,bound,modelOK,pin,secondary,drawn;
+    bool candidate,bound,modelOK,pin,secondary,drawn,modelWitness;
     float model[12];
 };
 // Native icon panes are reused between markers. Capture their identity
@@ -716,6 +716,10 @@ static AutoStockFrame autoStockFrame{}; // openMapGate
 struct AutoRouteDrive {
     uint32_t frame=0,drive=0,progress=0,quiet=0,escape=0,escapeLast=0,missing=0;
     uint32_t flipX=0,flipY=0,courseTick=0,detourTick=0;
+    uint32_t entryFrame=0,entryStable=0;
+    unsigned entrySamples=0;
+    float entryX=0,entryY=0,entryCursorX=0,entryCursorY=0,entryScale=0;
+    uintptr_t entryMarker=0;
     uintptr_t marker=0,verifiedSR=0,verifiedTR=0,verifiedCut=0;
     float best=0,dx=0,dy=0,ux=0,uy=0,outX=0,outY=0,closing=0;
     float verifiedScale=0,courseX=0,courseY=0,detourBest=0;
@@ -3516,7 +3520,7 @@ static uintptr_t livePinGroup(uintptr_t pane){
 }
 static void scoreIconPick(const IconPickVisit& v) {
     auto& p=markerFrame.pick;
-    if(!p.active||!v.candidate||(!v.bound&&!(v.pin&&v.drawn))||!v.modelOK||!visiblePane(v.pane))return;
+    if(!p.active||!v.candidate||(!v.bound&&!(v.pin&&(v.drawn||v.modelWitness)))||!v.modelOK||!visiblePane(v.pane))return;
     uint32_t wb=0,hb=0;
     if(!readWord(v.pane+0x3C,wb)||!readWord(v.pane+0x40,hb))return;
     float w=0,h=0;memcpy(&w,&wb,4);memcpy(&h,&hb,4);
@@ -3882,11 +3886,20 @@ static bool clampLivePinModel(float (&model)[12]){
     const float by=96.0f-28.0f*192.0f/480.0f;
     const float ratio=std::max(std::fabs(x)/bx,std::fabs(y)/by);
     constexpr float stockRingTrial=66.0f;
-    if(ratio<=1.0f&&x*x+y*y<stockRingTrial*stockRingTrial)return false;
-    if(ratio<=0.0f)return false;
-    model[3]+=x/ratio-x;
-    model[7]+=y/ratio-y;
-    return true;
+    const bool clamp=ratio>0.0f&&(ratio>1.0f||x*x+y*y>=stockRingTrial*stockRingTrial);
+    if(clamp){model[3]+=x/ratio-x;model[7]+=y/ratio-y;}
+    // This is the validated model upload actually used for the displayed
+    // pin in the current capture. Some native leaf draws bypass the
+    // regular picture visit or reuse an existing texture binding.
+    // Capture its group here, before the game's reused pane moves on.
+    if(f.pick.active&&visiblePane(f.current)&&(group||!strncmp(leaf,"P_PinIcon_",10))){
+        IconPickVisit hit{};
+        hit.pane=f.current;hit.group=group;hit.candidate=hit.modelOK=hit.pin=hit.modelWitness=true;
+        hit.secondary=f.secondaryPick;
+        memcpy(hit.model,model,sizeof hit.model);
+        scoreIconPick(hit);
+    }
+    return clamp;
 }
 static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const void* data,float (&out)[12]) {
     if(count!=12||(offset!=12&&offset!=16)||!data)return data;
@@ -5258,6 +5271,26 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     const float error=std::sqrt(dx*dx+dy*dy);
     if(!std::isfinite(error)){stopStockPan();return;}
     constexpr float tolerance=6.0f; // native layout units, visual hardware test required
+    if(stage==2&&automatic){
+        // Do not start the stick while the Minus transition is still
+        // restoring the full-map camera/zoom or Link's initial focus.
+        // Require consecutive fresh native samples of BOTH the projected
+        // world target and the actual cursor, not just mapMode==1.
+        auto& g=autoRoute;
+        const auto sample=autoStockFrame.tick;
+        if(!sample||sample==g.entryFrame)return;
+        const bool stable=g.entryFrame&&
+            std::fabs(aim.targetXY[0]-g.entryX)<=2.5f&&std::fabs(aim.targetXY[1]-g.entryY)<=2.5f&&
+            std::fabs(aim.cursorXY[0]-g.entryCursorX)<=2.5f&&std::fabs(aim.cursorXY[1]-g.entryCursorY)<=2.5f&&
+            std::fabs(aim.terrainScale-g.entryScale)<=0.001f&&autoStockFrame.marker==g.entryMarker;
+        if(!stable){g.entryStable=now;g.entrySamples=1;}
+        else ++g.entrySamples;
+        g.entryFrame=sample;g.entryX=aim.targetXY[0];g.entryY=aim.targetXY[1];
+        g.entryCursorX=aim.cursorXY[0];g.entryCursorY=aim.cursorXY[1];
+        g.entryScale=aim.terrainScale;g.entryMarker=autoStockFrame.marker;
+        if(g.entrySamples<4||now-g.entryStable<uint32_t(OSMillisecondsToTicks(180))||
+           now-stockPanRequestTick<uint32_t(OSMillisecondsToTicks(850)))return;
+    }
     if(stage==2) {
         stockPanState=3;stockPanHoldTick=now;stockPanPulseMs=stockPanNeutralTick=0;
         stockPanMisses=stockPanPulseCount=stockPanNoMotion=stockPanLastPulseMs=0;stockPanGain=0;
