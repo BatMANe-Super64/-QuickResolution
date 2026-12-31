@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.52 — eased, feedback-controlled touchscreen map pans.
+// Super64 Sheikah Slate U v0.1.53 — glide through intermediate native marker snaps.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.52");
+WUPS_PLUGIN_VERSION("0.1.53");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -230,12 +230,14 @@ static std::atomic<bool> menuAimActive{false},menuSnapCollect{false};
 static std::atomic_flag menuAimGate=ATOMIC_FLAG_INIT;
 // One continuous native stick command; shared by touch pan and automatic terrain alignment.
 struct CursorGlide {
-    uint32_t frame=0,drive=0,progress=0,settle=0,reverse=0;
+    uint32_t frame=0,drive=0,progress=0,settle=0,reverse=0,passTick=0;
+    uintptr_t marker=0;
     float x=0,y=0,vx=0,vy=0,outX=0,outY=0,best=10000.0f,floor=0.32f;
     bool velocity=false,started=false;
 };
 struct MenuAim {
     CursorGlide glide;
+    uintptr_t glideMarker=0;
     unsigned xy; uint32_t start,frame,progress;
     uintptr_t map,terrain;
     float localX,localY,scale,dx,dy,best;
@@ -4795,21 +4797,38 @@ static float smoothClamp(float v,float lo,float hi) {return v<lo?lo:v>hi?hi:v;}
 // frame, not per VPAD poll; otherwise fast polls make the pan appear stalled.
 // The native cursor/camera still owns every position and its own damping.
 // Result: 0 driving/settling, 1 stable arrival, 2 no measurable progress.
+// Only trust the native selection receiver and a self-consistent marker
+// record. This is a read-only hint; never disable or patch game snapping.
+static uintptr_t glideSelectedMarker(const UI& ui) {
+    if(!ui.modeOK||ui.mapMode!=1||!ui.screen)return 0;
+    const auto receiver=readMapReceiver(ui.screen);
+    if(!receiver)return 0;
+    const auto wrapper=readPtr(receiver+0x2a8u);
+    const auto record=wrapper?readPtr(wrapper+8u):0;
+    return record&&readPtr(record)==wrapper?wrapper:0;
+}
 static unsigned advanceCursorGlide(CursorGlide& g,uint32_t now,uint32_t frame,
-                                    float dx,float dy,float tolerance,float& outX,float& outY) {
+                                    float dx,float dy,float tolerance,uintptr_t marker,float& outX,float& outY) {
     const float d=std::sqrt(dx*dx+dy*dy);
     outX=outY=0;
     if(!std::isfinite(d)||!frame)return 2;
     if(!g.started){
         g.started=true;g.frame=frame;g.x=dx;g.y=dy;g.best=d;g.drive=now;g.progress=now;
     }
+    const bool intermediate=d>std::fmax(46.0f,tolerance*4.0f);
+    const bool markerChange=marker!=g.marker;
+    if(intermediate&&markerChange&&(marker||g.marker))g.passTick=now;
+    g.marker=marker;
     if(frame!=g.frame){
         const auto ms=uint32_t(OSTicksToMilliseconds(uint32_t(frame-g.frame)));
         if(ms>=8&&ms<=150){
             const float vx=smoothClamp((g.x-dx)/float(ms),-4.0f,4.0f);
             const float vy=smoothClamp((g.y-dy)/float(ms),-4.0f,4.0f);
             const float blend=g.velocity?smoothClamp(float(ms)/80.0f,0.18f,0.65f):1.0f;
-            g.vx+=(vx-g.vx)*blend;g.vy+=(vy-g.vy)*blend;g.velocity=true;
+            // A snap discontinuously relocates the focus. Do not treat
+            // that position jump as real camera momentum and brake for it.
+            if(intermediate&&markerChange){g.vx*=0.70f;g.vy*=0.70f;}
+            else {g.vx+=(vx-g.vx)*blend;g.vy+=(vy-g.vy)*blend;g.velocity=true;}
             if(g.x*dx+g.y*dy<0.0f&&d<tolerance*3.0f)g.reverse=now;
         }else if(ms>150){g.velocity=false;g.vx=g.vy=0;}
         g.x=dx;g.y=dy;g.frame=frame;
@@ -4842,6 +4861,16 @@ static unsigned advanceCursorGlide(CursorGlide& g,uint32_t now,uint32_t frame,
     // A native dead zone may make a gentle command ineffective. Raise its
     // floor only after observed lack of motion; don't jump to a high pulse.
     const auto stalled=now-g.progress;
+    // Carry through a native object pickup instead of briefly slowing to
+    // its snapped focus. Only apply away from the destination; the final
+    // easing curve and intentional object targeting stay intact.
+    if(intermediate&&marker&&closing<0.045f&&current>0.30f&&
+       stalled>uint32_t(OSMillisecondsToTicks(85)))g.passTick=now;
+    if(intermediate&&g.passTick&&now-g.passTick<uint32_t(OSMillisecondsToTicks(150))){
+        const float t=smoothClamp((d-46.0f)/55.0f,0.0f,1.0f);
+        const float carry=0.38f+0.52f*t;
+        want=std::fmax(want,carry);
+    }
     if(remaining>0.0f&&!g.reverse&&speed<0.025f&&stalled>uint32_t(OSMillisecondsToTicks(220))){
         const float ms=float(OSTicksToMilliseconds(stalled));
         g.floor=smoothClamp(0.32f+(ms-220.0f)*0.00075f,0.32f,0.72f);
@@ -5002,7 +5031,8 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     }
     if(automatic&&stockSmoothPhase!=3){
         float x=0,y=0;
-        const unsigned result=advanceCursorGlide(stockGlide,now,frame,dx,dy,tolerance,x,y);
+        const auto marker=(!stockGlide.started||frame!=stockGlide.frame)?glideSelectedMarker(ui):stockGlide.marker;
+        const unsigned result=advanceCursorGlide(stockGlide,now,frame,dx,dy,tolerance,marker,x,y);
         if(result==1){completeStockAlignment(now,error);return;}
         if(result==0){p.leftStick.x=x;p.leftStick.y=y;return;}
         // Only genuine stall falls back to the proven alignment recovery.
@@ -5895,7 +5925,7 @@ static void updateMenuAim() {
             a.velocityValid=true;
         }else if(ms>150)a.velocityValid=false;
     }
-    a.dx=dx;a.dy=dy;
+    a.dx=dx;a.dy=dy;a.glideMarker=glideSelectedMarker(ui);
     if(error+0.75f<a.best){a.best=error;a.progress=now;}
     if(!a.released)a.progress=now;
     const float tolerance=a.snapped?6.0f:10.0f;
@@ -5994,7 +6024,7 @@ static void serviceMenuAim(VPADStatus* b,unsigned count) {
     if(!fresh||!a.frame||now-a.frame>uint32_t(OSMillisecondsToTicks(100))){menuAimDrive=0;return;}
     const float tol=a.snapped?6.0f:8.0f;
     float x=0,y=0;
-    const unsigned result=advanceCursorGlide(a.glide,now,a.frame,a.dx,a.dy,tol,x,y);
+    const unsigned result=advanceCursorGlide(a.glide,now,a.frame,a.dx,a.dy,tol,a.glideMarker,x,y);
     if(result){menuAimActive=false;menuAimDrive=0;return;}
     const uint32_t packed=(uint32_t(uint16_t(int16_t(x*32767.0f)))<<16)|
                            uint32_t(uint16_t(int16_t(y*32767.0f)));
