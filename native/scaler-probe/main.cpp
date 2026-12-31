@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.63 — Passive TV and DRC pipeline mapping.
+// ScalerProbe v0.9.65 — Passive TV/DRC output-interface mapping.
 #include <coreinit/screen.h>
 #include <coreinit/foreground.h>
 #include <coreinit/time.h>
@@ -1153,6 +1153,37 @@ static bool homeCapture(FILE* f,const char* stage) {
       fprintf(f,"COEFF %u %u %u %08lX %08lX\n",b,p,k,(unsigned long)words[b][p][k],(unsigned long)next[b][p][k]);
     return journal(f)&&ok;
 }
+// DVO word indices and field definitions: GaryOderNichts/OpenDMCUFirm,
+// source/dc_registers.h and source/dvo.c, commit 432e9479a78c49480ff6d1a153c3d5e5a477f05d.
+// Convert word indices to the existing Espresso DC byte-address aperture.
+// Native DVO bit semantics are a hypothesis until corroborated on hardware.
+static bool captureOutputInterfaces(FILE* f) {
+    struct Reg { const char* name; unsigned index; };
+    static constexpr Reg regs[] = {
+        {"DVOA_ENABLE",0x1C20u},{"DVOA_CONFIG",0x1C26u},
+        {"DVOB_ENABLE",0x1C30u},{"DVOB_CONFIG",0x1C36u}
+    };
+    uint32_t samples[2][4]{};
+    if(fprintf(f,"DVO_BEGIN READ_ONLY source=OpenDMCUFirm native_semantics=UNVERIFIED\n")<0 || !journal(f)) return false;
+    for(unsigned t=0;t<2;t++){
+        if(t) OSSleepTicks(OSMillisecondsToTicks(32));
+        for(unsigned j=0;j<4;j++){
+            const uintptr_t addr=0xFC200000u+4u*regs[j].index;
+            // Journal the exact attempted address before touching new MMIO.
+            if(fprintf(f,"DVO_READ sample=%u %s index=%04X addr=%08lX\n",t,regs[j].name,regs[j].index,(unsigned long)addr)<0 || !journal(f)) return false;
+            samples[t][j]=rd(addr);
+            if(fprintf(f,"DVO_VALUE sample=%u %s raw=%08lX\n",t,regs[j].name,(unsigned long)samples[t][j])<0 || !journal(f)) return false;
+        }
+    }
+    for(unsigned port=0;port<2;port++){
+        const unsigned j=port*2;
+        const uint32_t en=samples[1][j],cfg=samples[1][j+1];
+        fprintf(f,"DVO_SUMMARY %s enable=%08lX config=%08lX enabled_bit0=%u encoding_bit8=%u rgb_config_bit2=%u stable=%u\n",
+            port?"B":"A",(unsigned long)en,(unsigned long)cfg,unsigned(en&1u),unsigned((en>>8)&1u),
+            unsigned((cfg>>2)&1u),unsigned(samples[0][j]==en && samples[0][j+1]==cfg));
+    }
+    return fprintf(f,"DVO_END\n")>0 && !ferror(f) && journal(f);
+}
 // Only sample offsets used by dualCapture, chromaProbe and the colour lab.
 // No coefficient or LUT data ports. Unknown fields remain raw observations.
 static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
@@ -1202,6 +1233,7 @@ static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
     }
     fprintf(f,"SELECTOR TV %08lX DRC %08lX (passive read only)\n",
         (unsigned long)values[1][0][23],(unsigned long)values[1][1][23]);
+    if(extended && !captureOutputInterfaces(f)) return false;
     return !ferror(f) && fprintf(f,"END %u\n",seq)>0 && journal(f);
 }
 int main() {
@@ -1221,7 +1253,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.63 DUAL SCALER LAB READ ONLY\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.65 DUAL SCALER LAB READ ONLY DVO OUTPUT\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
