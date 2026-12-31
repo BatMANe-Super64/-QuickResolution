@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.68 — restore v0.1.63 automatic map steering.
+// Super64 Sheikah Slate U v0.1.69 — preserve automatic steering through intermediate town buildings.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.68");
+WUPS_PLUGIN_VERSION("0.1.69");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -715,7 +715,9 @@ static AutoStockFrame autoStockFrame{}; // openMapGate
 // Only automatic live-map routes use this controller. Full-map touch keeps CursorGlide.
 struct AutoRouteDrive {
     uint32_t frame=0,drive=0,progress=0,quiet=0,escape=0,escapeLast=0,missing=0;
-    uint32_t flipX=0,flipY=0,courseTick=0,detourTick=0;
+    uint32_t flipX=0,flipY=0,courseTick=0,detourTick=0,buildingPassTick=0,buildingPassLast=0;
+    uintptr_t buildingPassMarker=0;
+    float buildingPassX=0,buildingPassY=0;
     uint32_t entryFrame=0,entryStable=0;
     unsigned entrySamples=0;
     float entryX=0,entryY=0,entryCursorX=0,entryCursorY=0,entryScale=0;
@@ -5211,6 +5213,22 @@ static bool serviceSmoothApproach(VPADStatus& p,uint32_t now,float dx,float dy,f
     }
     return true;
 }
+// The selected map marker is a native wrapper. Only recognize the
+// confirmed town/shop classes, not shrines, pins, stamps or objectives.
+static bool autoTownBuilding(uintptr_t wrapper,const ActionTarget& target){
+    if(!wrapper||readPtr(wrapper)!=wrapper+0x28u)return false;
+    const auto record=readPtr(wrapper+8u);
+    if(!record||readPtr(record)!=wrapper)return false;
+    const auto pane=wrapper+0x80u;
+    if((target.shrine.markerValid&&target.shrine.record==record)||target.markerPane==pane)return false;
+    char name[25]{};copyPaneName(name,pane);
+    if(strncmp(name,"Pa_MapIcon",10))return false;
+    const auto kind=name+10;
+    return !strncmp(kind,"Shop",4)||!strncmp(kind,"Labo",4)||
+           !strncmp(kind,"House",5)||!strncmp(kind,"Building",8)||
+           !strncmp(kind,"Village",7)||!strncmp(kind,"Town",4)||
+           !strncmp(kind,"Yadoya",6)||!strncmp(kind,"Stable",6);
+}
 static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     if(requestMinus||!stockPanState.load(std::memory_order_relaxed)||openMapGate.test_and_set())return;
     struct Unlock { ~Unlock(){openMapGate.clear();} } unlock;
@@ -5318,6 +5336,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         const auto resetDrive=[&](){
             g.started=false;g.frame=g.drive=g.progress=g.quiet=g.escape=g.escapeLast=0;
             g.flipX=g.flipY=g.courseTick=g.detourTick=0;
+            g.buildingPassTick=g.buildingPassLast=0;g.buildingPassMarker=0;
             g.escapes=g.detours=0;g.outX=g.outY=g.closing=0;
         };
         if(exactPin&&!pinArrived&&g.zoomPhase==0&&scale>=0.005f&&
@@ -5387,6 +5406,24 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             if(error+1.25f<g.best){g.best=error;g.progress=now;}
         }
         const uint32_t stalled=now-g.progress;
+        // Keep the established forward direction across an incidental town
+        // building pickup. Never change native snapping or the final approach.
+        const float passThreshold=std::fmax(48.0f,tolerance*4.0f);
+        if(error<=passThreshold)g.buildingPassTick=0;
+        if(newFrame&&error>passThreshold&&marker&&autoTownBuilding(marker,stockPanTarget)&&
+           (!g.buildingPassLast||now-g.buildingPassLast>=uint32_t(OSMillisecondsToTicks(350)))&&
+           (switched||stalled>uint32_t(OSMillisecondsToTicks(150)))){
+            const float len=std::sqrt(g.ux*g.ux+g.uy*g.uy);
+            if(len>0.1f&&(g.ux*dx+g.uy*dy)>0.15f*len*error){
+                g.buildingPassTick=g.buildingPassLast=now;g.buildingPassMarker=marker;
+                g.buildingPassX=g.ux/len;g.buildingPassY=g.uy/len;
+                g.flipX=g.flipY=0;
+            }
+        }
+        const bool buildingPass=g.buildingPassTick&&error>passThreshold&&
+           now-g.buildingPassTick<uint32_t(OSMillisecondsToTicks(220))&&
+           (g.buildingPassX*dx+g.buildingPassY*dy)>0.15f*error;
+        if(!buildingPass)g.buildingPassTick=0;
         // At a proven empty terrain destination, let native damping settle
         // before granting the existing strictly validated single-A ticket.
         if(!pin&&!marker&&error<=tolerance){
@@ -5399,7 +5436,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         g.quiet=0;
         // Escape a nearby wrong focus in one continuous direction, not a
         // fresh correction on each snap. Space attempts out, bound retries.
-        if(!g.escape&&marker&&error<85.0f&&error>tolerance&&
+        if(!buildingPass&&!g.escape&&marker&&error<85.0f&&error>tolerance&&
            stalled>uint32_t(OSMillisecondsToTicks(180))&&g.escapes<2&&
            (!g.escapeLast||now-g.escapeLast>uint32_t(OSMillisecondsToTicks(350)))){
             g.escape=now;g.escapeLast=now;++g.escapes;
@@ -5417,7 +5454,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         // recomputing both stick axes on every intermediate icon capture.
         // A stalled course gets a bounded offset to break a snap triangle.
         const bool cruise=pin&&error>110.0f;
-        if(cruise&&newFrame){
+        if(cruise&&newFrame&&!buildingPass){
             if(error+45.0f<g.detourBest){g.detourBest=error;g.detours=0;}
             if(g.detourTick&&now-g.detourTick>=uint32_t(OSMillisecondsToTicks(650))){
                 g.detourTick=0;g.courseTick=0;
@@ -5438,7 +5475,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             g.dx=dx;g.dy=dy;
         }
         if(!cruise){g.detourTick=0;g.courseTick=0;}
-        if(newFrame&&!escaping&&!cruise){
+        if(newFrame&&!escaping&&!cruise&&!buildingPass){
             float tx=error>0.001f?dx/error:0,ty=error>0.001f?dy/error:0;
             // Don't fight over the minor axis while the major axis moves
             // through a town's tightly packed native snap targets.
@@ -5468,6 +5505,10 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         if(escaping)strength=0.72f;
         else if(stalled>uint32_t(OSMillisecondsToTicks(250))&&error>tolerance)
             strength=std::fmax(strength,smoothClamp(0.50f+float(OSTicksToMilliseconds(stalled))*0.00018f,0.50f,0.76f));
+        if(buildingPass){
+            g.ux=g.buildingPassX;g.uy=g.buildingPassY;
+            strength=std::fmax(strength,0.86f);
+        }
         if(error<=tolerance)strength=0;
         const float dt=smoothClamp(float(OSTicksToMilliseconds(uint32_t(now-g.drive))),1.0f,55.0f);
         g.drive=now;
