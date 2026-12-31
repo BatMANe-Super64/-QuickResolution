@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.67 — DVO/TVE capture with live HD activation.
+// ScalerProbe v0.9.68 — DVO/TVE capture with same-mode 720p activation.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -75,7 +75,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,"MINUS page | A map | X capture | Y HD cycle");
+  OSScreenPutFontEx(screen,1,2,"MINUS page | A map | X capture | Y 720p reapply");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1320,35 +1320,29 @@ static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
 // User-triggered normal AVM mode cycle. No TVE calls, direct experimental
 // register writes, persistent AVM configuration writes or title relaunch.
 static bool cycleHdForRgb(FILE* f) {
-    if(fprintf(f,"HD_CYCLE_BEGIN 720p->1080p->720p LIVE_ONLY\n")<0 || !journal(f)) return false;
+    if(fprintf(f,"HD_REAPPLY_BEGIN 720p->720p LIVE_ONLY\n")<0 || !journal(f)) return false;
     AVMTvResolution current{};
     AVMTvAspectRatio ratio{};
     TVEPort port{};
     const bool initial=AVMGetTVScanMode(&current) && AVMGetTVAspectRatio(&ratio) && AVMGetCurrentPort(&port);
-    fprintf(f,"HD_CYCLE_INITIAL mode=%u aspect=%u port=%u valid=%u\n",unsigned(current),unsigned(ratio),unsigned(port),unsigned(initial));
+    fprintf(f,"HD_REAPPLY_INITIAL mode=%u aspect=%u port=%u valid=%u\n",unsigned(current),unsigned(ratio),unsigned(port),unsigned(initial));
     if(!journal(f) || !initial || current!=AVM_TV_RESOLUTION_720P || ratio!=AVM_TV_ASPECT_RATIO_16_9 ||
        port!=TVE_PORT_HDMI || rd(EN)!=0 || rd(D2+0x10)!=0) {
-        fprintf(f,"HD_CYCLE_REFUSED expected 720p 16:9 HDMI and both scalers disabled\n");journal(f);return false;
+        fprintf(f,"HD_REAPPLY_REFUSED expected 720p 16:9 HDMI and both scalers disabled\n");journal(f);return false;
     }
     if(!captureNativeHdmi(f) || !tveFullPatchVerified) {
-        fprintf(f,"HD_CYCLE_REFUSED full RGB instruction pair not verified\n");journal(f);return false;
+        fprintf(f,"HD_REAPPLY_REFUSED full RGB instruction pair not verified\n");journal(f);return false;
     }
-    if(fprintf(f,"HD_CYCLE_SET 1080p\n")<0 || !journal(f)) return false;
-    const int32_t up=AVMSetTVScanResolution(AVM_TV_RESOLUTION_1080P);
+    // The 1080p excursion in v0.9.67 glitched the TV scanout.
+    // Try only reapplying the already-active native 720p mode; no fallback
+    // mode changes when AVM treats same-mode requests as no-ops.
+    if(fprintf(f,"HD_REAPPLY_SET 720p\n")<0 || !journal(f)) return false;
+    const int32_t rc=AVMSetTVScanResolution(AVM_TV_RESOLUTION_720P);
     OSSleepTicks(OSMillisecondsToTicks(1800));
-    AVMTvResolution high{};
-    AVMGetTVScanMode(&high);
-    fprintf(f,"HD_CYCLE_1080 result=%ld mode=%u ready=%u\n",(long)up,unsigned(high),unsigned(AVMIsAVOutReady()));
-    journal(f);
-    // Always attempt to return to the original live resolution, even on error.
-    fprintf(f,"HD_CYCLE_SET 720p\n");journal(f);
-    const int32_t down=AVMSetTVScanResolution(AVM_TV_RESOLUTION_720P);
-    OSSleepTicks(OSMillisecondsToTicks(1800));
-    AVMTvResolution restored{};
-    AVMGetTVScanMode(&restored);
-    const bool ok=up==0 && high==AVM_TV_RESOLUTION_1080P &&
-        down==0 && restored==AVM_TV_RESOLUTION_720P;
-    fprintf(f,"HD_CYCLE_END result=%ld mode=%u ready=%u success=%u\n",(long)down,unsigned(restored),
+    AVMTvResolution after{};
+    const bool modeValid=AVMGetTVScanMode(&after);
+    const bool ok=rc==0 && modeValid && after==AVM_TV_RESOLUTION_720P;
+    fprintf(f,"HD_REAPPLY_END result=%ld mode=%u ready=%u success=%u\n",(long)rc,unsigned(after),
         unsigned(AVMIsAVOutReady()),unsigned(ok));journal(f);
     return ok;
 }
@@ -1369,7 +1363,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.67 DVO + TVE OUTPUT / LIVE HD CYCLE\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.68 DVO + TVE OUTPUT / 720P REAPPLY\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1383,11 +1377,11 @@ int main() {
         }
         const bool cycle=foreground && input && (pad.trigger&VPAD_BUTTON_Y);
         if(cycle){
-          draw("HD cycle - please wait");
+          draw("720p reapply - please wait");
           const bool switched=ready && cycleHdForRgb(f);
           if(ready) fprintf(f,"PATTERN page=%u TV source=1280x720 DRC source=854x480\n",patternPage);
-          const bool saved=ready && dualCapture(f,"HD_CYCLE_RESULT",true,++captures);
-          draw(!saved?"Log failed":switched?"HD cycle complete - capture saved":"HD cycle refused/failed - log saved");
+          const bool saved=ready && dualCapture(f,"HD_REAPPLY_RESULT",true,++captures);
+          draw(!saved?"Log failed":switched?"720p reapplied - see log":"720p reapply refused/failed - log saved");
           break;
         }
         const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
