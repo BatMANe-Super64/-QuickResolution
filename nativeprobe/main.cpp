@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.55 — refine live GamePad map horizontal aspect.
+// Super64 Sheikah Slate U v0.1.56 — calibrate live GamePad tap-to-world distance.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.55");
+WUPS_PLUGIN_VERSION("0.1.56");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -2841,14 +2841,17 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
     const float cx=(a.bounds[0]+a.bounds[2])*0.5f,cz=(a.bounds[1]+a.bounds[3])*0.5f;
     const float tol=width*0.005f>1.0f?width*0.005f:1.0f;
     if(std::fabs(cx-a.playerWorld[0])>tol||std::fabs(cz-a.playerWorld[2])>tol)return;
-    // Square native capture: use an isotropic world scale, with positive model Y
-    // pointing north. The log proves inverse zoom scaling, not absolute marker
-    // positions; this is a candidate for a visual native-map centering test.
+    // The 192x192 logical native capture is isotropic. The map manager's
+    // 740:460 bounds include a wider horizontal world window; the visible
+    // capture scale follows its height, not its full bounding width.
+    // Using width for both axes overshot by 740/460 (about 61%).
+    // The inverse widescreen projection was already applied at hit-test time.
     const float ix=status==1?a.iconX:a.touchX,iy=status==1?a.iconY:a.touchY;
     if(!std::isfinite(ix)||!std::isfinite(iy)||std::fabs(ix)>96.0f/(f.aspectProjection?slateAspectX:1.0f)||std::fabs(iy)>96.0f)return;
-    actionTarget.world[0]=cx+(ix-a.playerX)*width/192.0f;
+    const float worldPerUnit=height/192.0f;
+    actionTarget.world[0]=cx+(ix-a.playerX)*worldPerUnit;
     actionTarget.world[1]=a.playerWorld[1]; // OpenMap takes Vec3; elevation is not a warp destination
-    actionTarget.world[2]=cz-(iy-a.playerY)*width/192.0f;
+    actionTarget.world[2]=cz-(iy-a.playerY)*worldPerUnit;
     if(strstr(a.name,"Player")) {
         // First trial is exact Link position rather than estimated from marker.
         for(unsigned i=0;i<3;++i)actionTarget.world[i]=a.playerWorld[i];
