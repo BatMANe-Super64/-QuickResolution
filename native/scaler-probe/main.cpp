@@ -1,8 +1,11 @@
-// ScalerProbe v0.9.65 — Passive TV/DRC output-interface mapping.
+// ScalerProbe v0.9.66 — Passive DVO and native HDMI state capture.
 #include <coreinit/screen.h>
 #include <coreinit/foreground.h>
 #include <coreinit/time.h>
 #include <coreinit/thread.h>
+#include <coreinit/dynload.h>
+#include <coreinit/memorymap.h>
+#include <coreinit/memory.h>
 #include <proc_ui/procui.h>
 #include <vpad/input.h>
 #include <whb/sdcard.h>
@@ -1184,6 +1187,79 @@ static bool captureOutputInterfaces(FILE* f) {
     }
     return fprintf(f,"DVO_END\n")>0 && !ferror(f) && journal(f);
 }
+// Use the validated native TVE probe signatures from QuickResolution's
+// experiment/full-rgb-native branch. Only inspect mapped code/data; never call
+// TVESetForceRGBMode, TVESetAll, I2C functions or resolution setters.
+static bool tveReadWord(FILE* f,const char* name,uint32_t addr,uint32_t& value) {
+    const bool valid=addr && !(addr&3u) && OSIsAddressValid(addr);
+    if(fprintf(f,"TVE_READ %s addr=%08lX valid=%u\n",name,(unsigned long)addr,unsigned(valid))<0 || !journal(f) || !valid) return false;
+    value=rd(addr);
+    return fprintf(f,"TVE_WORD %s raw=%08lX\n",name,(unsigned long)value)>0 && journal(f);
+}
+static uint32_t tveExportImpl(FILE* f,OSDynLoad_Module module,const char* name) {
+    void* ptr=nullptr;
+    const int32_t rc=OSDynLoad_FindExport(module,OS_DYNLOAD_EXPORT_FUNC,name,&ptr);
+    uint32_t addr=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+    if(fprintf(f,"TVE_EXPORT %s rc=%ld addr=%08lX\n",name,(long)rc,(unsigned long)addr)<0 || !journal(f) || rc!=0) return 0;
+    uint32_t op=0;
+    if(!tveReadWord(f,name,addr,op)) return 0;
+    if((op&0xFC000002u)==0x48000000u)
+        addr+=static_cast<int32_t>((op&0x03FFFFFCu)<<6)>>6;
+    return addr && !(addr&3u) && OSIsAddressValid(addr)?addr:0;
+}
+static bool captureNativeHdmi(FILE* f) {
+    if(fprintf(f,"TVE_BEGIN READ_ONLY driver_cache_not_physical_signal\n")<0 || !journal(f)) return false;
+    OSDynLoad_Module module{};
+    const int32_t rc=OSDynLoad_Acquire("tve.rpl",&module);
+    if(fprintf(f,"TVE_ACQUIRE rc=%ld\n",(long)rc)<0 || !journal(f) || rc!=0 || !module){
+        if(rc==0 && module) OSDynLoad_Release(module);
+        return fprintf(f,"TVE_END available=0\n")>0 && journal(f);
+    }
+    bool captured=false;
+    // The original probe used these same relocated instruction signatures on
+    // this console. Fail closed on any mismatch; no scanning unknown memory.
+    do {
+        const uint32_t impl=tveExportImpl(f,module,"TVESetForceRGBMode");
+        uint32_t first=0,second=0;
+        if(!impl || !tveReadWord(f,"impl0",impl,first) || !tveReadWord(f,"impl1",impl+4,second) ||
+           (first&0xFFFF0000u)!=0x3D800000u ||
+           ((second&0xFFFF0000u)!=0x906C0000u && (second&0xFFFF0000u)!=0x918C0000u)) break;
+        const uint32_t delta=impl-0x020165FCu;
+        uint32_t fmtOp=0,aviOp=0;
+        if(!tveReadWord(f,"HD_format_instruction",delta+0x020166B4u,fmtOp) ||
+           !tveReadWord(f,"HD_AVI_instruction",delta+0x02016944u,aviOp)) break;
+        const bool stock=fmtOp==0x39800004u && aviOp==0x39000010u;
+        const bool full=fmtOp==0x39800005u && aviOp==0x39000018u;
+        fprintf(f,"TVE_PATCH_STATE %s\n",stock?"STOCK":full?"FULL_RGB":"UNKNOWN_OR_MIXED");
+        if(!journal(f) || (!stock && !full)) break;
+        uint32_t hi=0,lo=0,state=0,status=0;
+        if(!tveReadWord(f,"state_lis",delta+0x02000F58u,hi) ||
+           !tveReadWord(f,"state_lwz",delta+0x02000F60u,lo) ||
+           (hi&0xFFFF0000u)!=0x3C800000u || (lo&0xFFFF0000u)!=0x80840000u) break;
+        const uint32_t statePtr=((hi&0xFFFFu)<<16)+static_cast<int16_t>(lo&0xFFFFu);
+        if(!tveReadWord(f,"state_pointer",statePtr,state) || !state || state>0xFFFFFF00u ||
+           !tveReadWord(f,"state_status",state,status) || status!=6u) break;
+        uint32_t in=0,out=0,avi=0;
+        if(!tveReadWord(f,"input_format",state+0x78u,in) ||
+           !tveReadWord(f,"output_format",state+0x7Cu,out) ||
+           !tveReadWord(f,"AVI_packed",state+0xA4u,avi)) break;
+        const uint32_t setAll=tveExportImpl(f,module,"TVESetAll");
+        uint32_t mhi=0,mlo=0,mode=0;
+        bool modeValid=false;
+        if(setAll && tveReadWord(f,"mode_lis",setAll+0x28u,mhi) &&
+           tveReadWord(f,"mode_lwzu",setAll+0x2Cu,mlo) &&
+           (mhi&0xFFFF0000u)==0x3F600000u && (mlo&0xFFFF0000u)==0x841B0000u){
+            const uint32_t modeAddr=((mhi&0xFFFFu)<<16)+static_cast<int16_t>(mlo&0xFFFFu)+8u;
+            modeValid=tveReadWord(f,"cached_colour_mode",modeAddr,mode);
+        }
+        fprintf(f,"TVE_SUMMARY in=%lu out=%lu AVI_PB3=%02lX colour_mode_valid=%u colour_mode=%lu patch=%s\n",
+            (unsigned long)in,(unsigned long)out,(unsigned long)((avi>>8)&0xFFu),unsigned(modeValid),
+            (unsigned long)mode,full?"FULL":"STOCK");
+        captured=journal(f);
+    } while(false);
+    OSDynLoad_Release(module);
+    return fprintf(f,"TVE_END available=%u\n",unsigned(captured))>0 && !ferror(f) && journal(f);
+}
 // Only sample offsets used by dualCapture, chromaProbe and the colour lab.
 // No coefficient or LUT data ports. Unknown fields remain raw observations.
 static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
@@ -1234,6 +1310,7 @@ static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
     fprintf(f,"SELECTOR TV %08lX DRC %08lX (passive read only)\n",
         (unsigned long)values[1][0][23],(unsigned long)values[1][1][23]);
     if(extended && !captureOutputInterfaces(f)) return false;
+    if(extended && !captureNativeHdmi(f)) return false;
     return !ferror(f) && fprintf(f,"END %u\n",seq)>0 && journal(f);
 }
 int main() {
@@ -1253,7 +1330,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.65 DUAL SCALER LAB READ ONLY DVO OUTPUT\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.66 DUAL SCALER LAB READ ONLY DVO + TVE OUTPUT\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
