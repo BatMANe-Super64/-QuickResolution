@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.76 — stdio-only SD report export.
+// Super64 Sheikah Slate U v0.1.77 — guarded far-zoom native tile quality trial.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.76");
+WUPS_PLUGIN_VERSION("0.1.77");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -97,6 +97,10 @@ static std::atomic<uintptr_t> zoomManager{0};
 static std::atomic<int> zoomExpected{-1};
 static std::atomic<uint32_t> nativeZoomRefreshTick{0};
 static void installTerrainFileHooks();
+static bool installTerrainQualityHook();
+static bool terrainQualityTried=false;
+static std::atomic<unsigned> terrainQualityHook{0},terrainQualityPromoted{0};
+static std::atomic<unsigned> terrainQualityCalls[4]{};
 static std::atomic<int> terrainFileIntent{-1};
 static std::atomic<unsigned> terrainFileHooks{0};
 static bool terrainFileHooksTried=false;
@@ -1517,6 +1521,9 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     // game-data declaration allows -1..3, is non-save and defaults to -1.
     using SetScale=void(*)(int,uint32_t);
     if(direction){
+        // The resource-name hook is installed only after a fresh, verified live-map touch.
+        // It runs before the native request manager allocates or opens the resource.
+        installTerrainQualityHook();
         installTerrainFileHooks();
         terrainFileIntent=wanted;nativeZoomRefreshTick=uint32_t(OSGetTime());
     }else {nativeZoomRefreshTick=0;terrainFileIntent=-1;}
@@ -6129,7 +6136,8 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.76 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.77 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
         out.print("U-King text=%08X+%08X data=%08X+%08X read=%08X+%08X\n",m.text,m.textSize,m.data,m.dataSize,m.read,m.readSize);}
     for(unsigned z=0;z<4;++z){const auto& f=terrainDetailLevels[z];
@@ -8302,6 +8310,8 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             if(report==2){root.add(WUPSConfigItemStub::Create(std::string(row)));
                 snprintf(row,sizeof row,"SD method %u / error %d",terrainReportMethod.load(),terrainReportError.load());}
             root.add(WUPSConfigItemStub::Create(std::string(row)));
+            snprintf(row,sizeof row,"Tile quality: hook %u / upgraded %u / tier3 %u",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[3].load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
             if(phase==3){
                 snprintf(row,sizeof row,"Path strings %u / format %u; refs %u / %u",terrainPathCounts[0],terrainPathCounts[1],terrainRefTotals[0],terrainRefTotals[1]);
                 root.add(WUPSConfigItemStub::Create(std::string(row)));
@@ -8583,6 +8593,8 @@ ON_APPLICATION_START() {
     memset(terrainPathStrings,0,sizeof terrainPathStrings);memset(terrainPathCounts,0,sizeof terrainPathCounts);
     memset(terrainRefCounts,0,sizeof terrainRefCounts);memset(terrainRefTotals,0,sizeof terrainRefTotals);
     terrainFileIntent=-1;terrainFileHooks=0;terrainFileHooksTried=false;terrainFileGate.clear();
+    terrainQualityHook=terrainQualityPromoted=0;terrainQualityTried=false;
+    for(auto& calls:terrainQualityCalls)calls=0;
     terrainFileCount=terrainFileOverflow=0;terrainReportStatus=0;terrainReportMethod=0;terrainReportError=0;
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
@@ -8634,6 +8646,23 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
     if(native::enabled){native::resolutionColor(b,unsigned(slot),reinterpret_cast<uintptr_t>(__builtin_return_address(0)),reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));native::target(b,slot);}
     const auto* actual=native::enabled?native::hdChooseColor(b,unsigned(slot),reinterpret_cast<uintptr_t>(__builtin_return_address(0))):b;
     real_GX2SetColorBuffer(actual,slot);
+}
+// Native formatter at v208 02EF8164 takes coordinates, a numeric tile family,
+// and destination. The observed call body uses the third argument for the
+// family suffix before requesting the terrain resource. Forward all other
+// arguments/result exactly; never redirect a low-level FS request.
+DECL_FUNCTION(uintptr_t,TerrainQualityName,uint32_t x,uint32_t y,int tier,void* destination){
+    if(tier>=0&&tier<4)++native::terrainQualityCalls[tier];
+    if(tier==3&&native::terrainFileIntent.load()==0&&native::liveRoute.load()&&
+       native::state==native::recording&&native::hdRequested.load()&&
+       native::interiorScene.load()<2&&!native::preGameMirror.load()&&
+       !native::loadingMirrorState.load()&&!native::configMenuOpen.load()){
+        const auto tick=native::gameplaySourceTick.load(),now=uint32_t(OSGetTime());
+        if(tick&&now-tick<=uint32_t(OSMillisecondsToTicks(200))){
+            tier=2;++native::terrainQualityPromoted;
+        }
+    }
+    return real_TerrainQualityName(x,y,tier,destination);
 }
 DECL_FUNCTION(FSStatus,FSOpenFile,FSClient* client,FSCmdBlock* block,const char* path,const char* mode,FSFileHandle* handle,FSErrorFlag errorMask){
     native::observeTerrainFile(path,1,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
@@ -9267,6 +9296,30 @@ DECL_FUNCTION(void,GX2ClearBuffersEx,GX2ColorBuffer* b,GX2DepthBuffer* d,float r
     real_GX2ClearBuffersEx(b,d,r,g,bl,a,depth,stencil,mode);
 }
 namespace native {
+static bool installTerrainQualityHook(){
+    if(terrainQualityTried)return terrainQualityHook.load()==1;
+    terrainQualityTried=true;
+    if(!verified||!patcherReady||hookCount>=sizeof handles/sizeof handles[0])return false;
+    constexpr uintptr_t site=0x02EF8164u;
+    // Exact v208 hardware trace: the tail branch at +0x28C lands at this
+    // stack frame, followed by r3/r4/r6/r5 saves and the level comparison.
+    static constexpr uint32_t entry[]={0x9421FF10u,0x7C0802A6u,0xBF4100D8u,0x7C7A1B78u,
+        0x7C9B2378u,0x7CDC3378u,0x900100F4u,0x7CBD2B78u};
+    for(unsigned i=0;i<sizeof entry/sizeof entry[0];++i){uint32_t w=0;
+        const auto pc=translateText(site+4*i);if(!pc||!readWord(pc,w)||w!=entry[i]){terrainQualityHook=2;return false;}}
+    static constexpr unsigned checks[][2]={{0x02EF81C0u,0x2C1DFFFFu},{0x02EF81CCu,0x2C1D0000u},
+        {0x02EF81ECu,0x7FA5EB78u},{0x02EF82F8u,0x3884384Cu},{0x02EF8308u,0x481B8B09u},
+        {0x02EF83F0u,0x4BFFFD74u}};
+    for(const auto& c:checks){uint32_t w=0;const auto pc=translateText(c[0]);
+        if(!pc||!readWord(pc,w)||w!=c[1]){terrainQualityHook=2;return false;}}
+    static constexpr uint64_t ids[]={0x00050000101C9300ULL,0x00050000101C9400ULL,0x00050000101C9500ULL};
+    function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(
+        TerrainQualityName,ids,3,"U-King.rpx",site-0x02000000u,208,208);
+    bool active=false;
+    const auto result=FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active);
+    if(result!=FUNCTION_PATCHER_RESULT_SUCCESS){terrainQualityHook=3;return false;}
+    ++hookCount;terrainQualityHook=active?1u:3u;return active;
+}
 static void installTerrainFileHooks(){
     if(terrainFileHooksTried||!patcherReady||!verified)return;
     terrainFileHooksTried=true;
