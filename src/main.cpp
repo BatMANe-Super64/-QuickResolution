@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rgb-probe2");
+WUPS_PLUGIN_VERSION("v2.2-rgb-probe3");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -760,70 +760,8 @@ static bool patchNativeRGB(bool enable){
     rgbStatus=ok?(enable?"HDMI range: Full RGB driver patched":"HDMI range: Stock"):"HDMI range: patch refused";
     return ok;
 }
-static void loadRGB(){
-    uint32_t value=0;
-    if(WUPSStorageAPI_GetU32(nullptr,"nativeFullRGB",&value)==WUPS_STORAGE_ERROR_SUCCESS) rgbSaved=value==1;
-    rgbRequested=rgbSaved;
-}
-static bool saveRGB(){
-    if(WUPSStorageAPI_StoreU32(nullptr,"nativeFullRGB",rgbRequested?1u:0u)!=WUPS_STORAGE_ERROR_SUCCESS ||
-       WUPSStorageAPI_SaveStorage(false)!=WUPS_STORAGE_ERROR_SUCCESS) return false;
-    rgbSaved=rgbRequested;return true;
-}
-// Explicit same-mode reconfiguration only, after the existing scaler/colour restore.
-// The driver's config cache can otherwise skip transmitter reprogramming.
-static bool refreshNativeRGB(AVMTvResolution res,bool full){
-    if(!nativeHD(res)) return false;
-    OSDynLoad_Module tve{},avm{};
-    if(OSDynLoad_Acquire("tve.rpl",&tve)!=0 || !tve) return false;
-    bool ok=false;
-    const uint32_t impl=rgbImpl(tve,"TVESetForceRGBMode");
-    const uint32_t setAll=rgbImpl(tve,"TVESetAll");
-    using PortFn=uint32_t(*)();
-    void* port=nullptr;
-    if(impl && setAll && OSDynLoad_FindExport(tve,OS_DYNLOAD_EXPORT_FUNC,"TVEGetCurrentPort",&port)==0 &&
-       port && reinterpret_cast<PortFn>(port)()==0){
-        const uint32_t hi=impl-0x020165FCu+0x02000F58u;
-        const uint32_t lo=hi+8;
-        if(OSIsAddressValid(hi)&&OSIsAddressValid(lo)&&OSIsAddressValid(setAll+0x28)&&OSIsAddressValid(setAll+0x2C)){
-            const uint32_t a=rgbRead(hi),b=rgbRead(lo),c=rgbRead(setAll+0x28),d=rgbRead(setAll+0x2C);
-            auto addr=[](uint32_t x,uint32_t y){return ((x&0xFFFFu)<<16)+static_cast<int16_t>(y&0xFFFFu);};
-            if((a&0xFFFF0000u)==0x3C800000u && (b&0xFFFF0000u)==0x80840000u &&
-               (c&0xFFFF0000u)==0x3F600000u && (d&0xFFFF0000u)==0x841B0000u){
-                const uint32_t ptr=addr(a,b),mode=addr(c,d)+8;
-                if(OSIsAddressValid(ptr)&&OSIsAddressValid(mode)){
-                    const uint32_t state=rgbRead(ptr);
-                    if(state && OSIsAddressValid(state+0xA6)&&rgbRead(state)==6u &&
-                       rgbRead(state+0x78)==5u && rgbRead(state+0x7C)==(full?5u:4u) &&
-                       ((*reinterpret_cast<volatile const uint8_t*>(state+0xA6)&0x08u)!=0)==full){
-                        ok=true;
-                    } else if(state && OSIsAddressValid(state+0xA6)&&rgbRead(state)==6u &&
-                       rgbRead(state+0x78)==5u && rgbRead(mode)==2u &&
-                       OSDynLoad_Acquire("avm.rpl",&avm)==0 && avm){
-                        using ScanFn=int32_t(*)(uint32_t,uint32_t,int32_t);
-                        void* scan=nullptr;
-                        if(OSDynLoad_FindExport(avm,OS_DYNLOAD_EXPORT_FUNC,"AVMSetTVScanMode",&scan)==0 && scan){
-                            auto setCache=[](uint32_t at,uint32_t value){
-                                *reinterpret_cast<volatile uint32_t*>(at)=value;
-                                DCFlushRange(reinterpret_cast<void*>(at&~31u),32);
-                            };
-                            setCache(mode,0);setCache(state+0x78,4);
-                            ok=reinterpret_cast<ScanFn>(scan)(static_cast<uint32_t>(res),2u,0)==0;
-                            // On failure, only undo our sentinel values, not new driver state.
-                            if(!ok){
-                                if(rgbRead(mode)==0) setCache(mode,2);
-                                if(rgbRead(state+0x78)==4) setCache(state+0x78,5);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if(avm) OSDynLoad_Release(avm);
-    OSDynLoad_Release(tve);
-    return ok;
-}
+// Probe 3 intentionally keeps RGB selection in RAM only.
+// No forced AVM scan-mode call or TVE cache mutation.
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 constexpr uint32_t k480p43 = 0x100u; // Menu only, never passed to AVM.
@@ -913,6 +851,8 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
+    // Isolate the RGB instruction patch from AVM and title relaunch.
+    if(rgbRequested!=rgbSaved && gPendingResolution==gCurrentResolution) return;
     if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
@@ -1031,6 +971,17 @@ void ConfigMenuClosedCallback()
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;
     if(!incomingDisplayPending) colourChecks=0;
+    if(gApplyOnMenuClose && rgbRequested!=rgbSaved && gPendingResolution==gCurrentResolution){
+        gApplyOnMenuClose=false;
+        gRelaunchTitleId=0;
+        if(!nativeHD(gCurrentResolution) || exitRequested){
+            rgbStatus="HDMI range: requires active HD output";
+            rgbRequested=rgbSaved;
+        }else if(patchNativeRGB(rgbRequested)){
+            rgbSaved=rgbRequested;
+            rgbStatus=rgbSaved?"HDMI range: patched - change HD resolution to activate":"HDMI range: stock patch - change HD resolution";
+        }else rgbRequested=rgbSaved;
+    }
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
@@ -1064,10 +1015,15 @@ void ConfigMenuClosedCallback()
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
-    const uint32_t priorResolution=gCurrentResolution;
-    const bool priorRGB=rgbSaved && nativeHD(priorResolution);
-    const bool nextRGB=rgbRequested && nativeHD(gPendingResolution);
-    const bool rangeChanged=priorRGB!=nextRGB;
+    const bool priorRGB=rgbSaved && nativeHD(gCurrentResolution);
+    const bool nextRGB=rgbSaved && nativeHD(gPendingResolution);
+    // RGB changes must be tested separately from resolution switching.
+    if(rgbRequested!=rgbSaved){
+        rgbRequested=rgbSaved;
+        rgbStatus="HDMI range: apply RGB separately at current resolution";
+        exitRequested=false;
+        return;
+    }
     if(!patchNativeRGB(nextRGB)){
         exitRequested=false;
         return;
@@ -1077,21 +1033,6 @@ void ConfigMenuClosedCallback()
         patchNativeRGB(priorRGB);
         exitRequested=false;
         filterStatus="Resolution apply failed (AVM)";
-        return;
-    }
-    if(rangeChanged && priorResolution==gCurrentResolution && nativeHD(gCurrentResolution) &&
-       !refreshNativeRGB(static_cast<AVMTvResolution>(gCurrentResolution),nextRGB)){
-        patchNativeRGB(priorRGB);
-        refreshNativeRGB(static_cast<AVMTvResolution>(priorResolution),priorRGB);
-        rgbStatus="HDMI range: refresh refused - reboot";
-        exitRequested=false;
-        return;
-    }
-    if(rgbRequested!=rgbSaved && !saveRGB()){
-        rgbStatus="HDMI range: save failed - reboot";
-        patchNativeRGB(priorRGB && nativeHD(gCurrentResolution));
-        if(nativeHD(gCurrentResolution)) refreshNativeRGB(static_cast<AVMTvResolution>(gCurrentResolution),priorRGB);
-        exitRequested=false;
         return;
     }
 
@@ -1109,7 +1050,6 @@ void ConfigMenuClosedCallback()
 INITIALIZE_PLUGIN()
 {
     loadProfiles();
-    loadRGB();
     overlayReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     AVMTvResolution configuredResolution = kDefaultResolution;
     if (AVMReadSystemVideoResConfig(&configuredResolution) == 0 &&
@@ -1121,9 +1061,8 @@ INITIALIZE_PLUGIN()
             ? k480p43 : static_cast<uint32_t>(configuredResolution);
     }
     gPendingResolution = gCurrentResolution;
-    if(rgbSaved && nativeHD(gCurrentResolution)) patchNativeRGB(true);
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 2"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 3"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
