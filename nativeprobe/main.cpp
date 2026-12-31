@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.64 — isolate pin contact using completed-frame hit rectangles.
+// Super64 Sheikah Slate U v0.1.65 — sample live pin layout contact independently of shader uploads.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.64");
+WUPS_PLUGIN_VERSION("0.1.65");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -573,7 +573,7 @@ struct RenderedPinFrame {
     RenderedPinHit hits[renderedPinLimit]{};
 };
 static RenderedPinFrame renderedPinCache{};
-static std::atomic<unsigned> renderedPinCount{0},renderedPinLast{0};
+static std::atomic<unsigned> renderedPinCount{0},renderedPinLast{0},pinLayoutSeen{0},pinLayoutCached{0};
 struct MarkerFrame {
     uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
     Surface target;
@@ -584,7 +584,7 @@ struct MarkerFrame {
     bool eligible,sawPlaceholder,relocating,moved,suppressed,targetChanged;
     bool terrainScope,aspectProjection,secondaryPick;
     IconPickFrame pick;
-    unsigned renderedPins=0;
+    unsigned renderedPins=0,layoutPinsSeen=0,layoutPinsCached=0;
     RenderedPinHit pinHits[renderedPinLimit]{};
     unsigned navigationSeenCount,navigationMovedCount,navigationSuppressed;
     unsigned stampSample,stampDrawCalls,stampRelocatedCalls;
@@ -2826,9 +2826,13 @@ static void capturePanTrace(const PanInput& raw,const PanInput& rawLast,
         }
     }
 }
+static bool nativePinGroupName(const char* name) {
+    return name&&((!strncmp(name,"Pa_MapIcon",10)&&(strstr(name+10,"Pin")||strstr(name+10,"pin")))||
+                  !strncmp(name,"N_MapPin_",9)||!strncmp(name,"Pa_MapPin_",10));
+}
 static bool glowingPinName(const char* name) {
-    return name&&(!strncmp(name,"Pa_MapIconPin_",14)||!strcmp(name,"Pa_MapIconPin")||
-                  !strncmp(name,"P_PinIcon_",10));
+    return name&&(nativePinGroupName(name)||!strncmp(name,"P_PinIcon_",10)||
+                  !strncmp(name,"P_MapPin_",9)||!strncmp(name,"P_Pin_",6));
 }
 // Some user-pin records are not in the general world-marker table.
 // Accept the native draw's own private wrapper only when its exact
@@ -3243,7 +3247,9 @@ static void finishMarkerFrame() {
                 cache.hits[cache.count++]=h;
             }
         }
-        renderedPinCount=renderedPinCache.count;
+        if(renderedPinCache.count)renderedPinCount=renderedPinCache.count;
+        if(f.layoutPinsSeen)pinLayoutSeen=f.layoutPinsSeen;
+        if(f.layoutPinsCached)pinLayoutCached=f.layoutPinsCached;
     }
     navigationCache={};
     if(f.eligible&&f.cut1){
@@ -3547,7 +3553,7 @@ static uintptr_t livePinGroup(uintptr_t pane){
     for(unsigned depth=0;pane&&depth<12;++depth){
         if(pane==markerCache.root||pane==markerCache.child||pane==markerCache.cut)break;
         char name[25]{};copyPaneName(name,pane);
-        if(!strncmp(name,"Pa_MapIconPin_",14)||!strcmp(name,"Pa_MapIconPin"))return pane;
+        if(nativePinGroupName(name))return pane;
         const auto parent=readPtr(pane+0x0c);
         if(parent==pane)break;
         pane=parent;
@@ -3611,6 +3617,53 @@ static void scoreIconPick(const IconPickVisit& v) {
         }
     }
 }
+// The native pane callbacks are independent of the shader upload witness.
+static void cacheLayoutPin(uintptr_t pane,const char* name,uintptr_t group){
+    auto& f=markerFrame;
+    if(!f.eligible||!f.relocating||!f.sourceImage||f.target.image!=f.sourceImage||
+       f.target.w!=192||f.target.h!=192||!visiblePane(pane))return;
+    const bool isGroup=nativePinGroupName(name);
+    if(!isGroup&&strncmp(name,"P_",2))return;
+    if(!group&&!glowingPinName(name))return;
+    ++f.layoutPinsSeen;
+    if(f.renderedPins>=renderedPinLimit)return;
+    float model[12]{},anchor[12]{};
+    if(!readAffine(pane+0x48,model))return;
+    if(group&&!readAffine(group+0x48,anchor))return;
+    const float baseX=(group?anchor[3]:model[3])+f.rebase[0];
+    const float baseY=(group?anchor[7]:model[7])+f.rebase[1];
+    const float x=model[3]+f.rebase[0],y=model[7]+f.rebase[1];
+    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(baseX)||!std::isfinite(baseY))return;
+    const float bx=(96.0f-28.0f*192.0f/854.0f)/(f.aspectProjection?slateAspectX:1.0f);
+    const float by=96.0f-28.0f*192.0f/480.0f;
+    if(std::fabs(baseX)>192.0f||std::fabs(baseY)>192.0f)return;
+    RenderedPinHit h{};
+    h.pane=pane;h.group=group;h.secondary=f.secondaryPick;
+    h.x=x;h.y=y;h.baseX=baseX;h.baseY=baseY;
+    h.rx=10.0f;h.ry=12.0f;
+    if(!isGroup){
+        float size[2]{};
+        if(!sampleActionVector(pane+0x3c,size,2)||size[0]<=0||size[1]<=0||size[0]>256||size[1]>256)return;
+        h.rx=std::fmax(9.0f,std::fmin(30.0f,(std::fabs(model[0])*size[0]+std::fabs(model[1])*size[1])*0.5f)+4.0f);
+        h.ry=std::fmax(10.0f,std::fmin(48.0f,(std::fabs(model[4])*size[0]+std::fabs(model[5])*size[1])*0.5f)+4.0f);
+    }
+    copyPaneName(h.name,group?group:pane);
+    // Match only the existing clamp path; do not change any rendered model.
+    const bool stockPin=!strncmp(h.name,"Pa_MapIconPin_",14)||!strcmp(h.name,"Pa_MapIconPin")||
+                        !strncmp(h.name,"P_PinIcon_",10);
+    const float ratio=std::fmax(std::fabs(baseX)/bx,std::fabs(baseY)/by);
+    if(stockPin&&hdOwner()&&hdBound&&ratio>0.0f&&(ratio>1.0f||baseX*baseX+baseY*baseY>=66.0f*66.0f)){
+        h.x+=baseX/ratio-baseX;h.y+=baseY/ratio-baseY;
+        h.baseX=baseX/ratio;h.baseY=baseY/ratio;
+    }
+    for(unsigned i=0;i<f.renderedPins;++i){
+        const auto& old=f.pinHits[i];
+        if(old.pane==h.pane&&std::fabs(old.x-h.x)<0.25f&&std::fabs(old.y-h.y)<0.25f)return;
+    }
+    h.evidence=sampleShrineTouch(group?group:pane,h.name);
+    f.pinHits[f.renderedPins++]=h;
+    ++f.layoutPinsCached;
+}
 struct MarkerVisit {
     uintptr_t previous=0,pane=0,info=0,previousFocus=0,previousGroup=0;
     IconPickVisit sample;IconPickVisit* previousVisit=nullptr;
@@ -3624,15 +3677,21 @@ struct MarkerVisit {
         previousProMapScope=f.proMapScope;previousTerrainScope=f.terrainScope;
         if(f.proMapRoot&&pane==f.proMapRoot)f.proMapScope=true;
         if(f.relocating) {
+            char name[25]{};copyPaneName(name,pane);
+            if(nativePinGroupName(name)){
+                cacheLayoutPin(pane,name,pane);
+            }else if(!strncmp(name,"P_",2)){
+                const auto pin=livePinGroup(pane);
+                if(pin||glowingPinName(name))cacheLayoutPin(pane,name,pin);
+            }
             if(f.pick.active) {
                 auto& p=f.pick;pickScoped=true;previousGroup=p.group;previousVisit=p.visit;sample={};
-                char name[25]{};copyPaneName(name,pane);
                 if(iconGroupName(name))p.group=pane;
                 sample.pane=pane;sample.group=p.group;sample.secondary=f.secondaryPick;
                 if(!strncmp(name,"P_",2)){
                     const auto pin=livePinGroup(pane);
                     if(pin){sample.pin=true;sample.group=pin;}
-                    else if(!strncmp(name,"P_PinIcon_",10)){sample.pin=true;sample.group=0;}
+                    else if(glowingPinName(name)){sample.pin=true;sample.group=0;}
                 }
                 sample.candidate=sample.pin||(!f.secondaryPick&&iconLeafName(name,p.group));
                 p.visit=&sample;
@@ -7938,7 +7997,9 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             "Arm map edit test (temporary)",false,pendingMapEditProbe,mapEditProbeSettingChanged));
         {
             char row[100]{};
-            snprintf(row,sizeof row,"Pin contact: %u pictures / last %u",renderedPinCount.load(),renderedPinLast.load());
+            snprintf(row,sizeof row,"Pin contact: %u hits / last %u",renderedPinCount.load(),renderedPinLast.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
+            snprintf(row,sizeof row,"Pin layout: %u seen / %u cached",pinLayoutSeen.load(),pinLayoutCached.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             snprintf(row,sizeof row,"Live selector: P%u R%u ID%X Vis%u",liveSelectorPhase.load(),liveSelectorResult.load(),liveSelectorStateID.load(),liveSelectorVisible.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
