@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rgb-probe3");
+WUPS_PLUGIN_VERSION("v2.2-rgb-probe4");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -671,7 +671,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
 // Native HDMI HD range experiment. Based on the TVE format/AVI locations
 // documented by Masana1/full-rgb-tv-wiiu (GPL-3.0), commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0.
 // No display-controller, DMCU, or vWii-specific register writes.
-static bool rgbRequested=false, rgbSaved=false, rgbOwned=false;
+static bool rgbRequested=false, rgbSaved=false, rgbOwned=false, rgbArmed=false;
 static const char* rgbStatus="HDMI range: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair rgbOptions[]={
     {0,"Stock"},{1,"Full RGB (0-255, HD only)"}
@@ -721,15 +721,23 @@ static bool patchNativeRGB(bool enable){
         rgbStatus="HDMI range: TVE unavailable";return false;
     }
     bool ok=false;
+    const uint32_t impl=rgbImpl(module,"TVESetForceRGBMode");
+    // Read-only HDMI/native-HD verification: avoid invoking TVE exports.
     if(enable){
-        void* port=nullptr;
-        using PortFn=uint32_t(*)();
-        if(OSDynLoad_FindExport(module,OS_DYNLOAD_EXPORT_FUNC,"TVEGetCurrentPort",&port)!=0 ||
-           !port || reinterpret_cast<PortFn>(port)()!=0){
-            OSDynLoad_Release(module); rgbStatus="HDMI range: HDMI unavailable"; return false;
+        const uint32_t hi=impl-0x020165FCu+0x02000F58u, lo=hi+8;
+        if(!impl || !OSIsAddressValid(hi) || !OSIsAddressValid(lo)){
+            OSDynLoad_Release(module); rgbStatus="HDMI range: state unavailable"; return false;
+        }
+        const uint32_t a=rgbRead(hi), b=rgbRead(lo);
+        const uint32_t ptr=((a&0xFFFFu)<<16)+static_cast<int16_t>(b&0xFFFFu);
+        if((a&0xFFFF0000u)!=0x3C800000u || (b&0xFFFF0000u)!=0x80840000u || !OSIsAddressValid(ptr)){
+            OSDynLoad_Release(module); rgbStatus="HDMI range: state signature refused"; return false;
+        }
+        const uint32_t state=rgbRead(ptr);
+        if(!state || !OSIsAddressValid(state) || !OSIsAddressValid(state+0x78) || rgbRead(state)!=6u || rgbRead(state+0x78)!=5u){
+            OSDynLoad_Release(module); rgbStatus="HDMI range: active native HD unavailable"; return false;
         }
     }
-    const uint32_t impl=rgbImpl(module,"TVESetForceRGBMode");
     if(impl && OSIsAddressValid(impl+4) &&
        (rgbRead(impl)&0xFFFF0000u)==0x3D800000u &&
        ((rgbRead(impl+4)&0xFFFF0000u)==0x906C0000u ||
@@ -760,7 +768,7 @@ static bool patchNativeRGB(bool enable){
     rgbStatus=ok?(enable?"HDMI range: Full RGB driver patched":"HDMI range: Stock"):"HDMI range: patch refused";
     return ok;
 }
-// Probe 3 intentionally keeps RGB selection in RAM only.
+// Probe 4 intentionally keeps RGB selection in RAM only.
 // No forced AVM scan-mode call or TVE cache mutation.
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
@@ -852,7 +860,7 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
     // Isolate the RGB instruction patch from AVM and title relaunch.
-    if(rgbRequested!=rgbSaved && gPendingResolution==gCurrentResolution) return;
+    if((rgbRequested!=rgbSaved || rgbArmed) && gPendingResolution==gCurrentResolution) return;
     if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
@@ -939,7 +947,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
         root.add(WUPSConfigItemStub::Create(rgbStatus));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI RGB Range (staged until Apply)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI RGB Range (apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -971,16 +979,16 @@ void ConfigMenuClosedCallback()
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;
     if(!incomingDisplayPending) colourChecks=0;
-    if(gApplyOnMenuClose && rgbRequested!=rgbSaved && gPendingResolution==gCurrentResolution){
+    if(gApplyOnMenuClose && (rgbRequested!=rgbSaved || rgbArmed) && gPendingResolution==gCurrentResolution){
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
         if(!nativeHD(gCurrentResolution) || exitRequested){
             rgbStatus="HDMI range: requires active HD output";
-            rgbRequested=rgbSaved;
-        }else if(patchNativeRGB(rgbRequested)){
-            rgbSaved=rgbRequested;
-            rgbStatus=rgbSaved?"HDMI range: patched - change HD resolution to activate":"HDMI range: stock patch - change HD resolution";
-        }else rgbRequested=rgbSaved;
+            rgbRequested=rgbSaved;rgbArmed=false;
+        }else{
+            rgbArmed=rgbRequested!=rgbSaved;
+            rgbStatus=rgbArmed?"HDMI range: armed - launch another Wii U title":"HDMI range: selection unchanged";
+        }
     }
     if (!gApplyOnMenuClose)
     {
@@ -1015,22 +1023,14 @@ void ConfigMenuClosedCallback()
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
-    const bool priorRGB=rgbSaved && nativeHD(gCurrentResolution);
-    const bool nextRGB=rgbSaved && nativeHD(gPendingResolution);
-    // RGB changes must be tested separately from resolution switching.
-    if(rgbRequested!=rgbSaved){
-        rgbRequested=rgbSaved;
-        rgbStatus="HDMI range: apply RGB separately at current resolution";
-        exitRequested=false;
-        return;
-    }
-    if(!patchNativeRGB(nextRGB)){
+    // Absolutely no TVE access from the Aroma callback in probe 4.
+    if(rgbArmed || rgbRequested!=rgbSaved || (rgbOwned && !nativeHD(gPendingResolution))){
+        rgbStatus="HDMI range: apply RGB separately before changing resolution";
         exitRequested=false;
         return;
     }
     if (!SetResolution(static_cast<uint32_t>(gPendingResolution)))
     {
-        patchNativeRGB(priorRGB);
         exitRequested=false;
         filterStatus="Resolution apply failed (AVM)";
         return;
@@ -1062,7 +1062,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 3"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 4"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1074,7 +1074,14 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
-    if(rgbSaved || rgbOwned) patchNativeRGB(rgbSaved && nativeHD(gCurrentResolution));
+    // Consume a RAM-only request only on native application startup.
+    if(rgbArmed){
+        rgbArmed=false;
+        if(patchNativeRGB(rgbRequested && nativeHD(gCurrentResolution))) rgbSaved=rgbRequested;
+        else rgbRequested=rgbSaved=false;
+    }else if(rgbSaved && nativeHD(gCurrentResolution)){
+        if(!patchNativeRGB(true)) rgbRequested=rgbSaved=false;
+    }
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
