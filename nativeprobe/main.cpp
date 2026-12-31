@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.71 — native 854x480 map and bounded zoom fallback suppression.
+// Super64 Sheikah Slate U v0.1.72 — read-only native terrain tile detail comparison.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.71");
+WUPS_PLUGIN_VERSION("0.1.72");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -2126,13 +2126,65 @@ static bool hdOwner() {
     const auto tid=markerOwner.load(std::memory_order_relaxed);
     return tid&&tid==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
 }
+// One completed native terrain pass per manual zoom level. Read existing
+// texture descriptors only; no sampler changes, texture copies or new hooks.
+struct TerrainDetailSample {
+    unsigned w,h,mips,first,views,format,caller,calls;
+};
+struct TerrainDetailFrame {
+    unsigned terrainCalls,targetCalls,terrainCount,targetCount;
+    TerrainDetailSample terrain[4],target[4];
+};
+static TerrainDetailFrame terrainDetailFrame{},terrainDetailLevels[4]{};
+static std::atomic<bool> terrainDetailReady[4]{};
+static int terrainDetailLevel=-1; // native map render owner only
+static uint32_t terrainDetailZoom=0;
+static void beginTerrainDetail() {
+    terrainDetailLevel=-1;
+    if(!hdRequested.load()||!markerFrame.eligible||interiorScene.load()>=2)return;
+    const int z=zoomExpected.load();
+    if(z<0||z>3||terrainDetailReady[z].load(std::memory_order_acquire))return;
+    const auto tick=nativeZoomRefreshTick.load(),now=uint32_t(OSGetTime());
+    if(!tick||now-tick<uint32_t(OSMillisecondsToTicks(900))||
+       now-tick>uint32_t(OSMillisecondsToTicks(8000)))return;
+    terrainDetailFrame={};terrainDetailZoom=tick;terrainDetailLevel=z;
+}
+static void terrainDetailRecord(TerrainDetailSample (&rows)[4],unsigned& count,
+                                const GX2Texture& t,uintptr_t caller) {
+    const auto& x=t.surface;
+    const TerrainDetailSample sample{unsigned(x.width),unsigned(x.height),unsigned(x.mipLevels),
+        unsigned(t.viewFirstMip),unsigned(t.viewNumMips),unsigned(x.format),unsigned(warpLink(caller)),1};
+    for(unsigned i=0;i<count;++i){auto& r=rows[i];
+        if(r.w==sample.w&&r.h==sample.h&&r.mips==sample.mips&&r.first==sample.first&&
+           r.views==sample.views&&r.format==sample.format&&r.caller==sample.caller){++r.calls;return;}}
+    if(count<4)rows[count++]=sample;
+}
+static void observeTerrainDetail(const GX2Texture* t,unsigned unit,uintptr_t caller) {
+    if(terrainDetailLevel<0||!hdBound||!hdOwner()||unit||!t||!t->surface.image||
+       reinterpret_cast<uintptr_t>(t->surface.image)==hdFrameSource||
+       terrainDetailFrame.targetCalls>=128)return;
+    auto& f=terrainDetailFrame;++f.targetCalls;
+    terrainDetailRecord(f.target,f.targetCount,*t,caller);
+    if(!markerFrame.relocating&&(markerFrame.terrainScope||markerFrame.current==markerFrame.map)){
+        ++f.terrainCalls;terrainDetailRecord(f.terrain,f.terrainCount,*t,caller);
+    }
+}
+static void finishTerrainDetail() {
+    const int z=terrainDetailLevel;terrainDetailLevel=-1;
+    if(z<0||z>3||!hdFrameSource||hdBound||hdPendingSource||!hdFrameValid.load()||
+       zoomExpected.load()!=z||nativeZoomRefreshTick.load()!=terrainDetailZoom)return;
+    terrainDetailLevels[z]=terrainDetailFrame;
+    terrainDetailReady[z].store(true,std::memory_order_release);
+}
 static void hdBeginFrame() {
+    beginTerrainDetail();
     hdBound=hdVP=hdSC=hdFault=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
     // One tier per complete native TV layout, including all terrain/marker rebinds.
     hdFrameTier=0;
     if(!hdRequested||!markerFrame.eligible)hdReadySource=0;
 }
 static void hdEndFrame() {
+    finishTerrainDetail();
     if(hdBound){hdBound=false;hdReadySource=0;hdRequested=false;hdMessage=3;}
     if(hdPendingSource){hdPendingSource=0;hdReadySource=0;}
 }
@@ -8030,6 +8082,24 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             std::optional<const std::string>("gamepad_breathing"),"GamePad Breathing",
             BreathingOff,pendingBreathing,
             std::span<const WUPSConfigItemMultipleValues::ValuePair>(breathingOptions),slateBreathingChanged));
+        root.add(WUPSConfigItemStub::Create(std::string("Terrain detail: zoom 0 (far) to 3 (near)")));
+        for(unsigned z=0;z<4;++z){
+            char row[100]{};
+            if(!terrainDetailReady[z].load(std::memory_order_acquire)){
+                snprintf(row,sizeof row,"Zoom %u: not sampled",z);
+                root.add(WUPSConfigItemStub::Create(std::string(row)));continue;
+            }
+            const auto& f=terrainDetailLevels[z];
+            snprintf(row,sizeof row,"Zoom %u: terrain %u / target %u",z,f.terrainCalls,f.targetCalls);
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
+            const auto* rows=f.terrainCount?f.terrain:f.target;
+            const unsigned count=f.terrainCount?f.terrainCount:f.targetCount;
+            for(unsigned i=0;i<count;++i){const auto& r=rows[i];
+                snprintf(row,sizeof row,"%c %ux%u M%u V%u+%u F%X @%08X x%u",
+                    f.terrainCount?'T':'B',r.w,r.h,r.mips,r.first,r.views,r.format,r.caller,r.calls);
+                root.add(WUPSConfigItemStub::Create(std::string(row)));
+            }
+        }
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_stamp_probe"),
             "Arm stamp test (temporary)",false,pendingStampProbe,stampProbeSettingChanged));
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_map_edit_probe"),
@@ -8273,6 +8343,8 @@ ON_APPLICATION_START() {
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;
     stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;nativeZoomRefreshTick=0;zoomGate.clear();
+    terrainDetailLevel=-1;terrainDetailZoom=0;terrainDetailFrame={};
+    for(auto& ready:terrainDetailReady)ready.store(false,std::memory_order_relaxed);
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
@@ -8334,6 +8406,7 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
         if(native::travelTraceState.load(std::memory_order_relaxed)==1&&!unit&&t&&native::hdStockSurface(t->surface)&&
            native::warpLink(caller)==0x03C58160u)++native::proHudPictures;
         native::resolutionTexture(t,unit,caller);
+        native::observeTerrainDetail(t,unit,caller);
         if(native::hdRequested.load(std::memory_order_relaxed)&&!unit&&t&&caller==native::captureTextureCaller)native::hdCompleteCache(*t);
         native::observeIconTexture(t,unit);
         native::captureRuneIconTexture(t,unit);
