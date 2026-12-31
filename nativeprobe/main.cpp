@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.44 — observe shared map dialog opener.
+// Super64 Sheikah Slate U v0.1.45 — embedded stamp selector state transition.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.44");
+WUPS_PLUGIN_VERSION("0.1.45");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -469,6 +469,14 @@ static float mapEditActionWorld[3]{};
 static bool mapEditActionWorldOK=false;
 static uint32_t mapEditOpenEntry[4]{},mapEditOpenContext[8]{};
 static unsigned mapEditOpenFlags=0,mapEditOpenReason=0;
+// Bounded read-only snapshots of already-observed object extents.
+static constexpr unsigned editReceiverWords=0x2b4/4,editScreenWords=0x674/4,editHeadWords=0x200/4;
+static constexpr unsigned editStateWords=editReceiverWords+editScreenWords+editHeadWords;
+struct EditStateSample {uintptr_t receiver,screen;uint32_t words[editStateWords];bool valid[editStateWords];};
+static EditStateSample editStateSamples[3]{};
+static unsigned editStateStage=0;
+struct EditSelectorChain {unsigned count;uintptr_t pane[10],info;char name[10][25];};
+static EditSelectorChain editSelectorChain{};
 struct StampDrawDetail {
     char leaf[25],parent[25];
     unsigned alpha,textureBinds,texW,texH,draws,lists,modelSeen,projectionSeen,pixelSeen;
@@ -4708,7 +4716,6 @@ static bool installTravelPollHook();
 static bool installTravelSceneHook();
 static bool installLoadingFinalizerHook();
 static bool installDirectHook();
-static bool installMapEditActionHook();
 // v77 direct event-action OpenMap opened an unclosable menu on hardware.
 // Never invoke it. Deliver the same ordinary Minus button edge the game
 // handles itself, so its own pause/menu entry/exit lifecycle remains intact.
@@ -5105,6 +5112,18 @@ static void snapshotMapEditContext(MapEditProbeState& out,const UI& ui){
         }
     }
 }
+static void sampleEditState(EditStateSample& out,const UI& ui){
+    out.receiver=readMapReceiver(ui.screen);out.screen=ui.screen;
+    if(!out.receiver||!out.screen)return;
+    if(out.receiver!=mapEditProbe[0].receiver)return;
+    for(unsigned i=0;i<editStateWords;++i){
+        uintptr_t at=0;
+        if(i<editReceiverWords)at=out.receiver+4*i;
+        else if(i<editReceiverWords+editScreenWords)at=out.screen+0x1b00+4*(i-editReceiverWords);
+        else at=out.screen+4*(i-editReceiverWords-editScreenWords);
+        out.valid[i]=readWord(at,out.words[i]);
+    }
+}
 static void serviceMapEditProbe(const VPADStatus& p){
     const auto phase=mapEditProbePhase.load(std::memory_order_relaxed);
     if(!phase||phase==4||mapEditProbeGate.test_and_set())return;
@@ -5118,9 +5137,7 @@ static void serviceMapEditProbe(const VPADStatus& p){
     if(!ui.modeOK||!ui.screen||!ui.manager||!ui.map.nameOK||!ui.icon.nameOK)return;
     if(phase!=3&&(!fullMapTouchOwned()||ui.mapMode!=1))return;
     if(phase==1){
-        // Install only in the explicitly armed, already-running game, never
-        // from Aroma start or the config callback.
-        installMapEditActionHook();
+        // No extra function hooks in this build; use existing input and pane observations only.
         mapEditProbeRegistry=ui.manager;mapEditProbeScreen=ui.screen;
         mapEditProbeTick=now;mapEditProbePhase=2;return;
     }
@@ -5128,8 +5145,12 @@ static void serviceMapEditProbe(const VPADStatus& p){
     if(phase==2&&!(p.hold&VPAD_BUTTON_TV)&&(p.trigger&VPAD_BUTTON_A)&&
        now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(250))){
         snapshotMapEditContext(mapEditProbe[0],ui);
+        sampleEditState(editStateSamples[0],ui);editStateStage=0;
         mapEditProbeTick=now;mapEditProbePhase=3;
-    }else if(phase==3&&now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(800))){
+    }else if(phase==3&&!editStateStage&&now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(600))){
+        sampleEditState(editStateSamples[1],ui);editStateStage=1;
+    }else if(phase==3&&editStateStage&&now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(1300))){
+        sampleEditState(editStateSamples[2],ui);editStateStage=2;
         auto& after=mapEditProbe[1];
         snapshotMapEditContext(after,ui);
         // Record nearest registry object only as an address correlation.
@@ -5159,6 +5180,18 @@ static void observeMapEditPane(void* panePtr,void* infoPtr,uintptr_t caller){
     const bool edit=(!strncmp(name,"N_",2)||!strncmp(name,"Pa_",3))&&
         (strstr(name,"Stamp")||strstr(name,"Pin")||strstr(name,"Mark"));
     if(!root&&!edit)return;
+    if(phase==3&&!editSelectorChain.count&&!strcmp(name,"N_StampBtn_00")){
+        bool prior=false;
+        for(unsigned i=0;i<mapEditProbe[0].count;++i)if(mapEditProbe[0].rows[i].pane==pane){prior=true;break;}
+        if(!prior){
+            editSelectorChain.info=info;
+            auto p=pane;
+            for(unsigned j=0;j<10&&p;++j){
+                editSelectorChain.pane[j]=p;copyPaneName(editSelectorChain.name[j],p);++editSelectorChain.count;
+                const auto parent=readPtr(p+0x0c);if(parent==p)break;p=parent;
+            }
+        }
+    }
     auto& row=mapEditProbe[phase-2];
     if(row.count>=48)return;
     for(unsigned i=0;i<row.count;++i)if(row.rows[i].pane==pane&&row.rows[i].info==info)return;
@@ -6964,21 +6997,35 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
                 root.add(WUPSConfigItemStub::Create(std::string(row)));
             }
             char actionRow[120]{};
-            snprintf(actionRow,sizeof actionRow,"Dialog hook %u / calls %u @%08X",unsigned(mapEditHookActive.load()),mapEditActionCalls,mapEditActionCaller);
+            snprintf(actionRow,sizeof actionRow,"Selector chain %u / state %u",editSelectorChain.count,editStateStage);
             root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            if(mapEditActionCalls){
-                snprintf(actionRow,sizeof actionRow,"Slot 62 flags %08X",mapEditOpenFlags);
-                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-                for(unsigned j=0;j<8;j+=4){
-                    snprintf(actionRow,sizeof actionRow,"Code %08X %08X %08X %08X",mapEditOpenContext[j],mapEditOpenContext[j+1],mapEditOpenContext[j+2],mapEditOpenContext[j+3]);
-                    root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-                }
-            }else if(!mapEditHookActive.load()){
-                snprintf(actionRow,sizeof actionRow,"Opener guard %u / %08X %08X",mapEditOpenReason,mapEditOpenEntry[0],mapEditOpenEntry[1]);
-                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-                snprintf(actionRow,sizeof actionRow,"Entry %08X %08X",mapEditOpenEntry[2],mapEditOpenEntry[3]);
+            for(unsigned j=0;j<editSelectorChain.count;++j){
+                snprintf(actionRow,sizeof actionRow,"%s @%08X",editSelectorChain.name[j],unsigned(editSelectorChain.pane[j]));
                 root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
             }
+            unsigned stableCount=0,shown=0;
+            const auto& pre=editStateSamples[0];const auto& first=editStateSamples[1];const auto& last=editStateSamples[2];
+            if(editStateStage==2&&pre.receiver&&pre.receiver==first.receiver&&first.receiver==last.receiver&&pre.screen==last.screen){
+                for(unsigned pass=0;pass<2;++pass)for(unsigned j=0;j<editStateWords;++j){
+                    if(!pre.valid[j]||!first.valid[j]||!last.valid[j]||
+                       pre.words[j]==last.words[j]||first.words[j]!=last.words[j])continue;
+                    const auto v=pre.words[j],w=last.words[j];
+                    // Flag/integer transitions first, pointers and other
+                    // stable changes second. No writes and no semantic guesses.
+                    const bool small=(v<=0xffffu&&w<=0xffffu)||((v^w)<0x100u)||
+                        (!(v&0x00ffffffu)&&!(w&0x00ffffffu));
+                    if((pass==0&&!small)||(pass==1&&small))continue;
+                    ++stableCount;
+                    if(shown>=18)continue;
+                    const char* kind=j<editReceiverWords?"R":j<editReceiverWords+editScreenWords?"S":"H";
+                    const unsigned off=j<editReceiverWords?4*j:j<editReceiverWords+editScreenWords?
+                        0x1b00+4*(j-editReceiverWords):4*(j-editReceiverWords-editScreenWords);
+                    snprintf(actionRow,sizeof actionRow,"%s+%03X %08X > %08X",kind,off,v,w);
+                    root.add(WUPSConfigItemStub::Create(std::string(actionRow)));++shown;
+                }
+            }
+            snprintf(actionRow,sizeof actionRow,"Stable changes %u / shown %u",stableCount,shown);
+            root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
             unsigned newCount=0;
             for(unsigned j=0;j<mapEditProbe[1].count&&newCount<10;++j){
                 const auto& a=mapEditProbe[1].rows[j];bool seen=false;
@@ -7128,6 +7175,7 @@ static void slateConfigClose(){
         mapEditActionCalls=mapEditActionCaller=mapEditActionGateBefore=mapEditActionGateAfter=0;
         mapEditActionSelf=mapEditActionWrapper=0;mapEditActionType=mapEditActionClass=0;mapEditActionWorldOK=false;
         mapEditOpenFlags=0;memset(mapEditOpenContext,0,sizeof mapEditOpenContext);
+        for(auto& sample:editStateSamples)sample={};editStateStage=0;editSelectorChain={};
         mapEditProbeRegistry=mapEditProbeScreen=0;mapEditProbePhase=1;mapEditProbeGate.clear();
     }
     if(pendingStampProbe){
@@ -7373,28 +7421,6 @@ DECL_FUNCTION(uint32_t,NativeDirectMapUpdate,uintptr_t self) {
     const auto r=real_NativeDirectMapUpdate(self);
     if(native::directRequestEpoch.load(std::memory_order_relaxed))native::serviceDirectTravel(self,caller);
     return r;
-}
-// The known travel call selects screen 62 with r3=62, r4=0. Observe
-// the shared screen opener rather than the travel-only action. Forward
-// all PPC integer argument registers and preserve the native return.
-DECL_FUNCTION(uint32_t,NativeMapDialogOpen,uintptr_t slot,uintptr_t flags,uintptr_t a5,uintptr_t a6,
-              uintptr_t a7,uintptr_t a8,uintptr_t a9,uintptr_t a10) {
-    using namespace native;
-    const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    if(slot==62&&mapEditProbePhase.load()==3&&!mapEditProbeGate.test_and_set()){
-        if(mapEditProbePhase.load()==3){
-            ++mapEditActionCalls;
-            if(mapEditActionCalls==1){
-                mapEditActionCaller=warpLink(caller);mapEditOpenFlags=unsigned(flags);
-                for(unsigned i=0;i<8;++i){
-                    const auto pc=caller-32u+4u*i;
-                    if(warpLink(pc))readWord(pc,mapEditOpenContext[i]);
-                }
-            }
-        }
-        mapEditProbeGate.clear();
-    }
-    return real_NativeMapDialogOpen(slot,flags,a5,a6,a7,a8,a9,a10);
 }
 DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,VPADReadError* error) {
     auto result=real_VPADRead(chan,buffers,count,error);
@@ -8161,27 +8187,6 @@ static bool install() {
         if(!active)return false;
     }
     return true;
-}
-static bool installMapEditActionHook(){
-    if(mapEditHookTried)return mapEditHookActive.load();
-    mapEditHookTried=true;
-    const uint32_t knownCall[]={0x3860003Eu,0x38800000u,0x4819B729u};
-    constexpr uintptr_t opener=0x03080a14u;
-    if(!verified||!patcherReady||hookCount>=sizeof handles/sizeof handles[0]||
-       !directSignature(0x02ee52e4u,knownCall,3)){mapEditOpenReason=1;return false;}
-    const auto entry=translateText(opener);
-    if(entry)for(unsigned i=0;i<4;++i)readWord(entry+4*i,mapEditOpenEntry[i]);
-    TravelGuardReport guard{};
-    if(!travelResearchCall(opener,0x02ee52ecu,1,guard)){
-        mapEditOpenReason=guard.reason;return false;
-    }
-    static constexpr uint64_t ids[]={0x00050000101C9300ULL,0x00050000101C9400ULL,0x00050000101C9500ULL};
-    function_replacement_data_t h=REPLACE_FUNCTION_OF_EXECUTABLE_BY_ADDRESS_WITH_VERSION(
-        NativeMapDialogOpen,ids,3,"U-King.rpx",opener-0x02000000u,208,208);
-    bool active=false;
-    if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS){mapEditOpenReason=6;return false;}
-    ++hookCount;mapEditHookActive=active;mapEditOpenReason=active?8:7;
-    return active;
 }
 static bool installDirectHook() {
     if(directHookTried)return directHookActive.load();
