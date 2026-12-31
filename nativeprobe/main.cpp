@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.80 — retain valid native map during far-zoom tile refresh.
+// Super64 Sheikah Slate U v0.1.81 — retain valid native map at both wide zoom levels.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.80");
+WUPS_PLUGIN_VERSION("0.1.81");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -3472,10 +3472,11 @@ static void associateLayout(const Surface& bindTarget) {
         return;
     }
 }
-// Only retain a completed plugin-owned frame in the known far-zoom gameplay
+// Only retain a completed plugin-owned frame in the known wide-zoom gameplay
 // path. Real menus, loading, title changes, prompts and interiors are excluded.
-static bool farZoomHoldAllowed(){
-    if(terrainFileIntent.load()!=0||!liveRoute.load()||!slateWanted.load()||!hdRequested.load()||
+static bool wideZoomHoldAllowed(){
+    const int zoom=terrainFileIntent.load();
+    if(zoom<0||zoom>1||!liveRoute.load()||!slateWanted.load()||!hdRequested.load()||
        !hdFrameValid.load()||interiorScene.load()>=2||preGameMirror.load()||loadingMirrorState.load()||
        configMenuOpen.load()||retainedMenuButton.load()||inventoryReceiver.load()||promptState.load()||
        fullMapTouchOwned())return false;
@@ -3501,10 +3502,10 @@ static void previewFinishTV(const LayoutToken& token) {
                 else {
                     // During a manual zoom, a brief stock-resolution capture must not
                     // replace a still-valid native HD frame from the same map session.
-                    // Do not renew its timestamp. The far-zoom streaming guard is bounded to 1200ms.
+                    // Do not renew its timestamp. The wide-zoom streaming guard is bounded to 1200ms.
                     // Each completed fresh HD render is published immediately.
                     const auto zoom=nativeZoomRefreshTick.load();
-                    const bool farHold=farZoomHoldAllowed();
+                    const bool farHold=wideZoomHoldAllowed();
                     const bool hold=preview.sampledTier>=hdTierCount&&liveRoute&&hdRequested.load()&&
                         hdFrameValid.load()&&interiorScene.load()<2&&!loadingMirrorState.load()&&!preGameMirror.load()&&
                         (farHold||(zoom&&uint32_t(preview.finished)-zoom<=uint32_t(OSMillisecondsToTicks(250))))&&
@@ -4324,7 +4325,7 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     }
     routeBgPane=pane;pad.seenBg=true;++routeBgCalls;
     const auto ui=inspectUI();
-    const bool zoomGuard=farZoomHoldAllowed();
+    const bool zoomGuard=wideZoomHoldAllowed();
     const bool proZoomGap=zoomGuard&&ui.modeOK&&ui.proGameplay&&proQueryActive.load();
     if(!ui.modeOK||(ui.mapMode!=0&&!proZoomGap)){
         ++routeModeSkip;
@@ -6156,7 +6157,7 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.80 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.81 terrain report; title=%08X; native target=854x480\n",titleID);
     out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
     out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
