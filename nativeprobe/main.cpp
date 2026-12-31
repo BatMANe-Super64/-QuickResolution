@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.53 — glide through intermediate native marker snaps.
+// Super64 Sheikah Slate U v0.1.54 — glowing pin taps open and center the native route-planning map.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.53");
+WUPS_PLUGIN_VERSION("0.1.54");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -459,6 +459,7 @@ static bool pendingStampProbe=false;
 static bool pendingMapEditProbe=false;
 // 0 idle, 2 await finger release, 3 queued, 4 requested, 5 finished.
 static std::atomic<unsigned> liveSelectorPhase{0},liveSelectorEpoch{0},liveSelectorTick{0},liveSelectorResult{0};
+static std::atomic<bool> liveSelectorPinRoute{false};
 static std::atomic<unsigned> liveSelectorBefore{0},liveSelectorAfter{0},liveSelectorVisible{0},liveSelectorStateID{0};
 static std::atomic<uintptr_t> liveSelectorScreen{0};
 static std::atomic<unsigned> mapEditProbePhase{0}; // idle, wait map, baseline, after A, complete
@@ -619,6 +620,7 @@ struct ShrineIdentity {
 };
 struct ActionTarget {
     unsigned epoch,tick,valid;
+    bool pinRoute;
     uintptr_t mapManager,mapPane,playerManager,markerPane,playerPane;
     float world[3];
     char name[25];
@@ -1730,7 +1732,7 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target) {
     const uintptr_t cursorRoot=stockChild(a.cut,"N_Cursor_00");
     a.cursor=stockChild(cursorRoot,"Pa_Cursor_00");
     if(!a.cursor||!visiblePane(a.cursor)||!stockCutXY(a.cursor,a.cut,a.cursorXY))return a;
-    if(target.markerPane) {
+    if(target.markerPane&&!target.pinRoute) {
         // Select the exact original pane instance, not a same-name shrine.
         a.anchor=target.markerPane;
         if(!named(a.anchor,target.name)||!stockCutXY(a.anchor,a.cut,a.targetXY))return a;
@@ -1758,8 +1760,9 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target) {
     if(!std::isfinite(a.playerResidual)||a.playerResidual>8.0f)return a;
     a.targetXY[0]=playerXY[0]+2.0f*scale[0]*(target.world[0]-player[0]);
     a.targetXY[1]=playerXY[1]-2.0f*scale[1]*(target.world[2]-player[2]);
+    const float limit=target.pinRoute&&target.shrine.markerValid?40000.0f:10000.0f;
     if(!std::isfinite(a.targetXY[0])||!std::isfinite(a.targetXY[1])||
-       std::fabs(a.targetXY[0])>10000.0f||std::fabs(a.targetXY[1])>10000.0f)return a;
+       std::fabs(a.targetXY[0])>limit||std::fabs(a.targetXY[1])>limit)return a;
     a.source=2;a.valid=1;return a;
 }
 // Passive, bounded event and scene-reload correlation. Never call candidate
@@ -2752,6 +2755,30 @@ static void capturePanTrace(const PanInput& raw,const PanInput& rawLast,
         }
     }
 }
+static bool glowingPinName(const char* name) {
+    return name&&(!strncmp(name,"Pa_MapIconPin_",14)||!strcmp(name,"Pa_MapIconPin")||
+                  !strncmp(name,"P_PinIcon_",10));
+}
+// Some user-pin records are not in the general world-marker table.
+// Accept the native draw's own private wrapper only when its exact
+// identity and world position can still be verified. Never use the
+// last-created-pin slot or infer a distant pin's world position from
+// its bounded minimap icon.
+static bool resolvePrivatePin(const ShrineTouchEvidence& e,ShrineIdentity& out){
+    const auto w=e.privateWrapper,r=e.privateRecord;
+    if(!e.valid||!w||!r||readPtr(w+8u)!=r||readPtr(r)!=w||
+       readPtr(w)!=w+0x28u)return false;
+    const auto vt=readPtr(w+0x18u),owner=readPtr(r+4u);
+    if(!owner||!vt||(vt!=0x107221d4u&&vt!=translateData(0x107221d4u)))return false;
+    ShrineIdentity pin{};
+    if(!sampleActionVector(r+0x18u,pin.world,3)||
+       pin.world[0]<-5000.0f||pin.world[0]>=5000.0f||
+       pin.world[2]<-4000.0f||pin.world[2]>=4000.0f||
+       readPtr(w+8u)!=r||readPtr(r)!=w||readPtr(r+4u)!=owner)return false;
+    pin.markerValid=1;pin.record=r;pin.owner=owner;pin.vtable=readPtr(r+0x3cu);
+    strncpy(pin.nativeLabel,"Pin",sizeof pin.nativeLabel-1);
+    out=pin;return true;
+}
 static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdentity& resolved) {
     resolved={};
     if(actionProbeGate.test_and_set())return;
@@ -2785,8 +2812,12 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
     ShrineIdentity exact{};
     actionTarget.mapManager=ui.mapManager;actionTarget.mapPane=f.map;actionTarget.markerPane=pane;
     strncpy(actionTarget.name,a.name,sizeof actionTarget.name-1);
-    if(pane&&resolveMarkerIdentity(ui.mapManager,actionTarget.shrineTouch,a.name,exact)) {
-        inspectMarkerLabel(exact,a.name,p.bestPane);
+    const bool glowing=status==1&&glowingPinName(a.name);
+    if(pane&&(resolveMarkerIdentity(ui.mapManager,actionTarget.shrineTouch,a.name,exact)||
+       (glowing&&resolvePrivatePin(actionTarget.shrineTouch,exact)))) {
+        if(glowing){exact.valid=0;exact.travelCandidate=0;strncpy(exact.nativeLabel,"Pin",sizeof exact.nativeLabel-1);}
+        else inspectMarkerLabel(exact,a.name,p.bestPane);
+        actionTarget.pinRoute=glowing;
         resolved=exact;
         actionTarget.mapManager=ui.mapManager;actionTarget.mapPane=f.map;
         actionTarget.markerPane=pane;actionTarget.playerPane=p.playerGroup;
@@ -2796,6 +2827,9 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
         strncpy(actionTarget.name,a.name,sizeof actionTarget.name-1);
         actionTarget.valid=1;return;
     }
+    // A locally visible pin can use the same calibrated world projection
+    // as a terrain tap. Edge-bounded pins require the exact record above.
+    if(glowing&&(a.iconX*a.iconX+a.iconY*a.iconY>=64.0f*64.0f))return;
     if(!a.boundsOK||!a.playerOK||!a.playerSeen||
        std::fabs(a.playerX)>2.0f||std::fabs(a.playerY)>2.0f)return;
     const float width=a.bounds[2]-a.bounds[0],height=a.bounds[3]-a.bounds[1];
@@ -2824,6 +2858,7 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
     actionTarget.tick=uint32_t(OSGetTime());
     if(status==1)strncpy(actionTarget.name,a.name,sizeof actionTarget.name-1);
     else strncpy(actionTarget.name,"terrain",sizeof actionTarget.name-1);
+    actionTarget.pinRoute=glowing;
     actionTarget.valid=1;
 }
 static void captureFullscreenMapGeometry();
@@ -3701,12 +3736,12 @@ static const void* correctedMarkerUpload(uint32_t offset,uint32_t count,const vo
         const float expect=world[i]+(i%4==3?f.rebase[i/4]:0.0f);
         local=local&&nearModel(out[i],expect);
     }
-    if(local){++f.alreadyLocal;const bool changed=observeIconModel(out);return clampLivePinModel(out)||changed?out:data;}
+    if(local){++f.alreadyLocal;const bool clamped=clampLivePinModel(out);const bool changed=observeIconModel(out);return clamped||changed?out:data;}
     if(!native){++f.rejected;return data;}
     out[3]+=f.rebase[0];out[7]+=f.rebase[1];out[11]+=f.rebase[2];
     ++f.corrected;
-    observeIconModel(out);
     clampLivePinModel(out);
+    observeIconModel(out);
     return out;
 }
 static void* takeMarkerMove(const MarkerVisit& v) {
@@ -4751,14 +4786,14 @@ static bool installDirectHook();
 // v77 direct event-action OpenMap opened an unclosable menu on hardware.
 // Never invoke it. Deliver the same ordinary Minus button edge the game
 // handles itself, so its own pause/menu entry/exit lifecycle remains intact.
-static bool requestStockMap(bool terrainEdit=false) {
+static bool requestStockMap(bool terrainEdit=false,bool pinRoute=false) {
     if(openMapGate.test_and_set())return false;
     struct Unlock { ~Unlock(){openMapGate.clear();} } unlock;
     if(!markerTrial||!liveRoute||state!=recording){debugNote("Slate: enable live markers first",2.0f);return false;}
     if(actionProbeGate.test_and_set()){debugNote("Slate: selection busy; retry",1.0f);return false;}
     const auto target=actionTarget;actionProbeGate.clear();
     const uint32_t now=uint32_t(OSGetTime());
-    if(!target.valid||(terrainEdit&&target.markerPane)||target.epoch!=actionSelectionEpoch.load()||
+    if(!target.valid||(terrainEdit&&target.markerPane)||(pinRoute&&!target.pinRoute)||target.epoch!=actionSelectionEpoch.load()||
        ((!target.markerPane||!selectionNoticeActive)&&now-target.tick>uint32_t(OSMillisecondsToTicks(8000)))) {
         debugNote("Slate: tap a marker or terrain first, then TV+R",2.0f);return false;
     }
@@ -4777,7 +4812,7 @@ static bool requestStockMap(bool terrainEdit=false) {
     stockPanStickX=stockPanStickY=stockPanPrevDx=stockPanPrevDy=stockPanGain=0;
     stockPanReleased=false;stockPanFrameTick=0;stockPanState=1;
     ++actionSelectionEpoch;lastOpenMapTick=now;selectionInStock=selectionNoticeActive.load();
-    if(!terrainEdit)debugNote("Slate: opening stock map; release then hold TV+R to center",3.0f);
+    if(!terrainEdit&&!pinRoute)debugNote("Slate: opening stock map; release then hold TV+R to center",3.0f);
     return true;
 }
 static void stopStockPan(const char* message=nullptr) {
@@ -5026,7 +5061,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         char msg[112];snprintf(msg,sizeof msg,"Slate: %s cursor distance %.1f",aim.source==1?"marker":"terrain",double(error));
         debugNote(msg,2.0f);
     }
-    if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(5000))) {
+    if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(automatic&&stockPanTarget.pinRoute?10000:5000))) {
         stopStockPan("Slate: bounded pan finished; verify cursor");return;
     }
     if(automatic&&stockSmoothPhase!=3){
@@ -5421,7 +5456,8 @@ static void serviceLiveSelectorInput(const VPADStatus* b,unsigned count,bool& re
            preGameMirror.load()||loadingMirrorState.load()||retainedMenuButton.load()||
            promptState.load()||directRequestEpoch.load()||prepareEpoch.load()){fail(1);return;}
         if(!stockActionNeutral(b,count,0,true))return;
-        if(!requestStockMap(true)){fail(2);return;}
+        const bool pin=liveSelectorPinRoute.load();
+        if(!requestStockMap(!pin,pin)){fail(2);return;}
         liveSelectorEpoch=actionSelectionEpoch.load();liveSelectorTick=now;
         liveSelectorResult=3;liveSelectorPhase=3;requestMinus=true;return;
     }
@@ -5439,12 +5475,18 @@ static void serviceLiveSelectorInput(const VPADStatus* b,unsigned count,bool& re
         if(openMapGate.test_and_set())return;
         struct Unlock {~Unlock(){openMapGate.clear();}} unlock;
         const auto ui=inspectUI();
+        const bool pin=liveSelectorPinRoute.load();
         if(!stockActionAlive(now)||!stockActionFullMap(ui,now)||!ui.screen||
-           stockPanTarget.markerPane){stockActionState=0;fail(10);return;}
+           (pin?!stockPanTarget.pinRoute:stockPanTarget.markerPane!=0)){stockActionState=0;fail(10);return;}
         const auto aim=sampleStockAim(ui,stockPanTarget);
         const float dx=aim.targetXY[0]-aim.cursorXY[0],dy=aim.targetXY[1]-aim.cursorXY[1];
         if(!aim.valid||aim.source!=2||!std::isfinite(dx)||!std::isfinite(dy)||
            dx*dx+dy*dy>36.0f){stockActionState=0;fail(4);return;}
+        if(pin){
+            // Planning only: leave the native full map centered on the
+            // existing pin. No A, placement, edit or travel action.
+            stockActionState=0;clearSelectionNotice();fail(13);return;
+        }
         const auto current=readPtr(ui.screen+0xc8u);unsigned id=0;
         liveSelectorBefore=unsigned(current);
         const bool known=knownEditState(current,id);liveSelectorStateID=id;
@@ -7847,12 +7889,21 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             showSelectionNotice(selection.name,(exact.valid||exact.travelCandidate)?&exact:nullptr,selection.nativeLabel);
             travelSelectionEpoch=exact.travelCandidate?selection.epoch:0;
             if(exact.travelCandidate&&directHookActive.load())prepareEpoch=selection.epoch;
+            const auto phase=liveSelectorPhase.load();
+            if(!exact.travelCandidate&&glowingPinName(selection.name)&&(phase==0||phase==5)&&
+               !promptState.load()){
+                liveSelectorPinRoute=true;
+                liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
+                liveSelectorScreen=0;liveSelectorEpoch=selection.epoch;
+                liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
+            }
         }
         else {
             clearSelectionNotice();
             const auto selectorPhase=liveSelectorPhase.load();
             const bool cancelOnly=cancelTerrainEpoch.load()==selection.epoch;
             if(selection.status==2&&!cancelOnly&&(selectorPhase==0||selectorPhase==5)){
+                liveSelectorPinRoute=false;
                 liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
                 liveSelectorScreen=0;liveSelectorEpoch=selection.epoch;
                 liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
