@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.51 — native stamp selector touchscreen focus.
+// Super64 Sheikah Slate U v0.1.52 — eased, feedback-controlled touchscreen map pans.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.51");
+WUPS_PLUGIN_VERSION("0.1.52");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -228,7 +228,14 @@ static unsigned menuFocusCount=0;
 
 static std::atomic<bool> menuAimActive{false},menuSnapCollect{false};
 static std::atomic_flag menuAimGate=ATOMIC_FLAG_INIT;
+// One continuous native stick command; shared by touch pan and automatic terrain alignment.
+struct CursorGlide {
+    uint32_t frame=0,drive=0,progress=0,settle=0,reverse=0;
+    float x=0,y=0,vx=0,vy=0,outX=0,outY=0,best=10000.0f,floor=0.32f;
+    bool velocity=false,started=false;
+};
 struct MenuAim {
+    CursorGlide glide;
     unsigned xy; uint32_t start,frame,progress;
     uintptr_t map,terrain;
     float localX,localY,scale,dx,dy,best;
@@ -685,6 +692,7 @@ static uint32_t stockSmoothStart=0,stockSmoothSample=0,stockSmoothProgress=0,sto
 static float stockSmoothDx=0,stockSmoothDy=0,stockSmoothVx=0,stockSmoothVy=0;
 static float stockSmoothBest=0,stockSmoothInitial=0,stockSmoothStrength=0;
 static bool stockSmoothVelocity=false;
+static CursorGlide stockGlide{};
 struct StockAim {
     uintptr_t cut,cursor,anchor;
     unsigned valid,source; // 1 actual native marker; 2 calibrated terrain projection
@@ -4783,6 +4791,73 @@ static void completeStockAlignment(uint32_t now,float error) {
     if(liveSelectorPhase.load()!=3)debugNote(msg,3.0f);
 }
 static float smoothClamp(float v,float lo,float hi) {return v<lo?lo:v>hi?hi:v;}
+// Closed-loop soft landing. Velocity is measured once per real rendered
+// frame, not per VPAD poll; otherwise fast polls make the pan appear stalled.
+// The native cursor/camera still owns every position and its own damping.
+// Result: 0 driving/settling, 1 stable arrival, 2 no measurable progress.
+static unsigned advanceCursorGlide(CursorGlide& g,uint32_t now,uint32_t frame,
+                                    float dx,float dy,float tolerance,float& outX,float& outY) {
+    const float d=std::sqrt(dx*dx+dy*dy);
+    outX=outY=0;
+    if(!std::isfinite(d)||!frame)return 2;
+    if(!g.started){
+        g.started=true;g.frame=frame;g.x=dx;g.y=dy;g.best=d;g.drive=now;g.progress=now;
+    }
+    if(frame!=g.frame){
+        const auto ms=uint32_t(OSTicksToMilliseconds(uint32_t(frame-g.frame)));
+        if(ms>=8&&ms<=150){
+            const float vx=smoothClamp((g.x-dx)/float(ms),-4.0f,4.0f);
+            const float vy=smoothClamp((g.y-dy)/float(ms),-4.0f,4.0f);
+            const float blend=g.velocity?smoothClamp(float(ms)/80.0f,0.18f,0.65f):1.0f;
+            g.vx+=(vx-g.vx)*blend;g.vy+=(vy-g.vy)*blend;g.velocity=true;
+            if(g.x*dx+g.y*dy<0.0f&&d<tolerance*3.0f)g.reverse=now;
+        }else if(ms>150){g.velocity=false;g.vx=g.vy=0;}
+        g.x=dx;g.y=dy;g.frame=frame;
+        if(d+0.65f<g.best){g.best=d;g.progress=now;}
+    }
+    const float speed=g.velocity?std::sqrt(g.vx*g.vx+g.vy*g.vy):0.0f;
+    const float closing=d>0.001f&&g.velocity?(dx*g.vx+dy*g.vy)/d:0.0f;
+    const float coast=smoothClamp(closing*105.0f,0.0f,155.0f);
+    const float remaining=d-tolerance;
+    const float current=std::sqrt(g.outX*g.outX+g.outY*g.outY);
+    if(d<=tolerance&&current<0.055f&&speed<0.055f){
+        if(!g.settle)g.settle=now;
+        if(now-g.settle>=uint32_t(OSMillisecondsToTicks(100))){g.outX=g.outY=0;return 1;}
+    }else g.settle=0;
+    // Ease into a slow approach over a wider region instead of holding
+    // 65% stick nearly to the target and then dropping to neutral.
+    float u=smoothClamp((remaining-coast*0.65f)/150.0f,0.0f,1.0f);
+    u=u*u*(3.0f-2.0f*u);
+    float want=g.floor+(1.0f-g.floor)*u;
+    // Predictive soft braking. Coast only when native movement is actually
+    // measured, otherwise use the adaptive low-speed drive.
+    if(remaining<=0.0f)want=0.0f;
+    else if(closing>0.025f&&coast>0.0f)
+        want*=smoothClamp((remaining-coast*0.35f)/(coast*0.65f+8.0f),0.0f,1.0f);
+    if(g.reverse){
+        if(now-g.reverse<uint32_t(OSMillisecondsToTicks(85))||
+           (speed>0.075f&&now-g.reverse<uint32_t(OSMillisecondsToTicks(240))))want=0;
+        else {g.reverse=0;g.best=d;g.progress=now;g.floor=0.32f;}
+    }
+    // A native dead zone may make a gentle command ineffective. Raise its
+    // floor only after observed lack of motion; don't jump to a high pulse.
+    const auto stalled=now-g.progress;
+    if(remaining>0.0f&&!g.reverse&&speed<0.025f&&stalled>uint32_t(OSMillisecondsToTicks(220))){
+        const float ms=float(OSTicksToMilliseconds(stalled));
+        g.floor=smoothClamp(0.32f+(ms-220.0f)*0.00075f,0.32f,0.72f);
+        want=std::fmax(want,g.floor);
+        if(stalled>uint32_t(OSMillisecondsToTicks(1350)))return 2;
+    }
+    float tx=0,ty=0;
+    if(want>0&&d>0.001f){tx=dx/d*want;ty=dy/d*want;}
+    const auto elapsed=uint32_t(OSTicksToMilliseconds(uint32_t(now-g.drive)));
+    const float dt=smoothClamp(float(elapsed),1.0f,55.0f);g.drive=now;
+    const bool braking=want<current;
+    const float alpha=1.0f-std::exp(-dt/(braking?36.0f:78.0f));
+    g.outX+=(tx-g.outX)*alpha;g.outY+=(ty-g.outY)*alpha;
+    if(want==0&&std::fabs(g.outX)+std::fabs(g.outY)<0.018f)g.outX=g.outY=0;
+    outX=g.outX;outY=g.outY;return 0;
+}
 // Continuous normal stick input with live cursor-relative feedback. A
 // velocity estimate predicts the game's own remaining coast: it does not
 // set any camera/object position. The fixed 5s overall limit is unchanged.
@@ -4918,12 +4993,21 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     if(stage==2) {
         stockPanState=3;stockPanHoldTick=now;stockPanPulseMs=stockPanNeutralTick=0;
         stockPanMisses=stockPanPulseCount=stockPanNoMotion=stockPanLastPulseMs=0;stockPanGain=0;
-        stockSmoothPhase=0;stockSmoothStrength=0;
+        stockSmoothPhase=0;stockSmoothStrength=0;stockGlide={};
         char msg[112];snprintf(msg,sizeof msg,"Slate: %s cursor distance %.1f",aim.source==1?"marker":"terrain",double(error));
         debugNote(msg,2.0f);
     }
     if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(5000))) {
         stopStockPan("Slate: bounded pan finished; verify cursor");return;
+    }
+    if(automatic&&stockSmoothPhase!=3){
+        float x=0,y=0;
+        const unsigned result=advanceCursorGlide(stockGlide,now,frame,dx,dy,tolerance,x,y);
+        if(result==1){completeStockAlignment(now,error);return;}
+        if(result==0){p.leftStick.x=x;p.leftStick.y=y;return;}
+        // Only genuine stall falls back to the proven alignment recovery.
+        // Start from neutral, never transition directly into a full pulse.
+        stockSmoothPhase=3;stockPanNeutralTick=0;return;
     }
     if(serviceSmoothApproach(p,now,dx,dy,error,tolerance))return;
     if(stockPanPulseMs) {
@@ -5815,8 +5899,7 @@ static void updateMenuAim() {
     if(error+0.75f<a.best){a.best=error;a.progress=now;}
     if(!a.released)a.progress=now;
     const float tolerance=a.snapped?6.0f:10.0f;
-    if((!a.released&&error<=tolerance)||(a.released&&!a.brakeTick&&
-       now-a.progress>uint32_t(OSMillisecondsToTicks(900)))){
+    if(!a.released&&error<=tolerance){
         menuAimActive=false;menuAimDrive=0;return;
     }
     a.frame=now;
@@ -5909,37 +5992,12 @@ static void serviceMenuAim(VPADStatus* b,unsigned count) {
     if(touch){if(a.released)menuAimActive=false;menuAimDrive=0;return;}
     if(!a.released){a.released=true;a.progress=now;}
     if(!fresh||!a.frame||now-a.frame>uint32_t(OSMillisecondsToTicks(100))){menuAimDrive=0;return;}
-    const float d=std::sqrt(a.dx*a.dx+a.dy*a.dy),tol=a.snapped?6.0f:10.0f;
-    if(!std::isfinite(d)){menuAimActive=false;menuAimDrive=0;return;}
-    if(a.brakeTick){
-        menuAimDrive=0;
-        const auto quiet=now-a.brakeTick;
-        if(quiet<uint32_t(OSMillisecondsToTicks(160)))return;
-        const float speed=a.velocityValid?std::sqrt(a.vx*a.vx+a.vy*a.vy):0;
-        if(speed>0.08f&&quiet<uint32_t(OSMillisecondsToTicks(360)))return;
-        if(d<=tol||a.corrections||d>90.0f){
-            menuAimActive=false;return;
-        }
-        // At most one continuous residual correction, not repeated pulses.
-        ++a.corrections;a.brakeTick=0;a.best=d;a.progress=now;
-        a.driveTick=0;a.driveX=a.driveY=0;a.velocityValid=false;
-    }
-    const float closing=d>0&&a.velocityValid?(a.dx*a.vx+a.dy*a.vy)/d:0.0f;
-    const float lead=smoothClamp(closing*105.0f,0.0f,110.0f);
-    if(d<=tol||(closing>0.02f&&d<=tol+lead)){
-        a.brakeTick=now;menuAimDrive=0;return;
-    }
-    // Reach full native stick speed sooner on long pans. Keep the existing
-    // fine-approach floor and predictive coast guard unchanged.
-    const float gain=0.65f+0.35f*smoothClamp((d-tol-lead)/120.0f,0.0f,1.0f);
-    const float wantX=a.dx/d*gain,wantY=a.dy/d*gain;
-    // Easing the vector, not stop/start D-pad-like pulses, preserves the
-    // game's own camera damping and avoids abrupt diagonal changes.
-    const auto delta=a.driveTick?uint32_t(OSTicksToMilliseconds(uint32_t(now-a.driveTick))):0;
-    const float blend=a.driveTick?smoothClamp(float(delta)/60.0f,0.15f,0.65f):1.0f;
-    a.driveX+=(wantX-a.driveX)*blend;a.driveY+=(wantY-a.driveY)*blend;a.driveTick=now;
-    const uint32_t packed=(uint32_t(uint16_t(int16_t(a.driveX*32767.0f)))<<16)|
-                           uint32_t(uint16_t(int16_t(a.driveY*32767.0f)));
+    const float tol=a.snapped?6.0f:8.0f;
+    float x=0,y=0;
+    const unsigned result=advanceCursorGlide(a.glide,now,a.frame,a.dx,a.dy,tol,x,y);
+    if(result){menuAimActive=false;menuAimDrive=0;return;}
+    const uint32_t packed=(uint32_t(uint16_t(int16_t(x*32767.0f)))<<16)|
+                           uint32_t(uint16_t(int16_t(y*32767.0f)));
     menuAimDrive=packed;menuAimDriveTick=now;
     applyMenuAimDrive(b,count,packed);
 }
