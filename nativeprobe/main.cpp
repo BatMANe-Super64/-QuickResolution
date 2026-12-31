@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.82 — balanced far-zoom tile quality and stable wide-map retention.
+// Super64 Sheikah Slate U v0.1.83 — closest-zoom player-marker departure for automatic terrain steering.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.82");
+WUPS_PLUGIN_VERSION("0.1.83");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -644,7 +644,7 @@ struct ShrineIdentity {
 };
 struct ActionTarget {
     unsigned epoch,tick,valid;
-    bool pinRoute;
+    bool pinRoute,closestZoom;
     uintptr_t mapManager,mapPane,playerManager,markerPane,playerPane;
     float world[3];
     char name[25];
@@ -725,6 +725,8 @@ struct StockAim {
     uintptr_t cut,cursor,anchor;
     unsigned valid,source; // 1 actual native marker; 2 calibrated terrain projection
     float cursorXY[2],targetXY[2],playerResidual,terrainScale;
+    bool playerAnchorValid;
+    float playerCursorDistance;
 };
 // Auto-opening routes publish one coherent native geometry sample after
 // the layout draw, rather than sampling mutable panes on each VPAD poll.
@@ -739,6 +741,9 @@ struct AutoRouteDrive {
     uint32_t flipX=0,flipY=0,courseTick=0,detourTick=0,buildingPassTick=0,buildingPassLast=0;
     uintptr_t buildingPassMarker=0;
     float buildingPassX=0,buildingPassY=0;
+    uint32_t playerPassTick=0,playerPassLast=0;
+    unsigned playerPassAttempts=0;
+    float playerPassX=0,playerPassY=0;
     uint32_t entryFrame=0,entryStable=0;
     unsigned entrySamples=0;
     float entryX=0,entryY=0,entryCursorX=0,entryCursorY=0,entryScale=0;
@@ -1823,6 +1828,9 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target,bool auto
         witnessed=std::isfinite(a.playerResidual)&&a.playerResidual<=8.0f;
     }
     if(witnessed){
+        a.playerAnchorValid=true;
+        const float playerDx=a.cursorXY[0]-playerXY[0],playerDy=a.cursorXY[1]-playerXY[1];
+        a.playerCursorDistance=std::sqrt(playerDx*playerDx+playerDy*playerDy);
         a.targetXY[0]=playerXY[0]+2.0f*scale[0]*(target.world[0]-player[0]);
         a.targetXY[1]=playerXY[1]-2.0f*scale[1]*(target.world[2]-player[2]);
         if(automatic&&target.pinRoute&&target.shrine.markerValid){
@@ -3037,6 +3045,8 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
     const float cx=(a.bounds[0]+a.bounds[2])*0.5f,cz=(a.bounds[1]+a.bounds[3])*0.5f;
     const float tol=width*0.005f>1.0f?width*0.005f:1.0f;
     if(std::fabs(cx-a.playerWorld[0])>tol||std::fabs(cz-a.playerWorld[2])>tol)return;
+    // Capture the actual native closest level at the originating live tap.
+    actionTarget.closestZoom=std::fabs(width-740.0f)<=74.0f;
     // Use the inverse of the verified native terrain model. The inverse
     // widescreen projection was already applied at hit-test time.
     const float ix=status==1?a.iconX:a.touchX,iy=status==1?a.iconY:a.touchY;
@@ -5580,6 +5590,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             g.started=false;g.frame=g.drive=g.progress=g.quiet=g.escape=g.escapeLast=0;
             g.flipX=g.flipY=g.courseTick=g.detourTick=0;
             g.buildingPassTick=g.buildingPassLast=0;g.buildingPassMarker=0;
+            g.playerPassTick=g.playerPassLast=0;g.playerPassAttempts=0;
             g.escapes=g.detours=0;g.outX=g.outY=g.closing=0;
         };
         if(exactPin&&!pinArrived&&g.zoomPhase==0&&scale>=0.005f&&
@@ -5649,6 +5660,28 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             if(error+1.25f<g.best){g.best=error;g.progress=now;}
         }
         const uint32_t stalled=now-g.progress;
+        // At closest live zoom, the native cursor begins latched to Link.
+        // A single sustained departure avoids alternating stick corrections
+        // against the player snap. Use the verified player pane, not a guessed
+        // marker class. Stop carrying as soon as the cursor is free or near
+        // the destination; all other zooms and explicit marker routes retain
+        // the original controller unchanged.
+        const bool playerDepartureEligible=stockPanTarget.closestZoom&&!pin&&
+            !stockPanTarget.markerPane&&aim.playerAnchorValid&&error>tolerance;
+        if(g.playerPassTick&&(!playerDepartureEligible||aim.playerCursorDistance>14.0f||
+           now-g.playerPassTick>=uint32_t(OSMillisecondsToTicks(320))||
+           g.playerPassX*dx+g.playerPassY*dy<=0.0f)){
+            g.playerPassTick=0;g.closing=0;g.flipX=g.flipY=0;
+        }
+        if(playerDepartureEligible&&newFrame&&!g.playerPassTick&&
+           aim.playerCursorDistance<=8.0f&&g.playerPassAttempts<2&&
+           (!g.playerPassLast||now-g.playerPassLast>=uint32_t(OSMillisecondsToTicks(400)))){
+            g.playerPassTick=g.playerPassLast=now;++g.playerPassAttempts;
+            g.playerPassX=dx/error;g.playerPassY=dy/error;
+            g.escape=0;g.flipX=g.flipY=0;
+        }
+        const bool playerPass=g.playerPassTick!=0;
+        if(playerPass)g.closing=0;
         // Keep the established forward direction across an incidental town
         // building pickup. Never change native snapping or the final approach.
         const float passThreshold=std::fmax(48.0f,tolerance*4.0f);
@@ -5679,7 +5712,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         g.quiet=0;
         // Escape a nearby wrong focus in one continuous direction, not a
         // fresh correction on each snap. Space attempts out, bound retries.
-        if(!buildingPass&&!g.escape&&marker&&error<85.0f&&error>tolerance&&
+        if(!playerPass&&!buildingPass&&!g.escape&&marker&&error<85.0f&&error>tolerance&&
            stalled>uint32_t(OSMillisecondsToTicks(180))&&g.escapes<2&&
            (!g.escapeLast||now-g.escapeLast>uint32_t(OSMillisecondsToTicks(350)))){
             g.escape=now;g.escapeLast=now;++g.escapes;
@@ -5718,7 +5751,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             g.dx=dx;g.dy=dy;
         }
         if(!cruise){g.detourTick=0;g.courseTick=0;}
-        if(newFrame&&!escaping&&!cruise&&!buildingPass){
+        if(newFrame&&!escaping&&!cruise&&!buildingPass&&!playerPass){
             float tx=error>0.001f?dx/error:0,ty=error>0.001f?dy/error:0;
             // Don't fight over the minor axis while the major axis moves
             // through a town's tightly packed native snap targets.
@@ -5751,6 +5784,13 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         if(buildingPass){
             g.ux=g.buildingPassX;g.uy=g.buildingPassY;
             strength=std::fmax(strength,0.86f);
+        }
+        if(playerPass){
+            g.ux=g.playerPassX;g.uy=g.playerPassY;
+            // Keep a modest continuous stick for short hops; longer hops
+            // use the same forward carry strength as the town controller.
+            strength=std::fmax(strength,smoothClamp(0.60f+error*0.004f,0.60f,0.86f));
+            g.dx=dx;g.dy=dy;
         }
         if(error<=tolerance)strength=0;
         const float dt=smoothClamp(float(OSTicksToMilliseconds(uint32_t(now-g.drive))),1.0f,55.0f);
@@ -6157,7 +6197,7 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.82 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.83 terrain report; title=%08X; native target=854x480\n",titleID);
     out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
     out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
