@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.81 — retain valid native map at both wide zoom levels.
+// Super64 Sheikah Slate U v0.1.82 — balanced far-zoom tile quality and stable wide-map retention.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.81");
+WUPS_PLUGIN_VERSION("0.1.82");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6157,7 +6157,7 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.81 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.82 terrain report; title=%08X; native target=854x480\n",titleID);
     out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
     out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
@@ -8685,7 +8685,7 @@ DECL_FUNCTION(uintptr_t,TerrainQualityName,uint32_t x,uint32_t y,int tier,void* 
        !native::loadingMirrorState.load()&&!native::configMenuOpen.load()){
         const auto tick=native::gameplaySourceTick.load(),now=uint32_t(OSGetTime());
         if(tick&&now-tick<=uint32_t(OSMillisecondsToTicks(200))){
-            tier=zoom==0?1:tier-1;++native::terrainQualityPromoted;++native::terrainQualityUpgrades[zoom];
+            --tier;++native::terrainQualityPromoted;++native::terrainQualityUpgrades[zoom];
         }
     }
     return real_TerrainQualityName(x,y,tier,destination);
