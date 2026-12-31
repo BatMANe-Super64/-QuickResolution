@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.57 — native world transform and rendered-frame automatic pan feedback.
+// Super64 Sheikah Slate U v0.1.58 — restore automatic map entry with guarded relative-scale and pan fallbacks.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.57");
+WUPS_PLUGIN_VERSION("0.1.58");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -712,6 +712,7 @@ struct AutoStockFrame {
     float scaleX=0,scaleY=0;StockAim aim{};
 };
 static AutoStockFrame autoStockFrame{}; // openMapGate
+static uint32_t autoStockRetryTick=0;static unsigned autoStockRetries=0;
 static std::atomic<unsigned> tapScaleSource{0},tapScaleX1000{0},tapScaleY1000{0},tapScaleResidual100{0};
 static bool stockPanReleased=false;
 static constexpr uintptr_t travelEventSite=0x031fb278u,travelSceneSite=0x0338c5fcu;
@@ -2819,10 +2820,27 @@ static bool liveTerrainWorldScale(const UI& ui,const ActionSample& a,float& sx,f
         if(readAffine(ui.map.ptr+0x48,root)&&check(m[0],m[5],m[3]-root[3],m[7]-root[7],2))return true;
     }
     float scale[2]{},translation[2]{},mapScale[2]{};
-    if(sampleActionVector(sr+0x34,scale,2)&&sampleActionVector(tr+0x1c,translation,2)&&
-       sampleActionVector(ui.map.ptr+0x34,mapScale,2)&&
-       std::fabs(mapScale[0]-1.0f)<0.01f&&std::fabs(mapScale[1]-1.0f)<0.01f)
-        return check(scale[0],scale[1],translation[0]*scale[0],translation[1]*scale[1],3);
+    const bool local=sampleActionVector(sr+0x34,scale,2)&&sampleActionVector(tr+0x1c,translation,2)&&
+       sampleActionVector(ui.map.ptr+0x34,mapScale,2);
+    if(local&&std::fabs(mapScale[0]-1.0f)<0.01f&&std::fabs(mapScale[1]-1.0f)<0.01f&&
+       check(scale[0],scale[1],translation[0]*scale[0],translation[1]*scale[1],3))return true;
+    // A gameplay capture may have a different absolute origin from the
+    // TV pane. For relative taps the independently visible Link position
+    // is already the origin. Accept the rendered slope if it agrees with
+    // the layout's native scale and has a sane visible world span.
+    const float span=(a.bounds[3]-a.bounds[1])/192.0f;
+    if(local&&readAffine(tr+0x48,m)&&
+       m[0]>=0.002f&&m[0]<=4.0f&&m[5]>=0.002f&&m[5]<=4.0f&&
+       std::fabs(m[1])+std::fabs(m[4])+std::fabs(m[2])+std::fabs(m[6])<0.01f&&
+       scale[0]>0.0f&&scale[1]>0.0f&&mapScale[0]>0.0f&&mapScale[1]>0.0f&&
+       std::fabs(m[0]-scale[0]*mapScale[0])<=std::fmax(0.002f,m[0]*0.05f)&&
+       std::fabs(m[5]-scale[1]*mapScale[1])<=std::fmax(0.002f,m[5]*0.05f)){
+        const float x=1.0f/(2.0f*m[0]),y=1.0f/(2.0f*m[5]);
+        if(x>=span*0.12f&&x<=span*1.05f&&y>=span*0.12f&&y<=span*1.05f){
+            sx=x;sy=y;tapScaleSource=4;
+            tapScaleX1000=unsigned(x*1000.0f);tapScaleY1000=unsigned(y*1000.0f);return true;
+        }
+    }
     return false;
 }
 static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdentity& resolved) {
@@ -2889,7 +2907,15 @@ static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdent
     const float ix=status==1?a.iconX:a.touchX,iy=status==1?a.iconY:a.touchY;
     if(!std::isfinite(ix)||!std::isfinite(iy)||std::fabs(ix)>96.0f/(f.aspectProjection?slateAspectX:1.0f)||std::fabs(iy)>96.0f)return;
     float worldPerX=0,worldPerY=0;
-    if(!liveTerrainWorldScale(ui,a,worldPerX,worldPerY))return;
+    if(!liveTerrainWorldScale(ui,a,worldPerX,worldPerY)){
+        // Restore automatic entry even when this layout's absolute matrix
+        // cannot be authenticated. User reported the previous height-based
+        // estimate still overshot; use a conservative, visibly testable
+        // reduction until a native slope is available. Exact pin records
+        // bypass this entirely; no automatic placement is performed.
+        worldPerX=worldPerY=height/192.0f*0.65f;
+        tapScaleSource=5;tapScaleX1000=tapScaleY1000=unsigned(worldPerX*1000.0f);
+    }
     actionTarget.world[0]=a.playerWorld[0]+(ix-a.playerX)*worldPerX;
     actionTarget.world[1]=a.playerWorld[1];
     actionTarget.world[2]=a.playerWorld[2]-(iy-a.playerY)*worldPerY;
@@ -4854,7 +4880,7 @@ static bool requestStockMap(bool terrainEdit=false,bool pinRoute=false) {
     if(lastOpenMapTick&&now-lastOpenMapTick<uint32_t(OSMillisecondsToTicks(1000)))return false;
     // Retain the target across the stock Minus transition. A separate
     // release/re-hold of TV+R is required before any analog input is sent.
-    stockActionState=0;stockPanTarget=target;stockPanRequestTick=now;autoStockFrame={};
+    stockActionState=0;stockPanTarget=target;stockPanRequestTick=now;autoStockFrame={};autoStockRetries=0;autoStockRetryTick=0;
     stockSmoothPhase=0;stockSmoothStrength=0;
     stockPanModeTick=stockPanHoldTick=stockPanPulseTick=stockPanNeutralTick=0;stockPanCheckError=0;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
@@ -4902,44 +4928,23 @@ static void publishAutoStockAim(){
     if(!ui.modeOK||ui.mapMode!=1||!ui.map.nameOK||!ui.icon.nameOK||
        ui.mapManager!=stockPanTarget.mapManager||ui.map.ptr!=stockPanTarget.mapPane||
        !visiblePane(ui.map.ptr)||!ui.screen)return;
-    const auto cut=readPtr(ui.icon.ptr+0xc);
-    if(!named(cut,"N_Cut_01"))return;
-    const auto root=stockChild(cut,"N_Cursor_00");
-    const auto cursor=stockChild(root,"Pa_Cursor_00");
-    const auto field=stockChild(ui.map.ptr,"N_Field_00");
-    const auto sr=stockChild(field,"N_MapSR_00");
-    const auto terrain=stockChild(sr,"N_MapT_00");
-    float m[12]{},c[12]{};
-    if(!cursor||!terrain||!visiblePane(cursor)||!readAffine(terrain+0x48,m)||!readAffine(cursor+0x48,c)||
-       m[0]<0.005f||m[0]>4.0f||std::fabs(m[0]-m[5])>0.001f||
-       std::fabs(m[1])+std::fabs(m[4])+std::fabs(m[2])+std::fabs(m[6])>0.01f||
-       std::fabs(c[3])>640.0f||std::fabs(c[7])>360.0f)return;
-    const bool same=autoStockFrame.epoch==epoch&&autoStockFrame.screen==ui.screen&&
-        autoStockFrame.terrain==terrain&&autoStockFrame.cursor==cursor&&
-        std::fabs(autoStockFrame.scaleX-m[0])<0.001f&&std::fabs(autoStockFrame.scaleY-m[5])<0.001f;
-    if(!same){
-        // Authenticate world-to-layout coordinates once against the exact
-        // same player anchor used by the proven stock-map alignment.
-        const auto playerPane=stockPanTarget.playerPane;float player[3]{},p[12]{};
-        if(!named(playerPane,"Pa_MapIconPlayer_00")||!readAffine(playerPane+0x48,p)||
-           !sampleActionVector(stockPanTarget.playerManager+0x4c,player,3))return;
-        const float ex=2.0f*player[0]*m[0]+m[3]-p[3],ey=-2.0f*player[2]*m[5]+m[7]-p[7];
-        if(!std::isfinite(ex)||!std::isfinite(ey)||ex*ex+ey*ey>64.0f)return;
-    }
-    StockAim a{};a.cut=cut;a.cursor=cursor;a.anchor=stockPanTarget.playerPane;
-    a.cursorXY[0]=c[3];a.cursorXY[1]=c[7];
-    a.targetXY[0]=2.0f*stockPanTarget.world[0]*m[0]+m[3];
-    a.targetXY[1]=-2.0f*stockPanTarget.world[2]*m[5]+m[7];
-    if(!std::isfinite(a.targetXY[0])||!std::isfinite(a.targetXY[1])||
-       std::fabs(a.targetXY[0])>40000.0f||std::fabs(a.targetXY[1])>40000.0f)return;
-    a.valid=1;a.source=2;
-    autoStockFrame={uint32_t(OSGetTime()),epoch,ui.screen,terrain,cursor,glideSelectedMarker(ui),m[0],m[5],a};
+    // Keep the original, hardware-working stock cursor coordinates, but
+    // sample them on a completed draw rather than on every input read.
+    const auto aim=sampleStockAim(ui,stockPanTarget);
+    if(!aim.valid)return;
+    autoStockFrame={uint32_t(OSGetTime()),epoch,ui.screen,0,aim.cursor,glideSelectedMarker(ui),0,0,aim};
 }
 static StockAim freshAutoStockAim(const UI& ui,uint32_t now){
-    if(!autoStockFrame.tick||autoStockFrame.epoch!=actionSelectionEpoch.load()||
-       autoStockFrame.screen!=ui.screen||
-       now-autoStockFrame.tick>uint32_t(OSMillisecondsToTicks(120)))return {};
-    return autoStockFrame.aim;
+    if(autoStockFrame.tick&&autoStockFrame.epoch==actionSelectionEpoch.load()&&
+       autoStockFrame.screen==ui.screen&&
+       now-autoStockFrame.tick<=uint32_t(OSMillisecondsToTicks(120)))return autoStockFrame.aim;
+    // An unobserved render pass must not break the hardware-proven route.
+    // Use the original guarded feedback once for the latest native frame.
+    const auto frame=stockPanFrameTick.load();
+    if(!frame||now-frame>uint32_t(OSMillisecondsToTicks(120)))return {};
+    const auto aim=sampleStockAim(ui,stockPanTarget);
+    if(aim.valid)autoStockFrame={frame,actionSelectionEpoch.load(),ui.screen,0,aim.cursor,glideSelectedMarker(ui),0,0,aim};
+    return aim;
 }
 static unsigned advanceCursorGlide(CursorGlide& g,uint32_t now,uint32_t frame,
                                     float dx,float dy,float tolerance,uintptr_t marker,float& outX,float& outY) {
@@ -5167,6 +5172,10 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         stopStockPan("Slate: bounded pan finished; verify cursor");return;
     }
     if(automatic){
+        if(autoStockRetryTick){
+            if(now-autoStockRetryTick<uint32_t(OSMillisecondsToTicks(200)))return;
+            autoStockRetryTick=0;stockGlide={};stockGlide.floor=0.55f;
+        }
         if(stockPanTarget.pinRoute){
             // A confirmed native pin pickup is the endpoint, not the
             // start of another alignment cycle. Never chase a neighboring
@@ -5187,8 +5196,10 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         const unsigned result=advanceCursorGlide(stockGlide,now,autoStockFrame.tick,dx,dy,tolerance,autoStockFrame.marker,x,y);
         if(result==1){completeStockAlignment(now,error);return;}
         if(result==0){p.leftStick.x=x;p.leftStick.y=y;return;}
-        // Do not chase an adjacent marker with repeating strong pulses.
-        // Leave the native map open instead if accurate alignment stalls.
+        // One smooth neutral/restart for terrain if the native dead zone
+        // swallowed the fine approach. Never replay high-strength pulses
+        // or chase a pin around neighboring stamps.
+        if(!stockPanTarget.pinRoute&&!autoStockRetries){++autoStockRetries;autoStockRetryTick=now;return;}
         stopStockPan();return;
     }
     if(serviceSmoothApproach(p,now,dx,dy,error,tolerance))return;
