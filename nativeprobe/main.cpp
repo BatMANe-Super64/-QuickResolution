@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.66 — capture pins in the original native minimap pass.
+// Super64 Sheikah Slate U v0.1.67 — test distant pin boundary contact with verified full-map records.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.66");
+WUPS_PLUGIN_VERSION("0.1.67");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -543,7 +543,7 @@ struct IconPickFrame {
     float x,y,bestDist;
     uintptr_t group,bestPane,bestGroup,playerPane,playerGroup;
     char bestName[25];
-    bool calibrate,playerSeen,cancelOnly,bestSecondary;
+    bool calibrate,playerSeen,cancelOnly,bestSecondary,edgePin;
     unsigned selectionEpoch,bestPriority;
     float bestX,bestY,playerX,playerY,playerDist;
     IconPickVisit* visit;
@@ -573,6 +573,13 @@ struct RenderedPinFrame {
     RenderedPinHit hits[renderedPinLimit]{};
 };
 static RenderedPinFrame renderedPinCache{};
+// Short-lived read-only evidence from the actual full-map draw.
+struct FullPinWitness {ShrineTouchEvidence evidence{};uintptr_t owner=0;float world[3]{};char name[25]{};uint32_t tick=0;};
+static constexpr unsigned fullPinLimit=12;
+static FullPinWitness fullPinWitness[fullPinLimit]{};
+static uintptr_t fullPinManager=0;
+static unsigned fullPinCount=0;
+static std::atomic<unsigned> fullPinObserved{0},edgePinResult{0};
 struct NativePinNear {float dist=1.0e10f;char name[25]{},parent[25]{};};
 static NativePinNear nativePinNearLast[3]{};
 static std::atomic_flag nativePinNearGate=ATOMIC_FLAG_INIT;
@@ -588,6 +595,7 @@ struct MarkerFrame {
     bool terrainScope,aspectProjection,secondaryPick;
     IconPickFrame pick;
     unsigned renderedPins=0,layoutPinsSeen=0,layoutPinsCached=0,nativePinsSeen=0,nativePinsCached=0;
+    uintptr_t fullPinCut=0;
     bool nativePinNearSample=false;
     NativePinNear nativePinNear[3]{};
     RenderedPinHit pinHits[renderedPinLimit]{};
@@ -1697,6 +1705,15 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
         if(ui.modeOK&&ui.mapMode==1&&ui.map.nameOK&&ui.icon.nameOK&&visiblePane(ui.map.ptr))
             stockPanFrameTick=uint32_t(OSGetTime());
         else stockPanFrameTick=0;
+    }
+    if(ui.modeOK&&ui.mapManager&&ui.map.nameOK&&ui.icon.nameOK){
+        if(fullPinManager!=ui.mapManager){
+            fullPinManager=ui.mapManager;fullPinCount=0;fullPinObserved=0;
+        }
+        if(ui.mapMode==1&&visiblePane(ui.map.ptr)){
+            const auto cut=readPtr(ui.icon.ptr+0x0c);
+            if(named(cut,"N_Cut_01"))markerFrame.fullPinCut=cut;
+        }
     }
     if(markerFrame.eligible) {
         markerFrame.map=ui.map.ptr;markerFrame.placeholder=ui.icon.ptr;
@@ -2911,6 +2928,76 @@ static bool liveTerrainWorldScale(const UI& ui,const ActionSample& a,float& sx,f
     }
     return false;
 }
+// Collect only a named native pin with a verified private record, in the full-map cut.
+static void captureFullPinWitness(void* raw){
+    const auto tid=markerOwner.load(std::memory_order_relaxed);
+    if(!tid||tid!=reinterpret_cast<uintptr_t>(OSGetCurrentThread())||!markerFrame.fullPinCut)return;
+    const auto pane=reinterpret_cast<uintptr_t>(raw);
+    char name[25]{};copyPaneName(name,pane);
+    if(strncmp(name,"Pa_MapIcon",10)||!nativePinGroupName(name)||!visiblePane(pane))return;
+    auto parent=readPtr(pane+0xc);
+    for(unsigned depth=0;parent&&parent!=markerFrame.fullPinCut&&depth<16;++depth){
+        const auto next=readPtr(parent+0xc);if(next==parent)return;parent=next;
+    }
+    if(parent!=markerFrame.fullPinCut)return;
+    const auto evidence=sampleShrineTouch(pane,name);
+    ShrineIdentity id{};
+    if(!resolvePrivatePin(evidence,id))return;
+    const auto now=uint32_t(OSGetTime());
+    unsigned slot=fullPinCount;
+    for(unsigned i=0;i<fullPinCount;++i){
+        if(fullPinWitness[i].evidence.privateRecord==id.record){slot=i;break;}
+        if(now-fullPinWitness[i].tick>uint32_t(OSMillisecondsToTicks(60000)))slot=i;
+    }
+    if(slot>=fullPinLimit)return;
+    if(slot==fullPinCount)++fullPinCount;
+    auto& w=fullPinWitness[slot];w={};w.evidence=evidence;w.owner=id.owner;
+    memcpy(w.world,id.world,sizeof w.world);strncpy(w.name,name,sizeof w.name-1);w.tick=now;
+    fullPinObserved=fullPinCount;
+}
+// The native minimap's off-screen compass indicators are bounded by the
+// circular minimap, not by the pin's true world location. Test that ring
+// independently, without changing the drawing or sending automatic input.
+static void tryDistantPinContact(MarkerFrame& f){
+    auto& p=f.pick;
+    edgePinResult=0;
+    if(p.bestPane||p.cancelOnly||!fullPinCount)return;
+    if(!p.playerSeen){edgePinResult=3;return;}
+    const auto ui=inspectUI();
+    if(!verified||!ui.modeOK||ui.mapMode!=0||ui.mapManager!=fullPinManager)return;
+    ActionSample a{};a.playerSeen=p.playerSeen;a.playerX=p.playerX;a.playerY=p.playerY;
+    a.boundsOK=sampleActionVector(ui.mapManager+0x4d4,a.bounds,4);
+    const uintptr_t playerGlobal=ui.rootEA==screenMgrGlobal?0x10463f38u:translateData(0x10463f38u);
+    if(playerGlobal)a.playerManager=readPtr(playerGlobal);
+    if(a.playerManager)a.playerOK=sampleActionVector(a.playerManager+0x4c,a.playerWorld,3);
+    float sx=0,sy=0;
+    if(!a.boundsOK||!a.playerOK||std::fabs(a.playerX)>2||std::fabs(a.playerY)>2||
+       !liveTerrainWorldScale(ui,a,sx,sy)||sx<=0||sy<=0){edgePinResult=3;return;}
+    const auto now=uint32_t(OSGetTime());
+    constexpr float ring=76.0f;
+    constexpr float tolerance=13.0f;
+    const FullPinWitness* winner=nullptr;
+    float best=1.0e10f,next=1.0e10f,bx=0,by=0;
+    for(unsigned i=0;i<fullPinCount;++i){
+        const auto& w=fullPinWitness[i];
+        if(!w.tick||now-w.tick>uint32_t(OSMillisecondsToTicks(60000)))continue;
+        ShrineIdentity exact{};
+        if(!resolvePrivatePin(w.evidence,exact)||exact.owner!=w.owner||
+           std::fabs(exact.world[0]-w.world[0])>0.1f||std::fabs(exact.world[2]-w.world[2])>0.1f)continue;
+        const float x=(exact.world[0]-a.playerWorld[0])/sx,y=-(exact.world[2]-a.playerWorld[2])/sy;
+        const float radius=std::sqrt(x*x+y*y);
+        if(!std::isfinite(radius)||radius<=ring+4)continue;
+        const float cx=x*ring/radius,cy=y*ring/radius;
+        const float dx=p.x-cx,dy=p.y-cy,d=dx*dx+dy*dy;
+        if(d<best){next=best;best=d;winner=&w;bx=cx;by=cy;}else if(d<next)next=d;
+    }
+    if(!winner||best>tolerance*tolerance){edgePinResult=2;return;}
+    if(next<=tolerance*tolerance&&next-best<36.0f){edgePinResult=4;return;}
+    p.edgePin=true;p.bestPriority=3;p.bestDist=best;p.bestPane=winner->evidence.pane;
+    p.bestGroup=winner->evidence.pane;p.bestX=bx;p.bestY=by;p.shrineTouch=winner->evidence;
+    memcpy(p.bestName,winner->name,sizeof p.bestName);
+    edgePinResult=1;
+}
 static void captureActionSample(const MarkerFrame& f,unsigned status,ShrineIdentity& resolved) {
     resolved={};
     if(actionProbeGate.test_and_set())return;
@@ -3284,11 +3371,14 @@ static void finishMarkerFrame() {
         // Only publish a hit if the complete native relocation and later
         // original-draw suppression both succeeded.
         if(f.moved&&f.suppressed&&!f.targetChanged&&!f.rejected&&markerTrial) {
+            tryDistantPinContact(f);
             ShrineIdentity resolved{};captureActionSample(f,f.pick.bestPane?1u:2u,resolved);
             renderedPinLast=f.pick.bestPane?(glowingPinName(f.pick.bestName)?1u:3u):2u;
             if(f.pick.bestPane) {
-                iconPulseUntil=uint32_t(OSGetTime())+uint32_t(OSMillisecondsToTicks(1200));
-                iconPulsePane=f.pick.bestPane;
+                if(!f.pick.edgePin){
+                    iconPulseUntil=uint32_t(OSGetTime())+uint32_t(OSMillisecondsToTicks(1200));
+                    iconPulsePane=f.pick.bestPane;
+                }
                 publishIconResult(1,f.pick.bestName,f.pick.selectionEpoch,&resolved);
             } else publishIconResult(2,nullptr,f.pick.selectionEpoch);
         } else publishIconResult(3,nullptr,f.pick.selectionEpoch);
@@ -8048,6 +8138,8 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             snprintf(row,sizeof row,"Pin native: %u seen / %u cached",pinNativeSeen.load(),pinNativeCached.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
+            snprintf(row,sizeof row,"Full pins: %u / edge %u",fullPinObserved.load(),edgePinResult.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
             NativePinNear nearRows[3]{};
             if(!nativePinNearGate.test_and_set()){
                 memcpy(nearRows,nativePinNearLast,sizeof nearRows);nativePinNearGate.clear();
@@ -8752,6 +8844,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     if(native::hideSlateProHudPane(pane,drawInfo))return;
     native::StampViewportTrial stampViewportTrial(pane,drawInfo);
     native::captureMapSnapPane(pane);
+    native::captureFullPinWitness(pane);
     native::capturePinTouchPane(pane,drawInfo);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
