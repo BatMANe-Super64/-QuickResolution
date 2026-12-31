@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.68 — DVO/TVE capture with same-mode 720p activation.
+// ScalerProbe v0.9.69 — Native chroma fingerprint and scanout format probe.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -21,7 +21,7 @@
 static uint32_t save_callback(void*) { OSSavesDone_ReadyToRelease(); return 0; }
 static unsigned page=13;
 static unsigned patternPage=1; // new read-only chroma validation pages
-// Diagnostic build: no experimental MMIO writes reachable from controls.
+// Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
 static void drawMathReference(decltype(SCREEN_TV) screen,unsigned w,unsigned h);
@@ -75,7 +75,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,"MINUS page | A map | X capture | Y 720p reapply");
+  OSScreenPutFontEx(screen,1,2,"MINUS page | X capture | Y 10s chroma trial | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1272,9 +1272,12 @@ static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
         "RAW_6598","RAW_659C","RAW_65A0","RAW_65A4","RAW_65A8","RAW_65AC",
         "H_CTRL","H_RATIO","H_PHASE0","H_PHASE1","V_CTRL","V_RATIO",
         "V_PHASE0","UPDATE","RAW_65D0","RAW_65D4","RAW_65D8","SELECTOR",
-        "RAW_65DC","CHROMA_MODE","COLOUR_MODE","MATRIX_CTRL","LUT_CTRL"
+        "RAW_65DC","CHROMA_MODE","COLOUR_MODE","MATRIX_CTRL","LUT_CTRL",
+        "GRPH_ENABLE","GRPH_CONTROL","GRPH_PITCH","GRPH_X_END","GRPH_Y_END",
+        "OVL_ENABLE","OVL_CONTROL1","OVL_CONTROL2","OVL_KEY_CONTROL","GRPH_ALPHA","OVL_ALPHA"
     };
-    static constexpr uintptr_t extra[]={0x65DC,0x613C,0x6140,0x6380,0x64C0};
+    static constexpr uintptr_t extra[]={0x65DC,0x613C,0x6140,0x6380,0x64C0,
+        0x6100,0x6104,0x6120,0x6134,0x6138,0x6180,0x6184,0x6188,0x6300,0x6304,0x6308};
     constexpr unsigned count=sizeof(labels)/sizeof(*labels);
     static_assert(count==24+sizeof(extra)/sizeof(*extra));
     static uint32_t base[2][count]{},last[2][count]{},values[2][2][count]{};
@@ -1317,34 +1320,53 @@ static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
     if(extended && !captureNativeHdmi(f)) return false;
     return !ferror(f) && fprintf(f,"END %u\n",seq)>0 && journal(f);
 }
-// User-triggered normal AVM mode cycle. No TVE calls, direct experimental
-// register writes, persistent AVM configuration writes or title relaunch.
-static bool cycleHdForRgb(FILE* f) {
-    if(fprintf(f,"HD_REAPPLY_BEGIN 720p->720p LIVE_ONLY\n")<0 || !journal(f)) return false;
-    AVMTvResolution current{};
-    AVMTvAspectRatio ratio{};
+// Controlled fingerprint of the M56 colour subsample field, 0x613C.
+// The existing log shows zero readback on both native pipes. Test only TV,
+// only stock 720p geometry, and only 0 -> 1 (two-tap average candidate).
+// Native Latte field semantics are not assumed verified until visual A/B.
+static constexpr uintptr_t TV_CHROMA=0xFC20613Cu;
+static bool chromaTrialActive=false,chromaTrialFault=false;
+static OSTime chromaTrialDeadline=0;
+static void writeTvChromaTrial(uint32_t value) {
+    if(value>1u)return;
+    *reinterpret_cast<volatile uint32_t*>(TV_CHROMA)=value;
+    asm volatile("eieio; sync" ::: "memory");
+}
+static bool stopChromaTrial(FILE* f,const char* reason) {
+    if(!chromaTrialActive)return !chromaTrialFault;
+    const uint32_t before=rd(TV_CHROMA);
+    // Do not clobber an unexpected value owned by another display client.
+    if(before==1u)writeTvChromaTrial(0u);
+    const uint32_t after=rd(TV_CHROMA);
+    chromaTrialActive=false;
+    chromaTrialFault=after!=0u;
+    if(f){fprintf(f,"CHROMA_TRIAL_RESTORE reason=%s before=%08lX after=%08lX verified=%u\n",
+        reason,(unsigned long)before,(unsigned long)after,unsigned(!chromaTrialFault));journal(f);}
+    return !chromaTrialFault;
+}
+static bool startChromaTrial(FILE* f) {
+    if(!f || chromaTrialActive || chromaTrialFault)return false;
+    AVMTvResolution mode{};
+    AVMTvAspectRatio aspect{};
     TVEPort port{};
-    const bool initial=AVMGetTVScanMode(&current) && AVMGetTVAspectRatio(&ratio) && AVMGetCurrentPort(&port);
-    fprintf(f,"HD_REAPPLY_INITIAL mode=%u aspect=%u port=%u valid=%u\n",unsigned(current),unsigned(ratio),unsigned(port),unsigned(initial));
-    if(!journal(f) || !initial || current!=AVM_TV_RESOLUTION_720P || ratio!=AVM_TV_ASPECT_RATIO_16_9 ||
-       port!=TVE_PORT_HDMI || rd(EN)!=0 || rd(D2+0x10)!=0) {
-        fprintf(f,"HD_REAPPLY_REFUSED expected 720p 16:9 HDMI and both scalers disabled\n");journal(f);return false;
+    const bool avm=AVMGetTVScanMode(&mode) && AVMGetTVAspectRatio(&aspect) && AVMGetCurrentPort(&port);
+    const uint32_t old=rd(TV_CHROMA),en=rd(EN),dvo=rd(0xFC207080u),cfg=rd(0xFC207098u),matrix=rd(0xFC206380u);
+    fprintf(f,"CHROMA_TRIAL_PREFLIGHT avm=%u mode=%u aspect=%u port=%u chroma=%08lX scaler=%08lX dvo=%08lX config=%08lX matrix=%08lX pattern=%u\n",
+        unsigned(avm),unsigned(mode),unsigned(aspect),unsigned(port),(unsigned long)old,(unsigned long)en,
+        (unsigned long)dvo,(unsigned long)cfg,(unsigned long)matrix,patternPage);
+    if(!journal(f) || !avm || mode!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 ||
+       port!=TVE_PORT_HDMI || old!=0 || en!=0 || dvo!=1 || cfg!=0xDu || matrix!=0 ||
+       (patternPage!=1 && patternPage!=3)) {
+        fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
-    if(!captureNativeHdmi(f) || !tveFullPatchVerified) {
-        fprintf(f,"HD_REAPPLY_REFUSED full RGB instruction pair not verified\n");journal(f);return false;
-    }
-    // The 1080p excursion in v0.9.67 glitched the TV scanout.
-    // Try only reapplying the already-active native 720p mode; no fallback
-    // mode changes when AVM treats same-mode requests as no-ops.
-    if(fprintf(f,"HD_REAPPLY_SET 720p\n")<0 || !journal(f)) return false;
-    const int32_t rc=AVMSetTVScanResolution(AVM_TV_RESOLUTION_720P);
-    OSSleepTicks(OSMillisecondsToTicks(1800));
-    AVMTvResolution after{};
-    const bool modeValid=AVMGetTVScanMode(&after);
-    const bool ok=rc==0 && modeValid && after==AVM_TV_RESOLUTION_720P;
-    fprintf(f,"HD_REAPPLY_END result=%ld mode=%u ready=%u success=%u\n",(long)rc,unsigned(after),
-        unsigned(AVMIsAVOutReady()),unsigned(ok));journal(f);
-    return ok;
+    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_ONLY baseline=0 candidate=1 timeout_ms=10000\n")<0 || !journal(f))return false;
+    chromaTrialActive=true;
+    chromaTrialDeadline=OSGetTime()+OSMillisecondsToTicks(10000);
+    writeTvChromaTrial(1u);
+    const uint32_t observed=rd(TV_CHROMA);
+    fprintf(f,"CHROMA_TRIAL_READBACK %08lX\n",(unsigned long)observed);
+    if(!journal(f) || observed!=1u){stopChromaTrial(f,"write_or_log_failed");return false;}
+    return true;
 }
 int main() {
     ProcUIInitEx(save_callback,nullptr);
@@ -1363,7 +1385,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.68 DVO + TVE OUTPUT / 720P REAPPLY\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.69 LATTE CHROMA FINGERPRINT\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1371,17 +1393,21 @@ int main() {
       case PROCUI_STATUS_IN_FOREGROUND:{
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
-        if(foreground && input && (pad.trigger&VPAD_BUTTON_MINUS)){
+        if(foreground && !chromaTrialActive && input && (pad.trigger&VPAD_BUTTON_MINUS)){
           patternPage=(patternPage+1)%4;
           draw("Pattern changed - A/X to capture");
         }
-        const bool cycle=foreground && input && (pad.trigger&VPAD_BUTTON_Y);
-        if(cycle){
-          draw("720p reapply - please wait");
-          const bool switched=ready && cycleHdForRgb(f);
-          if(ready) fprintf(f,"PATTERN page=%u TV source=1280x720 DRC source=854x480\n",patternPage);
-          const bool saved=ready && dualCapture(f,"HD_REAPPLY_RESULT",true,++captures);
-          draw(!saved?"Log failed":switched?"720p reapplied - see log":"720p reapply refused/failed - log saved");
+        if(chromaTrialActive){
+          const bool cancel=input && (pad.trigger&VPAD_BUTTON_B);
+          if(cancel || OSGetTime()>=chromaTrialDeadline){
+            const bool ok=stopChromaTrial(f,cancel?"B":"timeout");
+            draw(ok?"Chroma stock restored":"Restore failed - exit and reboot");
+          }
+          break;
+        }
+        if(foreground && input && (pad.trigger&VPAD_BUTTON_Y)){
+          if(ready && startChromaTrial(f))draw("TV chroma candidate 1 - B restore / 10s");
+          else draw("Chroma trial refused - see log");
           break;
         }
         const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
@@ -1396,11 +1422,12 @@ int main() {
         }
         break;
       }
-      case PROCUI_STATUS_IN_BACKGROUND: foreground=false;break;
-      case PROCUI_STATUS_RELEASE_FOREGROUND: foreground=false;ProcUIDrawDoneRelease();break;
-      case PROCUI_STATUS_EXITING: running=false;break;
+      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");foreground=false;break;
+      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");foreground=false;ProcUIDrawDoneRelease();break;
+      case PROCUI_STATUS_EXITING: stopChromaTrial(f,"exit");running=false;break;
       }
     }
+    stopChromaTrial(f,"teardown");
     if(f) { fprintf(f,"EXIT\n"); journal(f); fclose(f); }
     if(mounted) WHBUnmountSdCard();
     ProcUIShutdown();
