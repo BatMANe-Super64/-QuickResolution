@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rgb-probe4");
+WUPS_PLUGIN_VERSION("v2.2-rgb-probe5");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -671,10 +671,10 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
 // Native HDMI HD range experiment. Based on the TVE format/AVI locations
 // documented by Masana1/full-rgb-tv-wiiu (GPL-3.0), commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0.
 // No display-controller, DMCU, or vWii-specific register writes.
-static bool rgbRequested=false, rgbSaved=false, rgbOwned=false, rgbArmed=false;
+static bool rgbRequested=false, rgbSaved=false, rgbArmed=false;
 static const char* rgbStatus="HDMI range: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair rgbOptions[]={
-    {0,"Stock"},{1,"Full RGB (0-255, HD only)"}
+    {0,"Stock"},{1,"Inspect TVE (read-only)"}
 };
 static bool nativeHD(uint32_t res){
     return res==AVM_TV_RESOLUTION_720P || res==AVM_TV_RESOLUTION_1080P || res==AVM_TV_RESOLUTION_1080I;
@@ -683,8 +683,7 @@ static void OnRGBChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(value<=1) rgbRequested=value!=0;
 }
-extern "C" void QRKernelCopy(uint32_t dst,uint32_t src,uint32_t size);
-asm(".globl QRKernelCopy\nQRKernelCopy:\nli 0, 0x2500\nsc\nblr\n");
+// Probe 5: no kernel syscall, instruction writes, cache operations or TVE calls.
 static uint32_t rgbRead(uint32_t address){
     return *reinterpret_cast<volatile const uint32_t*>(address);
 }
@@ -698,78 +697,36 @@ static uint32_t rgbImpl(OSDynLoad_Module module,const char* name){
         a+=static_cast<int32_t>((op&0x03FFFFFCu)<<6)>>6;
     return OSIsAddressValid(a)?a:0;
 }
-static bool rgbWrite(uint32_t address,uint32_t value){
-    if(!OSIsAddressValid(address)) return false;
-    if(rgbRead(address)==value) return true;
-    alignas(32) uint32_t data[8]={value};
-    DCFlushRange(data,sizeof(data));
-    const uint32_t dst=OSEffectiveToPhysical(address);
-    const uint32_t src=OSEffectiveToPhysical(reinterpret_cast<uint32_t>(data));
-    if(!dst || !src) return false;
-    QRKernelCopy(dst,src,sizeof(uint32_t));
-    void* line=reinterpret_cast<void*>(address&~31u);
-    DCInvalidateRange(line,32);
-    asm volatile("sync; isync" ::: "memory");
-    ICInvalidateRange(line,32);
-    asm volatile("sync; isync" ::: "memory");
-    return rgbRead(address)==value;
-}
-static bool patchNativeRGB(bool enable){
-    if(!enable && !rgbOwned) {rgbStatus="HDMI range: Stock";return true;}
+static bool inspectNativeRGB(){
     OSDynLoad_Module module{};
     if(OSDynLoad_Acquire("tve.rpl",&module)!=0 || !module){
-        rgbStatus="HDMI range: TVE unavailable";return false;
+        rgbStatus="TVE probe: module unavailable";return false;
     }
-    bool ok=false;
     const uint32_t impl=rgbImpl(module,"TVESetForceRGBMode");
-    // Read-only HDMI/native-HD verification: avoid invoking TVE exports.
-    if(enable){
-        const uint32_t hi=impl-0x020165FCu+0x02000F58u, lo=hi+8;
-        if(!impl || !OSIsAddressValid(hi) || !OSIsAddressValid(lo)){
-            OSDynLoad_Release(module); rgbStatus="HDMI range: state unavailable"; return false;
-        }
-        const uint32_t a=rgbRead(hi), b=rgbRead(lo);
-        const uint32_t ptr=((a&0xFFFFu)<<16)+static_cast<int16_t>(b&0xFFFFu);
-        if((a&0xFFFF0000u)!=0x3C800000u || (b&0xFFFF0000u)!=0x80840000u || !OSIsAddressValid(ptr)){
-            OSDynLoad_Release(module); rgbStatus="HDMI range: state signature refused"; return false;
-        }
-        const uint32_t state=rgbRead(ptr);
-        if(!state || !OSIsAddressValid(state) || !OSIsAddressValid(state+0x78) || rgbRead(state)!=6u || rgbRead(state+0x78)!=5u){
-            OSDynLoad_Release(module); rgbStatus="HDMI range: active native HD unavailable"; return false;
-        }
-    }
-    if(impl && OSIsAddressValid(impl+4) &&
-       (rgbRead(impl)&0xFFFF0000u)==0x3D800000u &&
-       ((rgbRead(impl+4)&0xFFFF0000u)==0x906C0000u ||
-        (rgbRead(impl+4)&0xFFFF0000u)==0x918C0000u)){
+    bool ok=false;
+    if(!impl || !OSIsAddressValid(impl+4)){
+        rgbStatus="TVE probe: export unavailable";
+    }else if((rgbRead(impl)&0xFFFF0000u)!=0x3D800000u ||
+       ((rgbRead(impl+4)&0xFFFF0000u)!=0x906C0000u &&
+        (rgbRead(impl+4)&0xFFFF0000u)!=0x918C0000u)){
+        rgbStatus="TVE probe: unexpected export signature";
+    }else{
         const uint32_t delta=impl-0x020165FCu;
-        const uint32_t addresses[]={delta+0x020166B4u,delta+0x02016944u};
-        const uint32_t stock[]={0x39800004u,0x39000010u};
-        const uint32_t full[]={0x39800005u,0x39000018u};
-        uint32_t before[2]{};
-        // Preflight both words before touching either; refuse another owner's patches.
-        ok=true;
-        for(unsigned i=0;i<2;i++){
-            if(!OSIsAddressValid(addresses[i])){ok=false;break;}
-            before[i]=rgbRead(addresses[i]);
-            if(before[i]!=stock[i] && (!rgbOwned || before[i]!=full[i])) {ok=false;break;}
-        }
-        if(ok){
-            for(unsigned i=0;i<2;i++) if(!rgbWrite(addresses[i],enable?full[i]:stock[i])) {ok=false;break;}
-            if(!ok){
-                bool restored=true;
-                for(unsigned i=0;i<2;i++) restored=rgbWrite(addresses[i],before[i])&&restored;
-                if(!restored){rgbOwned=true;rgbStatus="HDMI range: rollback failed - reboot";OSDynLoad_Release(module);return false;}
-            }
+        const uint32_t format=delta+0x020166B4u, avi=delta+0x02016944u;
+        if(!OSIsAddressValid(format)||!OSIsAddressValid(avi)){
+            rgbStatus="TVE probe: instruction addresses unavailable";
+        }else{
+            const uint32_t f=rgbRead(format), a=rgbRead(avi);
+            if(f==0x39800004u && a==0x39000010u){
+                rgbStatus="TVE probe: both stock instructions verified";ok=true;
+            }else if(f==0x39800005u && a==0x39000018u){
+                rgbStatus="TVE probe: both full instructions already present";ok=true;
+            }else rgbStatus="TVE probe: unexpected or mixed instruction words";
         }
     }
     OSDynLoad_Release(module);
-    if(ok) rgbOwned=enable;
-    rgbStatus=ok?(enable?"HDMI range: Full RGB driver patched":"HDMI range: Stock"):"HDMI range: patch refused";
     return ok;
 }
-// Probe 4 intentionally keeps RGB selection in RAM only.
-// No forced AVM scan-mode call or TVE cache mutation.
 
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 constexpr uint32_t k480p43 = 0x100u; // Menu only, never passed to AVM.
@@ -947,7 +904,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
         root.add(WUPSConfigItemStub::Create(rgbStatus));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI RGB Range (apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI TVE Probe (apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -1024,7 +981,7 @@ void ConfigMenuClosedCallback()
     gRelaunchTitleId = 0;
 
     // Absolutely no TVE access from the Aroma callback in probe 4.
-    if(rgbArmed || rgbRequested!=rgbSaved || (rgbOwned && !nativeHD(gPendingResolution))){
+    if(rgbArmed || rgbRequested!=rgbSaved){
         rgbStatus="HDMI range: apply RGB separately before changing resolution";
         exitRequested=false;
         return;
@@ -1062,7 +1019,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 4"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 5"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1074,13 +1031,15 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
-    // Consume a RAM-only request only on native application startup.
+    // One-shot inspection only; no code or TVE state writes during app startup.
     if(rgbArmed){
         rgbArmed=false;
-        if(patchNativeRGB(rgbRequested && nativeHD(gCurrentResolution))) rgbSaved=rgbRequested;
-        else rgbRequested=rgbSaved=false;
-    }else if(rgbSaved && nativeHD(gCurrentResolution)){
-        if(!patchNativeRGB(true)) rgbRequested=rgbSaved=false;
+        if(!rgbRequested){
+            rgbSaved=false;rgbStatus="HDMI range: Stock";
+        }else{
+            rgbSaved=inspectNativeRGB();
+            if(!rgbSaved) rgbRequested=false;
+        }
     }
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
@@ -1113,8 +1072,6 @@ ON_APPLICATION_REQUESTS_EXIT()
     exitRequested=true;
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
-    // Do not carry TVE instruction patches into a possible compatibility-mode launch.
-    if(rgbOwned) patchNativeRGB(false);
     lock.unlock();
     saveProfiles();
 }
