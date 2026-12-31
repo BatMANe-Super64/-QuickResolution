@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.47 — one-shot live native selector activation trial.
+// Super64 Sheikah Slate U v0.1.48 — automatic live native selector activation.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.47");
+WUPS_PLUGIN_VERSION("0.1.48");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -448,8 +448,7 @@ static std::atomic<unsigned> stampProbePhase{StampIdle};
 static bool pendingStampProbe=false;
 // One opt-in stock A observation; never sends input or writes game state.
 static bool pendingMapEditProbe=false;
-static bool pendingLiveSelector=false;
-// 0 idle, 1 armed, 2 await finger release, 3 queued, 4 requested, 5 finished.
+// 0 idle, 2 await finger release, 3 queued, 4 requested, 5 finished.
 static std::atomic<unsigned> liveSelectorPhase{0},liveSelectorEpoch{0},liveSelectorTick{0},liveSelectorResult{0};
 static std::atomic<unsigned> liveSelectorBefore{0},liveSelectorAfter{0},liveSelectorVisible{0},liveSelectorStateID{0};
 static std::atomic<uintptr_t> liveSelectorScreen{0};
@@ -7132,7 +7131,6 @@ static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=valu
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
 static void stampProbeSettingChanged(ConfigItemBoolean*,bool value){pendingStampProbe=value;}
 static void mapEditProbeSettingChanged(ConfigItemBoolean*,bool value){pendingMapEditProbe=value;}
-static void liveSelectorSettingChanged(ConfigItemBoolean*,bool value){pendingLiveSelector=value;}
 static constexpr WUPSConfigItemMultipleValues::ValuePair breathingOptions[]={
     {BreathingOff,"OFF (100%)"},{BreathingSoft,"Soft (75-100%)"},
     {BreathingReduced,"Reduced (50-100%)"},{BreathingOriginal,"Original"}};
@@ -7141,7 +7139,7 @@ static void slateBreathingChanged(ConfigItemMultipleValues*,uint32_t value){
 }
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
     configMenuOpen=true;pendingSlate=configuredSlate.load();pendingSlatePro=configuredSlatePro.load();
-    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;pendingMapEditProbe=false;pendingLiveSelector=false;
+    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;pendingMapEditProbe=false;
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
@@ -7154,8 +7152,6 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             "Arm stamp test (temporary)",false,pendingStampProbe,stampProbeSettingChanged));
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_map_edit_probe"),
             "Arm map edit test (temporary)",false,pendingMapEditProbe,mapEditProbeSettingChanged));
-        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_live_selector"),
-            "Arm live selector test (temporary)",false,pendingLiveSelector,liveSelectorSettingChanged));
         {
             char row[100]{};
             snprintf(row,sizeof row,"Live selector: P%u R%u ID%X Vis%u",liveSelectorPhase.load(),liveSelectorResult.load(),liveSelectorStateID.load(),liveSelectorVisible.load());
@@ -7322,10 +7318,6 @@ static void slateConfigClose(){
     }
     if(changed)preferencesDirty=true;
     if(enabled.load())configInputResume=true;
-    if(pendingLiveSelector&&liveSelectorPhase.load()!=4){
-        liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
-        liveSelectorScreen=0;liveSelectorPhase=1;
-    }
     if(pendingMapEditProbe&&!mapEditProbeGate.test_and_set()){
         mapEditProbe[0]={};mapEditProbe[1]={};mapEditProbeTick=0;
         mapEditActionCalls=mapEditActionCaller=mapEditActionGateBefore=mapEditActionGateAfter=0;
@@ -7609,8 +7601,11 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         else {
             clearSelectionNotice();
-            if(selection.status==2&&liveSelectorPhase.load()==1){
-                liveSelectorEpoch=selection.epoch;liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
+            const auto selectorPhase=liveSelectorPhase.load();
+            if(selection.status==2&&(selectorPhase==0||selectorPhase==5)){
+                liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
+                liveSelectorScreen=0;liveSelectorEpoch=selection.epoch;
+                liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
             }
             if(selection.status==3)debugNote("Slate: marker selection unavailable; retry in gameplay",2.0f);
         }
