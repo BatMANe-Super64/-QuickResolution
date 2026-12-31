@@ -727,7 +727,7 @@ static bool inspectNativeRGB(){
         rgbStatus="TVE probe: SD trace unavailable";return false;
     }
     const int32_t rc=OSDynLoad_Acquire("tve.rpl",&module);
-    if(!rgbTrace("OSDynLoad_Acquire tve.rpl END",static_cast<uint32_t>(rc),module) || rc!=0 || !module){
+    if(!rgbTrace("OSDynLoad_Acquire tve.rpl END",static_cast<uint32_t>(rc),reinterpret_cast<uint32_t>(module)) || rc!=0 || !module){
         rgbStatus="TVE probe: module or trace unavailable";
         if(rc==0 && module) OSDynLoad_Release(module);
         return false;
