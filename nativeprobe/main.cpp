@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.69 — preserve automatic steering through intermediate town buildings.
+// Super64 Sheikah Slate U v0.1.70 — trial native stamp selector replay onto the GamePad.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.69");
+WUPS_PLUGIN_VERSION("0.1.70");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -462,6 +462,15 @@ static std::atomic<unsigned> liveSelectorPhase{0},liveSelectorEpoch{0},liveSelec
 static std::atomic<bool> liveSelectorPinRoute{false};
 static std::atomic<unsigned> liveSelectorBefore{0},liveSelectorAfter{0},liveSelectorVisible{0},liveSelectorStateID{0};
 static std::atomic<uintptr_t> liveSelectorScreen{0};
+static std::atomic<bool> selectorOverlayArmed{false},selectorOverlaySeen{false};
+static std::atomic<uint32_t> selectorOverlayReadyTick{0};
+static std::atomic<unsigned> selectorOverlayTV{0},selectorOverlayPad{0},selectorOverlayGuard{0};
+struct SelectorOverlayTicket {
+    uintptr_t screen=0,root=0,info=0,owner=0,focus=0,focusInfo=0,focusOwner=0;
+    uint32_t tick=0,focusTick=0;unsigned epoch=0;
+};
+static SelectorOverlayTicket selectorOverlayTicket{};
+static std::atomic_flag selectorOverlayGate=ATOMIC_FLAG_INIT;
 static std::atomic<unsigned> mapEditProbePhase{0}; // idle, wait map, baseline, after A, complete
 static std::atomic_flag mapEditProbeGate=ATOMIC_FLAG_INIT;
 struct MapEditProbeRow {uintptr_t pane,info;unsigned caller,slot;int delta;char name[25];};
@@ -1088,7 +1097,7 @@ static std::atomic<unsigned> publishedCount{0},publishBusy{0},routePasses{0},rou
 static std::atomic<uintptr_t> routeDrcOwner{0},routeTvOwner{0},routeBgPane{0},routeTextPane{0};
 static unsigned sourceMisses=0,bgMisses=0;
 // PadFrame is owned exclusively by the thread that owns routeDrcOwner, within its native DRC pass.
-struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; };
+struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; bool selector=false; };
 static PadFrame pad{};
 static unsigned lastUsedSerial=0;
 static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
@@ -4077,6 +4086,93 @@ static void captureSource(const GX2Texture* tex,uintptr_t caller) {
     if(hdOwner()&&warpLink(caller)==0x03C58160u&&hdSampling(*tex))preview.sampledTier=hdCompletedTier.load();
     preview.captured=true;++sourceUpdates;
 }
+static bool knownEditState(uintptr_t p,unsigned& id);
+static uintptr_t selectorOverlayRoot(const UI& ui){
+    if(!selectorOverlayArmed.load()||!enabled||!liveRoute||state!=recording||
+       configMenuOpen.load()||preGameMirror.load()||loadingMirrorState.load()||promptState.load())return 0;
+    if(!fullMapTouchOwned()||!ui.modeOK||ui.mapMode!=1||!ui.screen||
+       ui.screen!=liveSelectorScreen.load()||!ui.icon.nameOK){
+        if(selectorOverlaySeen.load())selectorOverlayArmed=false;
+        return 0;
+    }
+    unsigned id=0;
+    if(!knownEditState(readPtr(ui.screen+0xc8u),id)||id!=0x37u){
+        if(selectorOverlaySeen.load()||
+           uint32_t(OSGetTime())-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(2000)))
+            selectorOverlayArmed=false;
+        return 0;
+    }
+    const auto cut=readPtr(ui.icon.ptr+0xc);
+    if(!named(cut,"N_Cut_01"))return 0;
+    const auto root=stockChild(cut,"Pa_StampBox_00");
+    return root&&visiblePane(root)&&readPtr(root+0xc)==cut?root:0;
+}
+static bool selectorOverlayProjection(uintptr_t info){
+    float p[16]{};
+    return readControlFloats(reinterpret_cast<const void*>(info),p,16)&&
+           std::fabs(p[0]-1.545456f)<0.04f&&std::fabs(p[5]-2.747478f)<0.04f;
+}
+// Observe only native, verified TV callbacks. Keep the TV selector and
+// all its touch/focus sampling intact until the DRC replay is proven.
+static void captureSelectorOverlay(void* raw,void* drawInfo,uintptr_t caller){
+    if(!selectorOverlayArmed.load(std::memory_order_relaxed))return;
+    const auto tid=routeTvOwner.load(std::memory_order_relaxed);
+    if(!tid||tid!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+    const auto pane=reinterpret_cast<uintptr_t>(raw),info=reinterpret_cast<uintptr_t>(drawInfo);
+    if(warpLink(caller)!=0x03c4aba4u||!visiblePane(pane))return;
+    const bool stamp=named(pane,"Pa_StampBox_00"),focus=named(pane,"Pa_Cursor_00");
+    if(!stamp&&!focus)return;
+    const auto ui=inspectUI();const auto root=selectorOverlayRoot(ui);
+    if(!root||!selectorOverlayProjection(info))return;
+    if(stamp&&pane!=root)return;
+    if(focus){
+        const auto array=ui.count>68&&ui.count<=256?readPtr(ui.manager+0x18):0;
+        const auto cursor=array?readPtr(array+68*4):0;
+        if(!cursor||pane!=cursor+0x460u||info!=cursor+0x1c4u||
+           !named(cursor+0x3b8u,"RootPane")||readPtr(cursor+0x3b8u+0xc)||
+           readPtr(pane+0xc)!=cursor+0x3b8u)return;
+    }
+    const auto slots=drawSlots(pane);
+    if(!slots.valid||slots.delta||slots.selfDelta||slots.draw!=paneEntry.address)return;
+    if(selectorOverlayGate.test_and_set())return;
+    auto& t=selectorOverlayTicket;
+    if(t.screen!=ui.screen||t.epoch!=generation||t.root!=root){t={};t.screen=ui.screen;t.root=root;t.epoch=generation;}
+    if(stamp){t.info=info;t.owner=tid;t.tick=uint32_t(OSGetTime());selectorOverlaySeen=true;++selectorOverlayTV;}
+    else {t.focus=pane;t.focusInfo=info;t.focusOwner=tid;t.focusTick=uint32_t(OSGetTime());}
+    selectorOverlayGate.clear();
+}
+static SelectorOverlayTicket freshSelectorOverlay(const UI& ui,uintptr_t tid){
+    SelectorOverlayTicket t{};
+    const auto root=selectorOverlayRoot(ui);
+    if(!root||selectorOverlayGate.test_and_set())return t;
+    t=selectorOverlayTicket;selectorOverlayGate.clear();
+    const auto now=uint32_t(OSGetTime());
+    if(t.root!=root||t.screen!=ui.screen||t.epoch!=generation||t.owner!=tid||
+       !t.tick||now-t.tick>uint32_t(OSMillisecondsToTicks(120))||
+       !selectorOverlayProjection(t.info))return {};
+    const auto slots=drawSlots(root);
+    if(!slots.valid||slots.delta||slots.selfDelta||slots.draw!=paneEntry.address)return {};
+    if(t.focus){
+        const auto array=ui.count>68&&ui.count<=256?readPtr(ui.manager+0x18):0;
+        const auto cursor=array?readPtr(array+68*4):0;
+        const auto fs=drawSlots(t.focus);
+        if(t.focusOwner!=tid||!t.focusTick||now-t.focusTick>uint32_t(OSMillisecondsToTicks(120))||
+           !cursor||t.focus!=cursor+0x460u||t.focusInfo!=cursor+0x1c4u||
+           !named(t.focus,"Pa_Cursor_00")||!visiblePane(t.focus)||readPtr(t.focus+0xc)!=cursor+0x3b8u||
+           !fs.valid||fs.delta||fs.selfDelta||fs.draw!=paneEntry.address||
+           !selectorOverlayProjection(t.focusInfo)){t.focus=0;t.focusInfo=0;}
+    }
+    return t;
+}
+static bool prepareSelectorBackground(uintptr_t owner,uintptr_t info,const UI& ui){
+    if(!hdFrameValid.load()||!freshSelectorOverlay(ui,owner).root)return false;
+    const auto tier=hdCompletedTier.load();if(tier>=hdTierCount)return false;
+    swapDesc=hdTargets[tier].texture;
+    if(!swapDesc.surface.image||!hdSupportedSize(swapDesc.surface.width,swapDesc.surface.height))return false;
+    pad.info=info;pad.used=true;pad.swapped=false;pad.frozen=true;pad.selector=true;
+    controlQuad={};didBind=false;++swapPrepared;swapOwner=owner;replayOwner=owner;
+    return true;
+}
 static bool prepareFrozenInterior(uintptr_t owner,uintptr_t info,const UI& ui) {
     if(!liveRoute||!slateWanted.load()||!hdFrameValid.load()||
        loadingMirrorState.load()||preGameMirror.load()||(ui.modeOK&&ui.mapMode==1))return false;
@@ -4116,7 +4212,11 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     }
     routeBgPane=pane;pad.seenBg=true;++routeBgCalls;
     const auto ui=inspectUI();
-    if(!ui.modeOK||ui.mapMode!=0){++routeModeSkip;return prepareFrozenInterior(owner,info,ui);}
+    if(!ui.modeOK||ui.mapMode!=0){
+        ++routeModeSkip;
+        if(ui.modeOK&&ui.mapMode==1&&prepareSelectorBackground(owner,info,ui))return true;
+        return prepareFrozenInterior(owner,info,ui);
+    }
     if(!ui.map.nameOK||!ui.icon.nameOK){++routeIdentitySkip;return prepareFrozenInterior(owner,info,ui);}
     if(liveRoute&&(watchedMap.load()!=ui.map.ptr||watchedIcon.load()!=ui.icon.ptr)) {
         watchedMap=ui.map.ptr;watchedIcon=ui.icon.ptr;
@@ -4188,7 +4288,8 @@ static void finishSwap(void* drawInfo) {
         if(owner&&owner==reinterpret_cast<uintptr_t>(OSGetCurrentThread())&&
            pad.info==reinterpret_cast<uintptr_t>(drawInfo)&&state==recording) {
             pad.swapped=true;
-            if(pad.frozen){pad.frozenDrawn=true;frozenMapTick=uint32_t(OSGetTime());if(!frozenNoticeShown.exchange(true))frozenNoticePending=true;}
+            if(pad.selector){ /* Retained background belongs to a native selector, not live gameplay. */ }
+            else if(pad.frozen){pad.frozenDrawn=true;frozenMapTick=uint32_t(OSGetTime());if(!frozenNoticeShown.exchange(true))frozenNoticePending=true;}
             else {
                 frozenScanTick=0; // a real new native map draw is ready
                 if(liveRoute&&touchZoomEnabled){
@@ -4198,6 +4299,20 @@ static void finishSwap(void* drawInfo) {
             }
         }
     }
+}
+static SelectorOverlayTicket takeSelectorOverlay(){
+    const auto tid=routeDrcOwner.load();
+    if(!pad.selector||!pad.swapped||!tid||tid!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return {};
+    const auto* layout=currentLayout(tid);
+    if(!layout||layout->pass!=9||layout->step!=1||!isPadSize(layout->target)){++selectorOverlayGuard;return {};}
+    const auto t=freshSelectorOverlay(inspectUI(),tid);
+    if(!t.root)++selectorOverlayGuard;
+    return t;
+}
+static bool selectorOverlayScanReady(uint32_t now){
+    const auto tick=selectorOverlayReadyTick.load();
+    if(!tick||now-tick>uint32_t(OSMillisecondsToTicks(100)))return false;
+    return selectorOverlayRoot(inspectUI())!=0;
 }
 static bool suppressText(void* p,void* drawInfo,uintptr_t caller) {
     if(previewMode.load()!=textureRouteMode||state!=recording||caller!=previewTextCaller.load())return false;
@@ -4880,6 +4995,13 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
         }
     }
     if(state!=recording||!liveRoute)return 0;
+    // Do not overwrite a freshly isolated native GamePad selector with the
+    // ordinary full-screen TV mirror. If replay is absent, stock mirror wins.
+    if(selectorOverlayScanReady(now)){
+        menuTouchKind=1;menuCopyTick=now;
+        if(dst==GX2_SCAN_TARGET_TV)menuFrameTick=0;
+        return 0;
+    }
     if(const auto camera=cameraScanAction(b,dst,now))return camera;
     if(dst==GX2_SCAN_TARGET_TV){
         if(worldZoomRequest.load())sampleWorldOpenZoom(now);
@@ -5948,6 +6070,9 @@ static void serviceLiveSelectorInput(const VPADStatus* b,unsigned count,bool& re
         }
         if(stockActionState.exchange(0)!=2){fail(6);return;}
         liveSelectorScreen=ui.screen;liveSelectorTick=now;
+        selectorOverlaySeen=false;selectorOverlayReadyTick=0;selectorOverlayTV=selectorOverlayPad=selectorOverlayGuard=0;
+        if(!selectorOverlayGate.test_and_set()){selectorOverlayTicket={};selectorOverlayGate.clear();}
+        selectorOverlayArmed=true;
         liveSelectorResult=7;liveSelectorPhase=4;requestA=true;return;
     }
     const auto ui=inspectUI();
@@ -7896,6 +8021,8 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             char row[100]{};
             snprintf(row,sizeof row,"Live selector: P%u R%u ID%X Vis%u",liveSelectorPhase.load(),liveSelectorResult.load(),liveSelectorStateID.load(),liveSelectorVisible.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
+            snprintf(row,sizeof row,"Selector layer: TV%u / Pad%u / guard%u",selectorOverlayTV.load(),selectorOverlayPad.load(),selectorOverlayGuard.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
             snprintf(row,sizeof row,"State %08X > %08X",liveSelectorBefore.load(),liveSelectorAfter.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             snprintf(row,sizeof row,"Pin touch: cells %u / focus %u / result %u",pinTouchCells.load(),pinTouchFocus.load(),pinTouchResult.load());
@@ -8082,7 +8209,7 @@ static void finish() {
     finishSlatePreferences();
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
     preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
-    pinTouchRoot=0;liveSelectorPhase=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
+    pinTouchRoot=0;liveSelectorPhase=0;selectorOverlayArmed=false;selectorOverlaySeen=false;selectorOverlayReadyTick=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
@@ -8595,6 +8722,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     if(native::hideSlateProHudPane(pane,drawInfo))return;
     native::StampViewportTrial stampViewportTrial(pane,drawInfo);
     native::captureMapSnapPane(pane);
+    native::captureSelectorOverlay(pane,drawInfo,caller);
     native::capturePinTouchPane(pane,drawInfo);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
@@ -8612,6 +8740,13 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
         if(native::prepareSwap(pane,drawInfo,caller)) {
             real_PaneDraw(pane,drawInfo);
             native::finishSwap(drawInfo);
+            if(const auto selector=native::takeSelectorOverlay();selector.root){
+                // Same-thread, freshly witnessed native TV DrawInfo keeps
+                // the selector's original projection and touch coordinates.
+                real_PaneDraw(reinterpret_cast<void*>(selector.root),reinterpret_cast<void*>(selector.info));
+                if(selector.focus)real_PaneDraw(reinterpret_cast<void*>(selector.focus),reinterpret_cast<void*>(selector.focusInfo));
+                native::selectorOverlayReadyTick=uint32_t(OSGetTime());++native::selectorOverlayPad;
+            }
             if(sourceScope)native::captureOwner=0;
             native::traceLeave(traced,previous);
             return;
