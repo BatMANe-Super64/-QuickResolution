@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rgb-probe7");
+WUPS_PLUGIN_VERSION("v2.2-rgb-probe8");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -672,17 +672,19 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
 // Native HDMI HD range experiment. Based on the TVE format/AVI locations
 // documented by Masana1/full-rgb-tv-wiiu (GPL-3.0), commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0.
 // No display-controller, DMCU, or vWii-specific register writes.
-static bool rgbRequested=false, rgbSaved=false, rgbArmed=false;
+static uint32_t rgbRequested=0, rgbSaved=0;
+static bool rgbArmed=false, rgbOwned=false;
+static uint32_t rgbOwnedFormat=0, rgbOwnedAVI=0;
 static const char* rgbStatus="HDMI range: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair rgbOptions[]={
-    {0,"Stock"},{1,"Inspect TVE (read-only)"}
+    {0,"Stock"},{1,"Inspect TVE (read-only)"},{2,"Full RGB (instruction patch test)"}
 };
 static bool nativeHD(uint32_t res){
     return res==AVM_TV_RESOLUTION_720P || res==AVM_TV_RESOLUTION_1080P || res==AVM_TV_RESOLUTION_1080I;
 }
 static void OnRGBChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
-    if(value<=1) rgbRequested=value!=0;
+    if(value<=2) rgbRequested=value;
 }
 // One-shot, read-only trace in Aroma storage instead of stdio/devoptab.
 // Persist every checkpoint before the next TVE operation. No RGB preference
@@ -729,7 +731,52 @@ static uint32_t rgbImpl(OSDynLoad_Module module,const char* name){
     if(!rgbTrace("impl validation result",a,valid)) return 0;
     return valid?a:0;
 }
-static bool inspectNativeRGB(){
+// Kernel copy and cache maintenance sequence from Masana1/full-rgb-tv-wiiu
+// (GPL-3.0, commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0).
+extern "C" void QRKernelCopy(uint32_t dst,uint32_t src,uint32_t size);
+asm(".globl QRKernelCopy\nQRKernelCopy:\nli 0, 0x2500\nsc\nblr\n");
+static bool rgbWriteTrace(uint32_t address,uint32_t expected,uint32_t value,bool rollback=false){
+    uint32_t observed=0;
+    if(!address || !OSIsAddressValid(address) || (address&3u)) return false;
+    observed=*reinterpret_cast<volatile const uint32_t*>(address);
+    if(observed==value) return true;
+    if(observed!=expected) return false;
+    if(!rgbTrace("PATCH effective address and expected word",address,expected) && !rollback) return false;
+    if(!rgbTrace("PATCH OSEffectiveToPhysical destination BEGIN",address) && !rollback) return false;
+    const uint32_t dst=OSEffectiveToPhysical(address);
+    if(!rgbTrace("PATCH OSEffectiveToPhysical destination END",dst) && !rollback) return false;
+    if(!dst) return false;
+    alignas(32) uint32_t srcBuf[8]={value};
+    if(!rgbTrace("PATCH source DCFlushRange BEGIN",reinterpret_cast<uint32_t>(srcBuf),value) && !rollback) return false;
+    DCFlushRange(srcBuf,sizeof(srcBuf));
+    if(!rgbTrace("PATCH source DCFlushRange END") && !rollback) return false;
+    const uint32_t src=OSEffectiveToPhysical(reinterpret_cast<uint32_t>(srcBuf));
+    if(!src) return false;
+    if(!rgbTrace("PATCH KernelCopyData BEGIN",dst,src) && !rollback) return false;
+    QRKernelCopy(dst,src,sizeof(uint32_t));
+    rgbTrace("PATCH KernelCopyData END",address,value);
+    void* aligned=reinterpret_cast<void*>(address&~31u);
+    rgbTrace("PATCH destination DCFlushRange BEGIN",reinterpret_cast<uint32_t>(aligned));
+    DCFlushRange(aligned,32);
+    asm volatile("sync; isync" ::: "memory");
+    rgbTrace("PATCH ICInvalidateRange BEGIN",reinterpret_cast<uint32_t>(aligned));
+    ICInvalidateRange(aligned,32);
+    asm volatile("sync; isync" ::: "memory");
+    rgbTrace("PATCH instruction readback BEGIN",address);
+    observed=*reinterpret_cast<volatile const uint32_t*>(address);
+    rgbTrace("PATCH instruction readback END",address,observed);
+    return observed==value;
+}
+static bool restoreNativeRGB(){
+    if(!rgbOwned) return true;
+    rgbTrace("PATCH rollback BEGIN");
+    const bool avi=rgbWriteTrace(rgbOwnedAVI,0x39000018u,0x39000010u,true);
+    const bool format=rgbWriteTrace(rgbOwnedFormat,0x39800005u,0x39800004u,true);
+    rgbTrace("PATCH rollback END",format,avi);
+    if(avi && format){rgbOwned=false;rgbOwnedAVI=rgbOwnedFormat=0;return true;}
+    rgbStatus="HDMI range: rollback failed - power off";return false;
+}
+static bool inspectNativeRGB(bool apply){
     OSDynLoad_Module module{};
     if(!rgbTrace("OSDynLoad_Acquire tve.rpl BEGIN")){
         rgbStatus="TVE probe: Aroma trace storage unavailable";return false;
@@ -752,6 +799,7 @@ static bool inspectNativeRGB(){
         const uint32_t delta=impl-0x020165FCu;
         const uint32_t format=delta+0x020166B4u, avi=delta+0x02016944u;
         uint32_t f=0,av=0;
+        bool stockHD=false, nativeMode=false;
         rgbTrace("native HD format and AVI instructions",format,avi);
         if(!rgbReadTrace(format,f)||!rgbReadTrace(avi,av)){
             rgbStatus="TVE probe: instruction addresses unavailable";
@@ -773,8 +821,10 @@ static bool inspectNativeRGB(){
                 rgbTrace("TVE state base",state);
                 uint32_t status=0,inFmt=0,outFmt=0,aviWord=0;
                 if(rgbReadTrace(state,status) && status==6u){
-                    if(rgbReadTrace(state+0x78,inFmt) && rgbReadTrace(state+0x7C,outFmt))
+                    if(rgbReadTrace(state+0x78,inFmt) && rgbReadTrace(state+0x7C,outFmt)){
+                        stockHD=inFmt==5u && outFmt==4u;
                         rgbTrace("HDMI input/output formats",inFmt,outFmt);
+                    }
                     if(rgbReadTrace(state+0xA4,aviWord)) rgbTrace("HDMI AVI PB1/PB2/PB3 packed",aviWord);
                 }
             }
@@ -785,8 +835,21 @@ static bool inspectNativeRGB(){
            (modeHi&0xFFFF0000u)==0x3F600000u && (modeLo&0xFFFF0000u)==0x841B0000u){
             const uint32_t mode=((modeHi&0xFFFFu)<<16)+static_cast<int16_t>(modeLo&0xFFFFu)+8;
             uint32_t value=0;
-            if(rgbReadTrace(mode,value)) rgbTrace("TVE cached colour mode",mode,value);
+            if(rgbReadTrace(mode,value)){
+                nativeMode=value==2u;
+                rgbTrace("TVE cached colour mode",mode,value);
+            }
         }else rgbTrace("TVE colour mode signature refused");
+        if(apply){
+            ok=false;
+            if(stockHD && nativeMode && f==0x39800004u && av==0x39000010u && rgbTrace("PATCH preflight PASS",format,avi)){
+                rgbOwned=true;rgbOwnedFormat=format;rgbOwnedAVI=avi;
+                if(rgbWriteTrace(format,0x39800004u,0x39800005u) &&
+                   rgbWriteTrace(avi,0x39000010u,0x39000018u)){
+                    ok=true;rgbStatus="HDMI range: both instruction patches verified";
+                }else if(restoreNativeRGB()) rgbStatus="HDMI range: patch failed - stock restored";
+            }else rgbStatus="HDMI range: patch preflight refused";
+        }
     }
     void* query=nullptr;
     if(rgbTrace("TVEIsForceRGBEnable lookup begin")){
@@ -1017,7 +1080,7 @@ void ConfigMenuClosedCallback()
         }else{
             rgbArmed=rgbRequested!=rgbSaved;
             rgbStatus=rgbArmed?"HDMI range: armed - launch another Wii U title":"HDMI range: selection unchanged";
-            if(rgbArmed && rgbRequested && !rgbTrace("PROBE 7 ARMED",gCurrentResolution,0,true)){
+            if(rgbArmed && rgbRequested && !rgbTrace("PROBE 8 ARMED",gCurrentResolution,0,true)){
                 rgbArmed=false;rgbRequested=rgbSaved;rgbStatus="TVE probe: Aroma trace storage unavailable";
             }
         }
@@ -1056,8 +1119,8 @@ void ConfigMenuClosedCallback()
     gRelaunchTitleId = 0;
 
     // Absolutely no TVE access from the Aroma callback in probe 4.
-    if(rgbArmed || rgbRequested!=rgbSaved){
-        rgbStatus="HDMI range: apply RGB separately before changing resolution";
+    if(rgbArmed || rgbRequested!=rgbSaved || rgbOwned){
+        rgbStatus="HDMI range: finish patch test before changing resolution";
         exitRequested=false;
         return;
     }
@@ -1094,7 +1157,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 7"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 8"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1106,15 +1169,16 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
-    // One-shot inspection only; no code or TVE state writes during app startup.
+    // One-shot inspection or guarded RAM instruction patch on application start.
     if(rgbArmed){
         rgbArmed=false;
         if(!rgbRequested){
             rgbSaved=false;rgbStatus="HDMI range: Stock";
         }else{
             rgbTrace("APPLICATION START - inspection requested");
-            rgbSaved=inspectNativeRGB();
-            if(!rgbSaved) rgbRequested=false;
+            const uint32_t request=rgbRequested;
+            if(inspectNativeRGB(request==2)) rgbSaved=request;
+            else rgbRequested=rgbSaved=0;
         }
     }
     if(colourActive) colourFault=true;
@@ -1148,6 +1212,9 @@ ON_APPLICATION_REQUESTS_EXIT()
     exitRequested=true;
     filterPending=false;
     if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    if(rgbOwned){
+        if(restoreNativeRGB() && !rgbArmed){rgbRequested=rgbSaved=0;rgbStatus="HDMI range: Stock";}
+    }
     lock.unlock();
     saveProfiles();
 }
