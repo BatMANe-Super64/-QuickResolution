@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.83 — closest-zoom player-marker departure for automatic terrain steering.
+// Super64 Sheikah Slate U v0.1.84 — stable closest-zoom terrain feedback and sustained player-marker departure.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.83");
+WUPS_PLUGIN_VERSION("0.1.84");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -742,8 +742,9 @@ struct AutoRouteDrive {
     uintptr_t buildingPassMarker=0;
     float buildingPassX=0,buildingPassY=0;
     uint32_t playerPassTick=0,playerPassLast=0;
-    unsigned playerPassAttempts=0;
+    unsigned playerPassAttempts=0,playerPassFreeFrames=0;
     float playerPassX=0,playerPassY=0;
+    float terrainOffsetX=0,terrainOffsetY=0;
     uint32_t entryFrame=0,entryStable=0;
     unsigned entrySamples=0;
     float entryX=0,entryY=0,entryCursorX=0,entryCursorY=0,entryScale=0;
@@ -1817,8 +1818,15 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target,bool auto
     if(scale[0]<0.005f||scale[0]>4.0f||std::fabs(scale[0]-scale[1])>0.001f||
        std::fabs(mapScale[0]-1.0f)>0.01f||std::fabs(mapScale[1]-1.0f)>0.01f)return a;
     a.terrainScale=scale[0];
-    const bool playerOK=named(a.anchor,"Pa_MapIconPlayer_00")&&
-       stockCutXY(a.anchor,a.cut,playerXY)&&sampleActionVector(target.playerManager+0x4c,player,3);
+    const bool closestTerrain=automatic&&target.closestZoom&&!target.pinRoute&&!target.markerPane;
+    const bool exactPin=automatic&&target.pinRoute&&target.shrine.markerValid;
+    const bool playerPaneOK=named(a.anchor,"Pa_MapIconPlayer_00")&&stockCutXY(a.anchor,a.cut,playerXY);
+    const bool playerOK=playerPaneOK&&sampleActionVector(target.playerManager+0x4c,player,3);
+    if(closestTerrain&&playerPaneOK&&visiblePane(a.anchor)){
+        a.playerAnchorValid=true;
+        const float dx=a.cursorXY[0]-playerXY[0],dy=a.cursorXY[1]-playerXY[1];
+        a.playerCursorDistance=std::sqrt(dx*dx+dy*dy);
+    }
     bool witnessed=false;
     if(playerOK){
         const float px=(2.0f*player[0]+translation[0])*scale[0];
@@ -1833,20 +1841,28 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target,bool auto
         a.playerCursorDistance=std::sqrt(playerDx*playerDx+playerDy*playerDy);
         a.targetXY[0]=playerXY[0]+2.0f*scale[0]*(target.world[0]-player[0]);
         a.targetXY[1]=playerXY[1]-2.0f*scale[1]*(target.world[2]-player[2]);
-        if(automatic&&target.pinRoute&&target.shrine.markerValid){
+        if(exactPin||closestTerrain){
             autoRoute.verifiedSR=sr;autoRoute.verifiedTR=tr;
             autoRoute.verifiedCut=a.cut;autoRoute.verifiedScale=scale[0];
+            if(closestTerrain){
+                autoRoute.terrainOffsetX=playerXY[0]-(2.0f*player[0]+translation[0])*scale[0];
+                autoRoute.terrainOffsetY=playerXY[1]-(-2.0f*player[2]+translation[1])*scale[1];
+            }
         }
     }else{
-        // After Link leaves the visible map, his icon may be culled or
-        // bounded. Continue only an exact pin route using the identical
-        // terrain transform independently calibrated earlier in this map.
-        if(!automatic||!target.pinRoute||!target.shrine.markerValid||
-           autoRoute.verifiedSR!=sr||autoRoute.verifiedTR!=tr||
+        // A temporarily bounded or animated player icon must not interrupt
+        // a closest-zoom terrain departure. Reuse the independently verified
+        // native terrain reference, only for this identical layout and scale.
+        // The existing exact pin route keeps its original zoom allowance.
+        if((!exactPin&&!closestTerrain)||autoRoute.verifiedSR!=sr||autoRoute.verifiedTR!=tr||
            autoRoute.verifiedCut!=a.cut||
-           (!autoRoute.zoomPhase&&std::fabs(scale[0]-autoRoute.verifiedScale)>0.001f))return a;
+           ((closestTerrain||!autoRoute.zoomPhase)&&std::fabs(scale[0]-autoRoute.verifiedScale)>0.001f))return a;
         a.targetXY[0]=(2.0f*target.world[0]+translation[0])*scale[0];
         a.targetXY[1]=(-2.0f*target.world[2]+translation[1])*scale[1];
+        if(closestTerrain){
+            a.targetXY[0]+=autoRoute.terrainOffsetX;
+            a.targetXY[1]+=autoRoute.terrainOffsetY;
+        }
     }
     const float limit=target.pinRoute&&target.shrine.markerValid?40000.0f:10000.0f;
     if(!std::isfinite(a.targetXY[0])||!std::isfinite(a.targetXY[1])||
@@ -5590,7 +5606,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             g.started=false;g.frame=g.drive=g.progress=g.quiet=g.escape=g.escapeLast=0;
             g.flipX=g.flipY=g.courseTick=g.detourTick=0;
             g.buildingPassTick=g.buildingPassLast=0;g.buildingPassMarker=0;
-            g.playerPassTick=g.playerPassLast=0;g.playerPassAttempts=0;
+            g.playerPassTick=g.playerPassLast=0;g.playerPassAttempts=g.playerPassFreeFrames=0;
             g.escapes=g.detours=0;g.outX=g.outY=g.closing=0;
         };
         if(exactPin&&!pinArrived&&g.zoomPhase==0&&scale>=0.005f&&
@@ -5660,28 +5676,34 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             if(error+1.25f<g.best){g.best=error;g.progress=now;}
         }
         const uint32_t stalled=now-g.progress;
-        // At closest live zoom, the native cursor begins latched to Link.
-        // A single sustained departure avoids alternating stick corrections
-        // against the player snap. Use the verified player pane, not a guessed
-        // marker class. Stop carrying as soon as the cursor is free or near
-        // the destination; all other zooms and explicit marker routes retain
-        // the original controller unchanged.
-        const bool playerDepartureEligible=stockPanTarget.closestZoom&&!pin&&
-            !stockPanTarget.markerPane&&aim.playerAnchorValid&&error>tolerance;
-        if(g.playerPassTick&&(!playerDepartureEligible||aim.playerCursorDistance>14.0f||
-           now-g.playerPassTick>=uint32_t(OSMillisecondsToTicks(320))||
+        // Closest live zoom only: preserve a continuous native stick
+        // departure until Link really loses focus, not merely one animated
+        // frame of apparent separation. Never modify native selection state.
+        const bool closestTerrain=stockPanTarget.closestZoom&&!pin&&!stockPanTarget.markerPane;
+        const bool playerSelected=closestTerrain&&marker&&
+            readPtr(marker)==marker+0x28u&&named(marker+0x80u,"Pa_MapIconPlayer_00");
+        const bool playerNear=closestTerrain&&aim.playerAnchorValid&&aim.playerCursorDistance<=16.0f;
+        const bool playerLatched=playerSelected||playerNear;
+        if(newFrame&&g.playerPassTick){
+            if(!playerSelected&&aim.playerAnchorValid&&aim.playerCursorDistance>=24.0f)
+                ++g.playerPassFreeFrames;
+            else g.playerPassFreeFrames=0;
+        }
+        if(g.playerPassTick&&(!closestTerrain||error<=tolerance+6.0f||
+           g.playerPassFreeFrames>=3||
+           now-g.playerPassTick>=uint32_t(OSMillisecondsToTicks(650))||
            g.playerPassX*dx+g.playerPassY*dy<=0.0f)){
             g.playerPassTick=0;g.closing=0;g.flipX=g.flipY=0;
         }
-        if(playerDepartureEligible&&newFrame&&!g.playerPassTick&&
-           aim.playerCursorDistance<=8.0f&&g.playerPassAttempts<2&&
-           (!g.playerPassLast||now-g.playerPassLast>=uint32_t(OSMillisecondsToTicks(400)))){
+        if(closestTerrain&&error>tolerance+6.0f&&newFrame&&!g.playerPassTick&&
+           playerLatched&&g.playerPassAttempts<2&&
+           (!g.playerPassLast||now-g.playerPassLast>=uint32_t(OSMillisecondsToTicks(750)))){
             g.playerPassTick=g.playerPassLast=now;++g.playerPassAttempts;
-            g.playerPassX=dx/error;g.playerPassY=dy/error;
+            g.playerPassFreeFrames=0;g.playerPassX=dx/error;g.playerPassY=dy/error;
             g.escape=0;g.flipX=g.flipY=0;
         }
         const bool playerPass=g.playerPassTick!=0;
-        if(playerPass)g.closing=0;
+        if(playerPass||playerLatched)g.closing=0;
         // Keep the established forward direction across an incidental town
         // building pickup. Never change native snapping or the final approach.
         const float passThreshold=std::fmax(48.0f,tolerance*4.0f);
@@ -5702,7 +5724,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         if(!buildingPass)g.buildingPassTick=0;
         // At a proven empty terrain destination, let native damping settle
         // before granting the existing strictly validated single-A ticket.
-        if(!pin&&!marker&&error<=tolerance){
+        if(!pin&&!marker&&!playerSelected&&error<=tolerance){
             g.outX=g.outY=0;
             if(!g.quiet)g.quiet=now;
             if(now-g.quiet>=uint32_t(OSMillisecondsToTicks(120))&&newFrame)
@@ -5787,15 +5809,15 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         }
         if(playerPass){
             g.ux=g.playerPassX;g.uy=g.playerPassY;
-            // Keep a modest continuous stick for short hops; longer hops
-            // use the same forward carry strength as the town controller.
-            strength=std::fmax(strength,smoothClamp(0.60f+error*0.004f,0.60f,0.86f));
+            // Apply a sustained ordinary stick, not repeated pulses.
+            // Reduce carry near the destination; retain normal soft landing.
+            strength=std::fmax(strength,smoothClamp(0.66f+error*0.004f,0.66f,0.88f));
             g.dx=dx;g.dy=dy;
         }
         if(error<=tolerance)strength=0;
         const float dt=smoothClamp(float(OSTicksToMilliseconds(uint32_t(now-g.drive))),1.0f,55.0f);
         g.drive=now;
-        const float alpha=1.0f-std::exp(-dt/(strength==0?36.0f:85.0f));
+        const float alpha=1.0f-std::exp(-dt/(strength==0?36.0f:playerPass?42.0f:85.0f));
         const float length=std::sqrt(g.ux*g.ux+g.uy*g.uy);
         const float norm=std::fmax(1.0f,length);
         g.outX+=(g.ux/norm*strength-g.outX)*alpha;
@@ -6197,7 +6219,7 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.83 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.84 terrain report; title=%08X; native target=854x480\n",titleID);
     out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
     out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
