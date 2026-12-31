@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.74 — consolidated terrain detail diagnostic report.
+// Super64 Sheikah Slate U v0.1.75 — robust native SD report export.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -41,6 +41,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <cmath>
@@ -49,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.74");
+WUPS_PLUGIN_VERSION("0.1.75");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6069,6 +6071,8 @@ static TerrainFileRow terrainFiles[192]{};
 static unsigned terrainFileCount=0,terrainFileOverflow=0;
 static std::atomic_flag terrainFileGate=ATOMIC_FLAG_INIT;
 static std::atomic<unsigned> terrainReportStatus{0}; // pending, saved, failed, busy
+static std::atomic<int> terrainReportError{0};
+static std::atomic<unsigned> terrainReportMethod{0};
 static void observeTerrainFile(const char* path,unsigned api,uintptr_t caller){
     const int zoom=terrainFileIntent.load(std::memory_order_relaxed);
     if(zoom<0||zoom>3||!path||configMenuOpen.load()||!liveRoute.load()||terrainReportStatus.load()!=0)return;
@@ -6085,10 +6089,59 @@ static void observeTerrainFile(const char* path,unsigned api,uintptr_t caller){
 static unsigned terrainReadyMask(){
     unsigned mask=0;for(unsigned z=0;z<4;++z)if(terrainDetailReady[z].load(std::memory_order_acquire))mask|=1u<<z;return mask;
 }
-static void terrainReportCode(FILE* out,unsigned from,unsigned to){
+// Export via the modern WUT filesystem device, legacy alias, then the native
+// Cafe FS client. The direct fallback uses one aligned buffer and no mounts,
+// changes to the game's FS client, or recurring file writes.
+struct TerrainReportWriter {
+    FILE* fp=nullptr;FSClient* client=nullptr;FSCmdBlock* block=nullptr;uint8_t* buffer=nullptr;
+    FSFileHandle handle{};bool added=false,opened=false;unsigned used=0;int error=0;unsigned method=0;
+    static constexpr unsigned capacity=0x4000;
+    bool open(){
+        errno=0;fp=std::fopen("fs:/vol/external01/wiiu/SheikahSlateU-terrain.txt","w");
+        if(fp){method=1;return true;}
+        const int nativeAlias=errno;errno=0;
+        fp=std::fopen("sd:/wiiu/SheikahSlateU-terrain.txt","w");
+        if(fp){method=2;return true;}
+        error=errno?errno:nativeAlias;method=3;
+        client=static_cast<FSClient*>(memalign(64,sizeof(FSClient)));
+        block=static_cast<FSCmdBlock*>(memalign(64,sizeof(FSCmdBlock)));
+        buffer=static_cast<uint8_t*>(memalign(64,capacity));
+        if(!client||!block||!buffer){error=ENOMEM;return false;}
+        std::memset(client,0,sizeof *client);std::memset(block,0,sizeof *block);
+        FSInit();const auto a=FSAddClient(client,FS_ERROR_FLAG_ALL);
+        if(a<0){error=int(a);return false;}added=true;FSInitCmdBlock(block);
+        const auto o=FSOpenFile(client,block,"/vol/external01/wiiu/SheikahSlateU-terrain.txt","w",&handle,FS_ERROR_FLAG_ALL);
+        if(o<0){error=int(o);return false;}opened=true;error=0;return true;
+    }
+    void flush(){
+        if(!opened||!used||error)return;
+        const auto n=FSWriteFile(client,block,buffer,1,used,handle,0,FS_ERROR_FLAG_ALL);
+        if(int(n)!=int(used)){error=n<0?int(n):EIO;return;}used=0;
+    }
+    template<typename... A> void print(const char* fmt,A... args){
+        if(error)return;
+        if(fp){if(std::fprintf(fp,fmt,args...)<0)error=errno?errno:EIO;return;}
+        if(!opened){error=EIO;return;}
+        char line[512];const int n=std::snprintf(line,sizeof line,fmt,args...);
+        if(n<0||unsigned(n)>=sizeof line){error=EOVERFLOW;return;}
+        if(used+unsigned(n)>capacity)flush();if(error)return;
+        std::memcpy(buffer+used,line,unsigned(n));used+=unsigned(n);
+    }
+    bool finish(){
+        if(fp){if(std::ferror(fp)&&!error)error=errno?errno:EIO;
+            if(std::fclose(fp)&&!error)error=errno?errno:EIO;fp=nullptr;
+        }
+        if(opened){flush();const auto f=FSFlushFile(client,block,handle,FS_ERROR_FLAG_ALL);if(f<0&&!error)error=int(f);
+            const auto c=FSCloseFile(client,block,handle,FS_ERROR_FLAG_ALL);if(c<0&&!error)error=int(c);opened=false;}
+        if(added){FSDelClient(client,FS_ERROR_FLAG_ALL);added=false;}
+        free(buffer);free(block);free(client);buffer=nullptr;block=nullptr;client=nullptr;
+        return !error;
+    }
+};
+static void terrainReportCode(TerrainReportWriter& out,unsigned from,unsigned to){
     if(from>=to)return;
     for(unsigned link=from;link<to;link+=4){const auto ea=translateText(link);uint32_t w=0;
-        if(ea&&readWord(ea,w))std::fprintf(out,"%08X %08X\n",link,w);
+        if(ea&&readWord(ea,w))out.print("%08X %08X\n",link,w);
     }
 }
 static void saveTerrainReport(){
@@ -6097,40 +6150,41 @@ static void saveTerrainReport(){
     if(terrainReportStatus.load()==1||terrainPathPhase.load(std::memory_order_acquire)!=3||terrainReadyMask()!=15u)return;
     if(terrainFileGate.test_and_set())return;
     terrainReportStatus=3;
-    FILE* out=std::fopen("sd:/wiiu/SheikahSlateU-terrain.txt","w");
-    if(!out){terrainReportStatus=2;terrainFileGate.clear();return;}
-    std::fprintf(out,"Sheikah Slate U v0.1.74 terrain report; title=%08X; native target=854x480\n",titleID);
+    TerrainReportWriter out;
+    if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
+    terrainReportMethod=out.method;terrainReportError=0;
+    out.print("Sheikah Slate U v0.1.75 terrain report; title=%08X; native target=854x480\n",titleID);
     if(mainModule>=0){const auto& m=modules[mainModule];
-        std::fprintf(out,"U-King text=%08X+%08X data=%08X+%08X read=%08X+%08X\n",m.text,m.textSize,m.data,m.dataSize,m.read,m.readSize);}
+        out.print("U-King text=%08X+%08X data=%08X+%08X read=%08X+%08X\n",m.text,m.textSize,m.data,m.dataSize,m.read,m.readSize);}
     for(unsigned z=0;z<4;++z){const auto& f=terrainDetailLevels[z];
-        std::fprintf(out,"\nZOOM %u terrain=%u target=%u\n",z,f.terrainCalls,f.targetCalls);
+        out.print("\nZOOM %u terrain=%u target=%u\n",z,f.terrainCalls,f.targetCalls);
         for(unsigned k=0;k<2;++k){const auto* rows=k?f.target:f.terrain;const unsigned n=k?f.targetCount:f.terrainCount;
             for(unsigned j=0;j<n;++j){const auto& r=rows[j];
-                std::fprintf(out,"%c %ux%u mips=%u view=%u+%u format=%X calls=%u caller=%08X image=%08X tex=%08X bytes=%u pane=%08X stack:",k?'B':'T',r.w,r.h,r.mips,r.first,r.views,r.format,r.calls,r.caller,r.image,r.desc,r.bytes,r.pane);
-                for(unsigned i=0;i<r.stackCount;++i)std::fprintf(out," %08X",r.stack[i]);std::fprintf(out,"\n");
+                out.print("%c %ux%u mips=%u view=%u+%u format=%X calls=%u caller=%08X image=%08X tex=%08X bytes=%u pane=%08X stack:",k?'B':'T',r.w,r.h,r.mips,r.first,r.views,r.format,r.calls,r.caller,r.image,r.desc,r.bytes,r.pane);
+                for(unsigned i=0;i<r.stackCount;++i)out.print(" %08X",r.stack[i]);out.print("\n");
             }
         }
     }
-    std::fprintf(out,"\nMAP FILE REQUESTS hooks=%X rows=%u overflow=%u\n",terrainFileHooks.load(),terrainFileCount,terrainFileOverflow);
+    out.print("\nMAP FILE REQUESTS hooks=%X rows=%u overflow=%u\n",terrainFileHooks.load(),terrainFileCount,terrainFileOverflow);
     for(unsigned i=0;i<terrainFileCount;++i){const auto& r=terrainFiles[i];
-        std::fprintf(out,"Z%d API%u @%08X x%u %s\n",r.zoom,r.api,r.caller,r.calls,r.path);}
+        out.print("Z%d API%u @%08X x%u %s\n",r.zoom,r.api,r.caller,r.calls,r.path);}
     terrainFileGate.clear();
     for(unsigned k=0;k<2;++k){
-        std::fprintf(out,"\nLITERAL %s strings=%u refs=%u shown=%u\n",terrainPathNeedles[k],terrainPathCounts[k],terrainRefTotals[k],terrainRefCounts[k]);
+        out.print("\nLITERAL %s strings=%u refs=%u shown=%u\n",terrainPathNeedles[k],terrainPathCounts[k],terrainRefTotals[k],terrainRefCounts[k]);
         for(unsigned j=0;j<terrainPathCounts[k];++j){const auto p=terrainPathStrings[k][j];
-            std::fprintf(out,"literal @%08X nearby words:\n",unsigned(p));
+            out.print("literal @%08X nearby words:\n",unsigned(p));
             const auto a=p&~uintptr_t(3);const auto& m=modules[mainModule];
             for(int off=-0x40;off<0xc0;off+=4){const auto at=a+off;uint32_t w=0;
-                if((inside(m.read,m.readSize,at,4)||inside(m.data,m.dataSize,at,4))&&readWord(at,w))std::fprintf(out,"%08X %08X\n",unsigned(at),w);}
+                if((inside(m.read,m.readSize,at,4)||inside(m.data,m.dataSize,at,4))&&readWord(at,w))out.print("%08X %08X\n",unsigned(at),w);}
         }
         for(unsigned i=0;i<terrainRefCounts[k];++i){const auto& r=terrainPathRefs[k][i];
-            std::fprintf(out,"\nXREF %c pc=%08X entry=%08X hi=%08X lo=%08X\n",k?'F':'P',r.pc,r.entry,r.hi,r.lo);
+            out.print("\nXREF %c pc=%08X entry=%08X hi=%08X lo=%08X\n",k?'F':'P',r.pc,r.entry,r.hi,r.lo);
             const unsigned from=r.entry&&r.entry<=r.pc&&r.pc-r.entry<=0x1000u?r.entry:(r.pc>=0x02000180u?r.pc-0x180u:0x02000000u);
             terrainReportCode(out,from,r.pc+0x300u);
         }
     }
-    const bool failed=std::ferror(out)!=0;const int closed=std::fclose(out);
-    terrainReportStatus=failed||closed?2u:1u;
+    const bool saved=out.finish();terrainReportError=out.error;
+    terrainReportStatus=saved?1u:2u;
 }
 static void editRecordCode(uintptr_t pc,unsigned kind){
     ++editCodeTotal;
@@ -8269,6 +8323,8 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             root.add(WUPSConfigItemStub::Create(std::string(phase==3?"Tile selector: scan complete":phase==2?"Tile selector: scanning code":phase==1?"Tile selector: scanning strings":"Tile selector: zoom once to start")));
             const auto report=terrainReportStatus.load();
             snprintf(row,sizeof row,"Terrain log: %s / levels %X",report==1?"SAVED":report==2?"SD write failed": "waiting",terrainReadyMask());
+            if(report==2){root.add(WUPSConfigItemStub::Create(std::string(row)));
+                snprintf(row,sizeof row,"SD method %u / error %d",terrainReportMethod.load(),terrainReportError.load());}
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             if(phase==3){
                 snprintf(row,sizeof row,"Path strings %u / format %u; refs %u / %u",terrainPathCounts[0],terrainPathCounts[1],terrainRefTotals[0],terrainRefTotals[1]);
@@ -8551,7 +8607,7 @@ ON_APPLICATION_START() {
     memset(terrainPathStrings,0,sizeof terrainPathStrings);memset(terrainPathCounts,0,sizeof terrainPathCounts);
     memset(terrainRefCounts,0,sizeof terrainRefCounts);memset(terrainRefTotals,0,sizeof terrainRefTotals);
     terrainFileIntent=-1;terrainFileHooks=0;terrainFileHooksTried=false;terrainFileGate.clear();
-    terrainFileCount=terrainFileOverflow=0;terrainReportStatus=0;
+    terrainFileCount=terrainFileOverflow=0;terrainReportStatus=0;terrainReportMethod=0;terrainReportError=0;
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
