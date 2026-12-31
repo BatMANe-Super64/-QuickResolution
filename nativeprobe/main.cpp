@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.85 — Remastered Edition release cleanup; preserve v0.1.84 functionality.
+// Super64 Sheikah Slate U v0.1.86 — Remastered Edition release cleanup; preserve v0.1.84 functionality.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.85");
+WUPS_PLUGIN_VERSION("0.1.86");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -7199,7 +7199,6 @@ static void publishInventoryFocus() {
         a.ready=true;inventoryNavCollect=false;
     }
     a.currentX=sx;a.currentY=sy;a.frame=uint32_t(OSGetTime());
-    if(a.released&&std::fabs(a.targetX-sx)<2.0f&&std::fabs(a.targetY-sy)<2.0f)
 }
 struct InventoryNavScope {
     bool active=false;
