@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.46 — read-only map selector activation code survey.
+// Super64 Sheikah Slate U v0.1.47 — one-shot live native selector activation trial.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.46");
+WUPS_PLUGIN_VERSION("0.1.47");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -448,6 +448,11 @@ static std::atomic<unsigned> stampProbePhase{StampIdle};
 static bool pendingStampProbe=false;
 // One opt-in stock A observation; never sends input or writes game state.
 static bool pendingMapEditProbe=false;
+static bool pendingLiveSelector=false;
+// 0 idle, 1 armed, 2 await finger release, 3 queued, 4 requested, 5 finished.
+static std::atomic<unsigned> liveSelectorPhase{0},liveSelectorEpoch{0},liveSelectorTick{0},liveSelectorResult{0};
+static std::atomic<unsigned> liveSelectorBefore{0},liveSelectorAfter{0},liveSelectorVisible{0},liveSelectorStateID{0};
+static std::atomic<uintptr_t> liveSelectorScreen{0};
 static std::atomic<unsigned> mapEditProbePhase{0}; // idle, wait map, baseline, after A, complete
 static std::atomic_flag mapEditProbeGate=ATOMIC_FLAG_INIT;
 struct MapEditProbeRow {uintptr_t pane,info;unsigned caller,slot;int delta;char name[25];};
@@ -5270,6 +5275,98 @@ static void observeMapEditPane(void* panePtr,void* infoPtr,uintptr_t caller){
     auto& d=row.rows[row.count++];
     d.pane=pane;d.info=info;d.caller=warpLink(caller);memcpy(d.name,name,sizeof name);
 }
+// Only the hardware-observed native state transition is invoked. No
+// selector flags, save records, cursor coordinates or game inputs written.
+static uintptr_t editStatePointer(uintptr_t link){
+    const auto translated=translateData(link);
+    if(translated&&mapped(translated))return translated;
+    return mapped(link)?link:0;
+}
+static bool knownEditState(uintptr_t p,unsigned& id){
+    uint32_t word=0;
+    if(!dataPtr(p)||!readWord(p,id)||!readWord(p+8,word))return false;
+    return word==0x10731a2cu||word==translateData(0x10731a2cu);
+}
+static void serviceLiveSelectorNative(uintptr_t caller){
+    if(liveSelectorPhase.load()!=3||warpLink(caller)!=travelPollCaller)return;
+    unsigned expected=3;
+    if(!liveSelectorPhase.compare_exchange_strong(expected,4))return;
+    const auto fail=[](unsigned result){liveSelectorResult=result;liveSelectorPhase=5;};
+    const auto now=uint32_t(OSGetTime());
+    if(!enabled||!liveRoute||state!=recording||!markerTrial||!directHookActive.load()||
+       configMenuOpen.load()||preGameMirror.load()||loadingMirrorState.load()||retainedMenuButton.load()||
+       promptState.load()||directRequestEpoch.load()||prepareEpoch.load()||
+       liveSelectorEpoch.load()!=actionSelectionEpoch.load()||
+       now-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(700))){fail(1);return;}
+    const auto ui=inspectUI();
+    if(!freshZoomMap(ui)||ui.mapMode!=0||!ui.screen||!ui.map.nameOK||!ui.icon.nameOK){fail(2);return;}
+    liveSelectorScreen=ui.screen;
+    const auto current=readPtr(ui.screen+0xc8u);liveSelectorBefore=unsigned(current);
+    unsigned id=0;
+    const bool currentKnown=knownEditState(current,id);liveSelectorStateID=id;
+    // Only neighboring, same-family map states are candidates. A different
+    // gameplay state must be measured rather than forced.
+    if(!currentKnown||id<0x34u||id>0x36u){fail(3);return;}
+    uint32_t editFlag=0,gate=0;
+    const auto receiver=readMapReceiver(ui.screen);
+    if(!readWord(ui.screen+0x1ba0u,editFlag)||editFlag||
+       !receiver||!readWord(receiver+0x230u,gate)||(gate>>24)){fail(4);return;}
+    constexpr uintptr_t transitionLink=0x03625e5cu;
+    static constexpr uint32_t callWords[]={0x3C8010A3u,0x387F00D0u,0x3884614Cu,0x486BE149u};
+    const auto target=translateText(transitionLink),call=translateText(0x02f67d14u);
+    uint32_t branch=0,head=0;
+    if(!directSignature(0x02f67d08u,callWords,4)||!target||!call||
+       !readWord(call,branch)||requestBranchTarget(call,branch)!=target||
+       !readWord(target,head)||!head){fail(5);return;}
+    const auto selector=editStatePointer(0x10a3614cu);
+    unsigned selectorID=0;uint32_t a=0,b=0,c=0,d=0;
+    if(!selector||!knownEditState(selector,selectorID)||selectorID!=0x37||
+       !readWord(selector+0x0cu,a)||a!=0x9eu||!readWord(selector+0x10u,b)||b!=0xcu||
+       !readWord(selector+0x14u,c)||c!=0x9fu||!readWord(selector+0x18u,d)||d!=0xcu||
+       !mapped(ui.screen+0xd0u)){fail(6);return;}
+    // Exact original call ABI: r3=AppMap+0xd0, r4=selector state.
+    // Only request menu activation; never issue a placement/confirm action.
+    liveSelectorTick=now;liveSelectorResult=7;
+    using StateTransition=void(*)(uintptr_t,uintptr_t);
+    reinterpret_cast<StateTransition>(target)(ui.screen+0xd0u,selector);
+    liveSelectorAfter=unsigned(readPtr(ui.screen+0xc8u));
+}
+static bool serviceLiveSelectorInput(VPADStatus* b,unsigned count){
+    const unsigned phase=liveSelectorPhase.load();
+    const auto now=uint32_t(OSGetTime());
+    if(phase==2){
+        if(liveSelectorEpoch.load()!=actionSelectionEpoch.load()||
+           now-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(2000))){
+            liveSelectorResult=8;liveSelectorPhase=5;return false;
+        }
+        if(stockActionNeutral(b,count,0,true)){
+            liveSelectorTick=now;liveSelectorPhase=3;
+        }
+    }else if(phase==3&&now-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(900))){
+        liveSelectorResult=9;liveSelectorPhase=5;
+    }else if(phase==4){
+        if(liveSelectorResult.load()!=7)return false; // callback not finished checking yet
+        const auto ui=inspectUI();
+        if(!ui.screen||ui.screen!=liveSelectorScreen.load()){
+            liveSelectorResult=10;liveSelectorPhase=5;return false;
+        }
+        const auto active=readPtr(ui.screen+0xc8u);liveSelectorAfter=unsigned(active);
+        unsigned id=0;const bool open=knownEditState(active,id)&&id==0x37;
+        if(open){
+            // A and touch are disabled for the activation-only test. The
+            // user can cancel with real B; leave all other inputs alone.
+            for(unsigned i=0;i<count;++i){
+                b[i].hold&=~VPAD_BUTTON_A;b[i].trigger&=~VPAD_BUTTON_A;b[i].release&=~VPAD_BUTTON_A;
+            }
+            clearTouchSamples(b,count);
+            return true;
+        }
+        if(now-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(1500))){
+            liveSelectorResult=liveSelectorVisible.load()?11:12;liveSelectorPhase=5;
+        }
+    }
+    return false;
+}
 static void serviceDirectTravel(uintptr_t screen,uintptr_t caller) {
     const unsigned epoch=directRequestEpoch.load(std::memory_order_relaxed);
     if(!epoch||!enabled||!directHookActive.load()||!screen)return;
@@ -7035,6 +7132,7 @@ static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=valu
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
 static void stampProbeSettingChanged(ConfigItemBoolean*,bool value){pendingStampProbe=value;}
 static void mapEditProbeSettingChanged(ConfigItemBoolean*,bool value){pendingMapEditProbe=value;}
+static void liveSelectorSettingChanged(ConfigItemBoolean*,bool value){pendingLiveSelector=value;}
 static constexpr WUPSConfigItemMultipleValues::ValuePair breathingOptions[]={
     {BreathingOff,"OFF (100%)"},{BreathingSoft,"Soft (75-100%)"},
     {BreathingReduced,"Reduced (50-100%)"},{BreathingOriginal,"Original"}};
@@ -7043,7 +7141,7 @@ static void slateBreathingChanged(ConfigItemMultipleValues*,uint32_t value){
 }
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
     configMenuOpen=true;pendingSlate=configuredSlate.load();pendingSlatePro=configuredSlatePro.load();
-    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;pendingMapEditProbe=false;
+    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;pendingMapEditProbe=false;pendingLiveSelector=false;
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
@@ -7056,6 +7154,15 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             "Arm stamp test (temporary)",false,pendingStampProbe,stampProbeSettingChanged));
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_map_edit_probe"),
             "Arm map edit test (temporary)",false,pendingMapEditProbe,mapEditProbeSettingChanged));
+        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_live_selector"),
+            "Arm live selector test (temporary)",false,pendingLiveSelector,liveSelectorSettingChanged));
+        {
+            char row[100]{};
+            snprintf(row,sizeof row,"Live selector: P%u R%u ID%X Vis%u",liveSelectorPhase.load(),liveSelectorResult.load(),liveSelectorStateID.load(),liveSelectorVisible.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
+            snprintf(row,sizeof row,"State %08X > %08X",liveSelectorBefore.load(),liveSelectorAfter.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
+        }
         const auto editPhase=mapEditProbePhase.load();
         root.add(WUPSConfigItemStub::Create(editPhase==4?"Map edit: complete":
             editPhase==3?"Map edit: sampling selector":editPhase==2?"Map edit: press A on map":
@@ -7215,6 +7322,10 @@ static void slateConfigClose(){
     }
     if(changed)preferencesDirty=true;
     if(enabled.load())configInputResume=true;
+    if(pendingLiveSelector&&liveSelectorPhase.load()!=4){
+        liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
+        liveSelectorScreen=0;liveSelectorPhase=1;
+    }
     if(pendingMapEditProbe&&!mapEditProbeGate.test_and_set()){
         mapEditProbe[0]={};mapEditProbe[1]={};mapEditProbeTick=0;
         mapEditActionCalls=mapEditActionCaller=mapEditActionGateBefore=mapEditActionGateAfter=0;
@@ -7235,7 +7346,7 @@ static void finish() {
     finishSlatePreferences();
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
     preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
-    mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
+    liveSelectorPhase=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
@@ -7294,7 +7405,7 @@ ON_APPLICATION_START() {
     sensorLiveHud=sensorLiveInfo=sensorLiveRoot=sensorLiveAlpha=sensorLiveMap=slateProHudRoot=0;slateProHudHidden=0;slateProMapHidden=0;slateProMapRootCache={};sensorLiveTriedCount=0;sensorLiveTick=0;sensorLiveLevel=0;fullMapCancelOwner=false;touchCancelEpoch=0;touchCancelTick=0;touchCancelRelease=false;reselectTouch=0;reselectTick=0;reselectEpoch=0;promptClosedTick=0;promptState=0;promptId=0;prepareEpoch=0;promptEpoch=0;promptCancelTick=0;promptFadeTick=0;promptDialog=0;promptRegistry=0;promptMapScreen=0;promptCursorScreen=0;promptDrawSkipped=0;promptCaptureSkipped=0;promptCursorSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptPaneAttempts=0;promptPaneCount=0;promptFocusAttempts=0;promptFocusCount=0;promptGate.clear();promptTicket={};
     busyCancelPhase=0;busyCancelEpoch=0;busyRecoveredEpoch=0;menuTouchKind=0;menuTouchCount=0;menuTouchXY=0;
     inventoryNavActive=false;inventoryNavCollect=false;inventoryNavOwner=0;inventoryNavRelease=0;inventoryNavGate.clear();inventoryNav={};menuSnapCollect=false;menuAimActive=false;menuAimDrive=0;menuAimDriveTick=0;menuAimGate.clear();menuAim={};menuTraceKind=0;menuMapSamples=0;menuTraceAttempts=0;menuTraceTick=0;menuTraceSerial=0;menuTraceDelay=0;menuFocusCount=0;menuFocusOwner=0;menuTraceCount[0]=menuTraceCount[1]=0;menuTraceGate.clear();
-    mapEditHookActive=false;mapEditHookTried=false;mapEditProbePhase=0;
+    liveSelectorPhase=0;mapEditHookActive=false;mapEditHookTried=false;mapEditProbePhase=0;
     directHookActive=false;directHookTried=false;directRequestEpoch=directRequestTick=directMessage=0;directCallbackCount=directCallbackCaller=0;directTrace={};
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
@@ -7401,6 +7512,8 @@ DECL_FUNCTION(uint32_t,NativeTravelEvent,void* request) {
     if(native::enabled&&native::travelTraceState.load(std::memory_order_relaxed)==1)
         native::captureTravel(1,caller,reinterpret_cast<uintptr_t>(request));
     const auto result=real_NativeTravelEvent(request);
+    if(native::liveSelectorPhase.load(std::memory_order_relaxed)==3)
+        native::serviceLiveSelectorNative(caller);
     if(native::enabled&&native::directRequestEpoch.load(std::memory_order_relaxed)&&native::warpLink(caller)==native::travelPollCaller) {
         const auto ui=native::inspectUI();
         if(ui.modeOK&&ui.mapMode==0&&ui.screen)native::serviceDirectTravel(ui.screen,caller);
@@ -7496,6 +7609,9 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         else {
             clearSelectionNotice();
+            if(selection.status==2&&liveSelectorPhase.load()==1){
+                liveSelectorEpoch=selection.epoch;liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
+            }
             if(selection.status==3)debugNote("Slate: marker selection unavailable; retry in gameplay",2.0f);
         }
     }
@@ -7507,6 +7623,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const bool releaseMinus=stockMapRelease.exchange(false),releaseA=stockActionRelease.exchange(false);
     const uint32_t numSamples=count<uint32_t(result)?count:uint32_t(result);
     serviceStockActionTicket(buffers,numSamples);
+    const bool selectorOwns=serviceLiveSelectorInput(buffers,numSamples);
     const auto &p=buffers[0];
     serviceMapEditProbe(p);
     const uint32_t held=p.hold|p.trigger;
@@ -7644,7 +7761,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     serviceMenuAim(buffers,numSamples);
     serviceInventoryNav(buffers,numSamples);
     serviceEquipAuto(buffers,numSamples);
-    routeSlateTouch(buffers,numSamples);
+    if(!selectorOwns)routeSlateTouch(buffers,numSamples);
     // During the explicit native-action chord, consume the physical A
     // until every sample is released. This prevents a held chord or
     // releasing TV first from delivering a second A to the stock menu.
@@ -7701,6 +7818,12 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if(native::hidePendingPromptPane(pane,drawInfo,caller)||native::hidePromptFocus(pane,drawInfo,caller))return;
     native::capturePromptPane(pane,drawInfo,caller);
+    if(native::liveSelectorPhase.load(std::memory_order_relaxed)==4&&
+       !native::liveSelectorVisible.load(std::memory_order_relaxed)){
+        const auto p=reinterpret_cast<uintptr_t>(pane);
+        if(native::named(p,"Pa_StampBox_00")&&native::visiblePane(p)&&
+           native::named(native::readPtr(p+0x0c),"N_Cut_01"))native::liveSelectorVisible=1;
+    }
     native::observeMapEditPane(pane,drawInfo,caller);
     native::observeInventoryRoot(pane,drawInfo);
     native::EquipVisualScope equipVisualScope(pane,drawInfo,caller);
