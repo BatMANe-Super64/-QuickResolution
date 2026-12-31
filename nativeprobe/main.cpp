@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.54 — glowing pin taps open and center the native route-planning map.
+// Super64 Sheikah Slate U v0.1.55 — refine live GamePad map horizontal aspect.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.54");
+WUPS_PLUGIN_VERSION("0.1.55");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -551,7 +551,10 @@ struct IconPickFrame {
 };
 // The measured gameplay map bounds are 740:460. Match that world-window
 // aspect to the actual DRC panel as a conservative widescreen trial.
-static constexpr float slateAspectX=(740.0f/460.0f)/(854.0f/480.0f);
+// Hardware feedback: the previous ratio still looks slightly wide.
+// Apply a further 4% horizontal correction shared by terrain, markers,
+// edge projection, stamp viewport and inverse touchscreen coordinates.
+static constexpr float slateAspectX=(740.0f/460.0f)/(854.0f/480.0f)*0.96f;
 struct MarkerFrame {
     uintptr_t current,map,placeholder,cut0,cut1,rootSeen,childSeen,info,sourceImage,movedRoot;
     Surface target;
