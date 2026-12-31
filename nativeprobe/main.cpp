@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.77 — guarded far-zoom native tile quality trial.
+// Super64 Sheikah Slate U v0.1.78 — promote each outdoor zoom tier by one native detail level.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -51,7 +51,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.77");
+WUPS_PLUGIN_VERSION("0.1.78");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -100,7 +100,7 @@ static void installTerrainFileHooks();
 static bool installTerrainQualityHook();
 static bool terrainQualityTried=false;
 static std::atomic<unsigned> terrainQualityHook{0},terrainQualityPromoted{0};
-static std::atomic<unsigned> terrainQualityCalls[4]{};
+static std::atomic<unsigned> terrainQualityCalls[4]{},terrainQualityUpgrades[3]{};
 static std::atomic<int> terrainFileIntent{-1};
 static std::atomic<unsigned> terrainFileHooks{0};
 static bool terrainFileHooksTried=false;
@@ -6136,8 +6136,9 @@ static void saveTerrainReport(){
     TerrainReportWriter out;
     if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
     terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.77 terrain report; title=%08X; native target=854x480\n",titleID);
+    out.print("Sheikah Slate U v0.1.78 terrain report; title=%08X; native target=854x480\n",titleID);
     out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
+    out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
     if(mainModule>=0){const auto& m=modules[mainModule];
         out.print("U-King text=%08X+%08X data=%08X+%08X read=%08X+%08X\n",m.text,m.textSize,m.data,m.dataSize,m.read,m.readSize);}
     for(unsigned z=0;z<4;++z){const auto& f=terrainDetailLevels[z];
@@ -8310,7 +8311,7 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             if(report==2){root.add(WUPSConfigItemStub::Create(std::string(row)));
                 snprintf(row,sizeof row,"SD method %u / error %d",terrainReportMethod.load(),terrainReportError.load());}
             root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Tile quality: hook %u / upgraded %u / tier3 %u",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[3].load());
+            snprintf(row,sizeof row,"Tile quality: hook %u / upgrades %u %u %u",terrainQualityHook.load(),terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             if(phase==3){
                 snprintf(row,sizeof row,"Path strings %u / format %u; refs %u / %u",terrainPathCounts[0],terrainPathCounts[1],terrainRefTotals[0],terrainRefTotals[1]);
@@ -8595,6 +8596,7 @@ ON_APPLICATION_START() {
     terrainFileIntent=-1;terrainFileHooks=0;terrainFileHooksTried=false;terrainFileGate.clear();
     terrainQualityHook=terrainQualityPromoted=0;terrainQualityTried=false;
     for(auto& calls:terrainQualityCalls)calls=0;
+    for(auto& upgraded:terrainQualityUpgrades)upgraded=0;
     terrainFileCount=terrainFileOverflow=0;terrainReportStatus=0;terrainReportMethod=0;terrainReportError=0;
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
@@ -8653,13 +8655,16 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
 // arguments/result exactly; never redirect a low-level FS request.
 DECL_FUNCTION(uintptr_t,TerrainQualityName,uint32_t x,uint32_t y,int tier,void* destination){
     if(tier>=0&&tier<4)++native::terrainQualityCalls[tier];
-    if(tier==3&&native::terrainFileIntent.load()==0&&native::liveRoute.load()&&
+    const int zoom=native::terrainFileIntent.load();
+    // Only promote the primary tile family for the active outdoor zoom.
+    // Unrelated background tiers and the already-maximal closest view are unchanged.
+    if(zoom>=0&&zoom<3&&tier==3-zoom&&native::liveRoute.load()&&
        native::state==native::recording&&native::hdRequested.load()&&
        native::interiorScene.load()<2&&!native::preGameMirror.load()&&
        !native::loadingMirrorState.load()&&!native::configMenuOpen.load()){
         const auto tick=native::gameplaySourceTick.load(),now=uint32_t(OSGetTime());
         if(tick&&now-tick<=uint32_t(OSMillisecondsToTicks(200))){
-            tier=2;++native::terrainQualityPromoted;
+            --tier;++native::terrainQualityPromoted;++native::terrainQualityUpgrades[zoom];
         }
     }
     return real_TerrainQualityName(x,y,tier,destination);
