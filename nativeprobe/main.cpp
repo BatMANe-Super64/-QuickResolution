@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.59 — stabilize automatic map routes through clustered markers.
+// Super64 Sheikah Slate U v0.1.60 — maintain distant pin routes independently of the player icon.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.59");
+WUPS_PLUGIN_VERSION("0.1.60");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -715,14 +715,15 @@ static AutoStockFrame autoStockFrame{}; // openMapGate
 // Only automatic live-map routes use this controller. Full-map touch keeps CursorGlide.
 struct AutoRouteDrive {
     uint32_t frame=0,drive=0,progress=0,quiet=0,escape=0,escapeLast=0,missing=0;
-    uint32_t flipX=0,flipY=0;
-    uintptr_t marker=0;
+    uint32_t flipX=0,flipY=0,courseTick=0,detourTick=0;
+    uintptr_t marker=0,verifiedSR=0,verifiedTR=0,verifiedCut=0;
     float best=0,dx=0,dy=0,ux=0,uy=0,outX=0,outY=0,closing=0;
-    unsigned escapes=0;
+    float verifiedScale=0,courseX=0,courseY=0,detourBest=0;
+    unsigned escapes=0,detours=0;
     bool started=false;
 };
 static AutoRouteDrive autoRoute{};
-static constexpr unsigned autoRouteLimitMs=30000;
+static constexpr unsigned autoRouteLimitMs=45000;
 static std::atomic<unsigned> tapScaleSource{0},tapScaleX1000{0},tapScaleY1000{0},tapScaleResidual100{0};
 static bool stockPanReleased=false;
 static constexpr uintptr_t travelEventSite=0x031fb278u,travelSceneSite=0x0338c5fcu;
@@ -1745,7 +1746,7 @@ static bool stockCutXY(uintptr_t pane,uintptr_t cut,float (&xy)[2]) {
     }
     return false;
 }
-static StockAim sampleStockAim(const UI& ui,const ActionTarget& target) {
+static StockAim sampleStockAim(const UI& ui,const ActionTarget& target,bool automatic=false) {
     StockAim a{};
     if(!ui.modeOK||ui.mapMode!=1||!ui.map.nameOK||!ui.icon.nameOK||
        !target.valid||ui.mapManager!=target.mapManager||ui.map.ptr!=target.mapPane)return a;
@@ -1764,24 +1765,43 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target) {
     // projection after cross-checking the real player anchor against the
     // native terrain origin and scale in this very same map.
     a.anchor=target.playerPane;
-    if(!named(a.anchor,"Pa_MapIconPlayer_00"))return a;
     float playerXY[2]{},player[3]{},scale[2]{},translation[2]{},mapScale[2]{};
     const uintptr_t field=stockChild(ui.map.ptr,"N_Field_00");
     const uintptr_t sr=stockChild(field,"N_MapSR_00");
     const uintptr_t tr=stockChild(sr,"N_MapT_00");
-    if(!field||!sr||!tr||!stockCutXY(a.anchor,a.cut,playerXY)||
-       !sampleActionVector(target.playerManager+0x4c,player,3)||
+    if(!field||!sr||!tr||
        !sampleActionVector(sr+0x34,scale,2)||!sampleActionVector(tr+0x1c,translation,2)||
        !sampleActionVector(ui.map.ptr+0x34,mapScale,2))return a;
     if(scale[0]<0.005f||scale[0]>4.0f||std::fabs(scale[0]-scale[1])>0.001f||
        std::fabs(mapScale[0]-1.0f)>0.01f||std::fabs(mapScale[1]-1.0f)>0.01f)return a;
-    const float px=(2.0f*player[0]+translation[0])*scale[0];
-    const float py=(-2.0f*player[2]+translation[1])*scale[1];
-    const float ex=px-playerXY[0],ey=py-playerXY[1];
-    a.playerResidual=std::sqrt(ex*ex+ey*ey);
-    if(!std::isfinite(a.playerResidual)||a.playerResidual>8.0f)return a;
-    a.targetXY[0]=playerXY[0]+2.0f*scale[0]*(target.world[0]-player[0]);
-    a.targetXY[1]=playerXY[1]-2.0f*scale[1]*(target.world[2]-player[2]);
+    const bool playerOK=named(a.anchor,"Pa_MapIconPlayer_00")&&
+       stockCutXY(a.anchor,a.cut,playerXY)&&sampleActionVector(target.playerManager+0x4c,player,3);
+    bool witnessed=false;
+    if(playerOK){
+        const float px=(2.0f*player[0]+translation[0])*scale[0];
+        const float py=(-2.0f*player[2]+translation[1])*scale[1];
+        const float ex=px-playerXY[0],ey=py-playerXY[1];
+        a.playerResidual=std::sqrt(ex*ex+ey*ey);
+        witnessed=std::isfinite(a.playerResidual)&&a.playerResidual<=8.0f;
+    }
+    if(witnessed){
+        a.targetXY[0]=playerXY[0]+2.0f*scale[0]*(target.world[0]-player[0]);
+        a.targetXY[1]=playerXY[1]-2.0f*scale[1]*(target.world[2]-player[2]);
+        if(automatic&&target.pinRoute&&target.shrine.markerValid){
+            autoRoute.verifiedSR=sr;autoRoute.verifiedTR=tr;
+            autoRoute.verifiedCut=a.cut;autoRoute.verifiedScale=scale[0];
+        }
+    }else{
+        // After Link leaves the visible map, his icon may be culled or
+        // bounded. Continue only an exact pin route using the identical
+        // terrain transform independently calibrated earlier in this map.
+        if(!automatic||!target.pinRoute||!target.shrine.markerValid||
+           autoRoute.verifiedSR!=sr||autoRoute.verifiedTR!=tr||
+           autoRoute.verifiedCut!=a.cut||
+           std::fabs(scale[0]-autoRoute.verifiedScale)>0.001f)return a;
+        a.targetXY[0]=(2.0f*target.world[0]+translation[0])*scale[0];
+        a.targetXY[1]=(-2.0f*target.world[2]+translation[1])*scale[1];
+    }
     const float limit=target.pinRoute&&target.shrine.markerValid?40000.0f:10000.0f;
     if(!std::isfinite(a.targetXY[0])||!std::isfinite(a.targetXY[1])||
        std::fabs(a.targetXY[0])>limit||std::fabs(a.targetXY[1])>limit)return a;
@@ -4940,7 +4960,7 @@ static void publishAutoStockAim(){
        !visiblePane(ui.map.ptr)||!ui.screen)return;
     // Keep the original, hardware-working stock cursor coordinates, but
     // sample them on a completed draw rather than on every input read.
-    const auto aim=sampleStockAim(ui,stockPanTarget);
+    const auto aim=sampleStockAim(ui,stockPanTarget,true);
     if(!aim.valid)return;
     autoStockFrame={uint32_t(OSGetTime()),epoch,ui.screen,0,aim.cursor,glideSelectedMarker(ui),0,0,aim};
 }
@@ -4952,7 +4972,7 @@ static StockAim freshAutoStockAim(const UI& ui,uint32_t now){
     // Use the original guarded feedback once for the latest native frame.
     const auto frame=stockPanFrameTick.load();
     if(!frame||now-frame>uint32_t(OSMillisecondsToTicks(120)))return {};
-    const auto aim=sampleStockAim(ui,stockPanTarget);
+    const auto aim=sampleStockAim(ui,stockPanTarget,true);
     if(aim.valid)autoStockFrame={frame,actionSelectionEpoch.load(),ui.screen,0,aim.cursor,glideSelectedMarker(ui),0,0,aim};
     return aim;
 }
@@ -5194,7 +5214,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         const bool matched=pin&&selected&&stockPanTarget.shrine.markerValid&&
             selected==stockPanTarget.shrine.record;
         // Exact native pin selection is terminal; a pin route never sends A.
-        if(pin&&(matched||error<=tolerance||(!stockPanTarget.shrine.markerValid&&!marker&&error<=10.0f))){
+        if(pin&&((matched&&error<=36.0f)||error<=tolerance||(!stockPanTarget.shrine.markerValid&&!marker&&error<=10.0f))){
             stockPanState=0;stockActionState=0;clearSelectionNotice();
             liveSelectorResult=13;liveSelectorPhase=5;return;
         }
@@ -5202,6 +5222,8 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             g.started=true;g.drive=g.progress=now;g.best=error;
             g.dx=dx;g.dy=dy;g.ux=error>0.001f?dx/error:0;
             g.uy=error>0.001f?dy/error:0;
+            g.courseX=g.ux;g.courseY=g.uy;g.courseTick=now;
+            g.detourBest=error;
         }
         const bool newFrame=autoStockFrame.tick!=g.frame;
         const bool switched=marker!=g.marker;
@@ -5239,11 +5261,36 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         if(g.escape&&!escaping)g.escape=0;
         // Stop only after sustained lack of new progress, not after a
         // fixed short travel duration or a transient native marker pickup.
-        if(stalled>uint32_t(OSMillisecondsToTicks(3300))||
+        if(stalled>uint32_t(OSMillisecondsToTicks(pin&&error>90.0f?6500:3300))||
            (!pin&&marker&&error<=tolerance&&stalled>uint32_t(OSMillisecondsToTicks(600)))){
             stopStockPan();return;
         }
-        if(newFrame&&!escaping){
+        // Distant pin navigation takes a sustained course instead of
+        // recomputing both stick axes on every intermediate icon capture.
+        // A stalled course gets a bounded offset to break a snap triangle.
+        const bool cruise=pin&&error>110.0f;
+        if(cruise&&newFrame){
+            if(error+45.0f<g.detourBest){g.detourBest=error;g.detours=0;}
+            if(g.detourTick&&now-g.detourTick>=uint32_t(OSMillisecondsToTicks(650))){
+                g.detourTick=0;g.courseTick=0;
+            }
+            if(!g.detourTick&&stalled>uint32_t(OSMillisecondsToTicks(550))&&
+               g.detours<4&&(!g.courseTick||now-g.courseTick>=uint32_t(OSMillisecondsToTicks(450)))){
+                // Alternate shallow left/right offsets around the intended
+                // route; both retain positive forward movement.
+                const float x=dx/error,y=dy/error,sign=(g.detours&1)?-1.0f:1.0f;
+                g.courseX=0.8660254f*x-0.5f*sign*y;
+                g.courseY=0.8660254f*y+0.5f*sign*x;
+                g.detourTick=g.courseTick=now;++g.detours;
+            }else if(!g.detourTick&&(!g.courseTick||
+                     now-g.courseTick>=uint32_t(OSMillisecondsToTicks(420)))){
+                g.courseX=dx/error;g.courseY=dy/error;g.courseTick=now;
+            }
+            g.ux+=(g.courseX-g.ux)*0.42f;g.uy+=(g.courseY-g.uy)*0.42f;
+            g.dx=dx;g.dy=dy;
+        }
+        if(!cruise){g.detourTick=0;g.courseTick=0;}
+        if(newFrame&&!escaping&&!cruise){
             float tx=error>0.001f?dx/error:0,ty=error>0.001f?dy/error:0;
             // Don't fight over the minor axis while the major axis moves
             // through a town's tightly packed native snap targets.
@@ -5269,6 +5316,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
             strength*=smoothClamp((error-tolerance-coast*0.35f)/(coast*0.65f+8.0f),0.0f,1.0f);
         }
         if(marker&&error>85.0f)strength=std::fmax(strength,0.82f);
+        if(cruise)strength=1.0f;
         if(escaping)strength=0.72f;
         else if(stalled>uint32_t(OSMillisecondsToTicks(250))&&error>tolerance)
             strength=std::fmax(strength,smoothClamp(0.50f+float(OSTicksToMilliseconds(stalled))*0.00018f,0.50f,0.76f));
