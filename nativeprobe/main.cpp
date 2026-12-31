@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.72 — read-only native terrain tile detail comparison.
+// Super64 Sheikah Slate U v0.1.73 — locate native map resource-detail selector.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.72");
+WUPS_PLUGIN_VERSION("0.1.73");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -5952,6 +5952,94 @@ static uint32_t editCandidateEntry(uintptr_t pc){
     }
     return 0;
 }
+// Map tile resolution is chosen before GX2 binding. Locate the two documented
+// native filename literals and their PPC references, using mapped U-King pages
+// only. Runs in small slices after a deliberate live-map zoom, not at boot.
+struct TerrainPathRef { unsigned kind,pc,entry,hi,lo,words[8]; };
+static constexpr unsigned terrainPathMax=4,terrainRefMax=4;
+static uintptr_t terrainPathStrings[2][terrainPathMax]{};
+static unsigned terrainPathCounts[2]{},terrainRefCounts[2]{},terrainRefTotals[2]{};
+static TerrainPathRef terrainPathRefs[2][terrainRefMax]{};
+static std::atomic<unsigned> terrainPathPhase{0}; // idle, strings, code, done
+static std::atomic_flag terrainPathGate=ATOMIC_FLAG_INIT;
+static unsigned terrainPathSection=0,terrainPathOffset=0;
+static uint32_t terrainPathLast=0;
+static constexpr const char* terrainPathNeedles[]={"UI/MapTex/MainField/MapTex","%s%s_%c-%c%s.bmaptex"};
+static void terrainPathRecord(unsigned kind,uintptr_t p){
+    auto& n=terrainPathCounts[kind];
+    for(unsigned i=0;i<n;++i)if(terrainPathStrings[kind][i]==p)return;
+    if(n<terrainPathMax)terrainPathStrings[kind][n++]=p;
+}
+static void terrainPathTextRef(unsigned kind,uintptr_t pc,uint32_t hi,uint32_t lo){
+    ++terrainRefTotals[kind];
+    auto& n=terrainRefCounts[kind];if(n>=terrainRefMax)return;
+    auto& r=terrainPathRefs[kind][n++];r={};r.kind=kind;r.pc=warpLink(pc);
+    r.entry=editCandidateEntry(pc);r.hi=hi;r.lo=lo;
+    for(unsigned j=0;j<8;++j)readWord(pc-12+4*j,r.words[j]);
+}
+static void serviceTerrainPathScan(){
+    if(terrainPathPhase.load(std::memory_order_relaxed)==3||!liveRoute.load()||!verified||mainModule<0||
+       !hdRequested.load()||!nativeZoomRefreshTick.load()||configMenuOpen.load()||loadingMirrorState.load()||
+       terrainPathGate.test_and_set())return;
+    struct Unlock { ~Unlock(){terrainPathGate.clear();} } unlock;
+    auto phase=terrainPathPhase.load(std::memory_order_relaxed);
+    if(phase==3)return;
+    const auto now=uint32_t(OSGetTime());
+    if(terrainPathLast&&now-terrainPathLast<uint32_t(OSMillisecondsToTicks(16)))return;
+    terrainPathLast=now;
+    if(!phase){terrainPathSection=terrainPathOffset=0;phase=1;terrainPathPhase.store(1);}
+    const auto& m=modules[mainModule];
+    // Limit work to 16 mapped pages per input update (64 KiB maximum).
+    for(unsigned budget=0;budget<16;++budget){
+        if(phase==1){
+            if(terrainPathSection>=2){
+                terrainPathOffset=0;phase=2;terrainPathPhase.store(2);
+                if(!terrainPathCounts[0]&&!terrainPathCounts[1]){terrainPathPhase.store(3,std::memory_order_release);return;}
+                continue;
+            }
+            const uintptr_t base=terrainPathSection?m.data:m.read;
+            const unsigned size=terrainPathSection?m.dataSize:m.readSize;
+            if(!base||terrainPathOffset>=size){++terrainPathSection;terrainPathOffset=0;continue;}
+            const uintptr_t p=base+terrainPathOffset;
+            unsigned bytes=0x1000u-unsigned(p&0xfffu);if(bytes>size-terrainPathOffset)bytes=size-terrainPathOffset;
+            terrainPathOffset+=bytes;
+            if(!bytes||!mapped(p)||!mapped(p+bytes-1))continue;
+            const auto* data=reinterpret_cast<const char*>(p);
+            for(unsigned j=0;j<bytes;++j){
+                const unsigned kind=data[j]=='U'?0u:data[j]=='%'?1u:2u;
+                if(kind>=2||terrainPathCounts[kind]>=terrainPathMax)continue;
+                const auto n=std::strlen(terrainPathNeedles[kind])+1;
+                if(n<=bytes-j&&!std::memcmp(data+j,terrainPathNeedles[kind],n))terrainPathRecord(kind,p+j);
+            }
+        } else {
+            if(terrainPathOffset>=m.textSize||!m.text){terrainPathPhase.store(3,std::memory_order_release);return;}
+            const uintptr_t p=m.text+terrainPathOffset;
+            unsigned bytes=0x1000u-unsigned(p&0xfffu);if(bytes>m.textSize-terrainPathOffset)bytes=m.textSize-terrainPathOffset;
+            terrainPathOffset+=bytes;
+            if(bytes<4||(p&3u)||!mapped(p)||!mapped(p+bytes-4))continue;
+            const auto* code=reinterpret_cast<const volatile uint32_t*>(p);
+            for(unsigned i=0;i<bytes/4;++i){
+                const uint32_t w=code[i];const unsigned op=w>>26;
+                if(op!=14&&op!=24)continue; // addi or ori following lis
+                const unsigned reg=op==14?((w>>16)&31u):((w>>21)&31u);
+                if(op==14&&!reg)continue;
+                for(unsigned k=0;k<2;++k)for(unsigned a=0;a<terrainPathCounts[k];++a){
+                    const uintptr_t addr=terrainPathStrings[k][a];
+                    if((w&0xffffu)!=(addr&0xffffu))continue;
+                    const unsigned high=unsigned(op==14?((addr+0x8000u)>>16):(addr>>16))&0xffffu;
+                    for(unsigned j=1;j<=24;++j){
+                        if(p+4*i<m.text+4*j)break;
+                        uint32_t v=0;const auto at=p+4*i-4*j;
+                        if(j<=i)v=code[i-j];else if(!readWord(at,v))break;
+                        if((v>>26)==15&&((v>>16)&31u)==0&&((v>>21)&31u)==reg&&(v&0xffffu)==high){
+                            terrainPathTextRef(k,p+4*i,v,w);break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 static void editRecordCode(uintptr_t pc,unsigned kind){
     ++editCodeTotal;
     if(editCodeCount>=editCodeMax)return;
@@ -8082,6 +8170,24 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             std::optional<const std::string>("gamepad_breathing"),"GamePad Breathing",
             BreathingOff,pendingBreathing,
             std::span<const WUPSConfigItemMultipleValues::ValuePair>(breathingOptions),slateBreathingChanged));
+        {
+            const unsigned phase=terrainPathPhase.load(std::memory_order_acquire);
+            char row[100]{};
+            root.add(WUPSConfigItemStub::Create(std::string(phase==3?"Tile selector: scan complete":phase==2?"Tile selector: scanning code":phase==1?"Tile selector: scanning strings":"Tile selector: zoom once to start")));
+            if(phase==3){
+                snprintf(row,sizeof row,"Path strings %u / format %u; refs %u / %u",terrainPathCounts[0],terrainPathCounts[1],terrainRefTotals[0],terrainRefTotals[1]);
+                root.add(WUPSConfigItemStub::Create(std::string(row)));
+                for(unsigned k=0;k<2;++k)for(unsigned i=0;i<terrainRefCounts[k];++i){
+                    const auto& r=terrainPathRefs[k][i];
+                    snprintf(row,sizeof row,"%c %08X entry %08X",k?'F':'P',r.pc,r.entry);
+                    root.add(WUPSConfigItemStub::Create(std::string(row)));
+                    snprintf(row,sizeof row,"Code %08X %08X %08X %08X",r.words[0],r.words[1],r.words[2],r.words[3]);
+                    root.add(WUPSConfigItemStub::Create(std::string(row)));
+                    snprintf(row,sizeof row,"Next %08X %08X %08X %08X",r.words[4],r.words[5],r.words[6],r.words[7]);
+                    root.add(WUPSConfigItemStub::Create(std::string(row)));
+                }
+            }
+        }
         root.add(WUPSConfigItemStub::Create(std::string("Terrain detail: zoom 0 (far) to 3 (near)")));
         for(unsigned z=0;z<4;++z){
             char row[100]{};
@@ -8345,6 +8451,9 @@ ON_APPLICATION_START() {
     stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;nativeZoomRefreshTick=0;zoomGate.clear();
     terrainDetailLevel=-1;terrainDetailZoom=0;terrainDetailFrame={};
     for(auto& ready:terrainDetailReady)ready.store(false,std::memory_order_relaxed);
+    terrainPathPhase=0;terrainPathGate.clear();terrainPathSection=terrainPathOffset=terrainPathLast=0;
+    memset(terrainPathStrings,0,sizeof terrainPathStrings);memset(terrainPathCounts,0,sizeof terrainPathCounts);
+    memset(terrainRefCounts,0,sizeof terrainRefCounts);memset(terrainRefTotals,0,sizeof terrainRefTotals);
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
@@ -8591,6 +8700,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     serviceLiveSelectorInput(buffers,numSamples,requestMinus,requestA);
     const auto &p=buffers[0];
     serviceMapEditProbe(p);
+    serviceTerrainPathScan();
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
     if(!tv&&(p.trigger&(VPAD_BUTTON_B|VPAD_BUTTON_PLUS|VPAD_BUTTON_MINUS))){
