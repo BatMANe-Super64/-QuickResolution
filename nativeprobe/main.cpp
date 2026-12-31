@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.60 — maintain distant pin routes independently of the player icon.
+// Super64 Sheikah Slate U v0.1.61 — native overview routing for distant or obstructed pins.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.60");
+WUPS_PLUGIN_VERSION("0.1.61");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -703,7 +703,7 @@ static CursorGlide stockGlide{};
 struct StockAim {
     uintptr_t cut,cursor,anchor;
     unsigned valid,source; // 1 actual native marker; 2 calibrated terrain projection
-    float cursorXY[2],targetXY[2],playerResidual;
+    float cursorXY[2],targetXY[2],playerResidual,terrainScale;
 };
 // Auto-opening routes publish one coherent native geometry sample after
 // the layout draw, rather than sampling mutable panes on each VPAD poll.
@@ -719,8 +719,11 @@ struct AutoRouteDrive {
     uintptr_t marker=0,verifiedSR=0,verifiedTR=0,verifiedCut=0;
     float best=0,dx=0,dy=0,ux=0,uy=0,outX=0,outY=0,closing=0;
     float verifiedScale=0,courseX=0,courseY=0,detourBest=0;
-    unsigned escapes=0,detours=0;
-    bool started=false;
+    unsigned escapes=0,detours=0,zoomPhase=0;
+    uint32_t zoomTick=0,zoomProgress=0;
+    float zoomOriginal=0,zoomLast=0;
+    int zoomOutDirection=-1;
+    bool zoomReversed=false,restoreFromAbove=false,started=false;
 };
 static AutoRouteDrive autoRoute{};
 static constexpr unsigned autoRouteLimitMs=45000;
@@ -1774,6 +1777,7 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target,bool auto
        !sampleActionVector(ui.map.ptr+0x34,mapScale,2))return a;
     if(scale[0]<0.005f||scale[0]>4.0f||std::fabs(scale[0]-scale[1])>0.001f||
        std::fabs(mapScale[0]-1.0f)>0.01f||std::fabs(mapScale[1]-1.0f)>0.01f)return a;
+    a.terrainScale=scale[0];
     const bool playerOK=named(a.anchor,"Pa_MapIconPlayer_00")&&
        stockCutXY(a.anchor,a.cut,playerXY)&&sampleActionVector(target.playerManager+0x4c,player,3);
     bool witnessed=false;
@@ -1798,7 +1802,7 @@ static StockAim sampleStockAim(const UI& ui,const ActionTarget& target,bool auto
         if(!automatic||!target.pinRoute||!target.shrine.markerValid||
            autoRoute.verifiedSR!=sr||autoRoute.verifiedTR!=tr||
            autoRoute.verifiedCut!=a.cut||
-           std::fabs(scale[0]-autoRoute.verifiedScale)>0.001f)return a;
+           (!autoRoute.zoomPhase&&std::fabs(scale[0]-autoRoute.verifiedScale)>0.001f))return a;
         a.targetXY[0]=(2.0f*target.world[0]+translation[0])*scale[0];
         a.targetXY[1]=(-2.0f*target.world[2]+translation[1])*scale[1];
     }
@@ -5213,8 +5217,61 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         const bool pin=stockPanTarget.pinRoute;
         const bool matched=pin&&selected&&stockPanTarget.shrine.markerValid&&
             selected==stockPanTarget.shrine.record;
-        // Exact native pin selection is terminal; a pin route never sends A.
-        if(pin&&((matched&&error<=36.0f)||error<=tolerance||(!stockPanTarget.shrine.markerValid&&!marker&&error<=10.0f))){
+        // The exact target stays fixed in world coordinates while the
+        // game's ordinary right-stick zoom temporarily reduces travel
+        // distance and the high-zoom local marker cluster.
+        const bool exactPin=pin&&stockPanTarget.shrine.markerValid;
+        const bool pinArrived=(matched&&error<=36.0f)||error<=tolerance||
+            (!stockPanTarget.shrine.markerValid&&!marker&&error<=10.0f);
+        const float scale=aim.terrainScale;
+        const auto resetDrive=[&](){
+            g.started=false;g.frame=g.drive=g.progress=g.quiet=g.escape=g.escapeLast=0;
+            g.flipX=g.flipY=g.courseTick=g.detourTick=0;
+            g.escapes=g.detours=0;g.outX=g.outY=g.closing=0;
+        };
+        if(exactPin&&!pinArrived&&g.zoomPhase==0&&scale>=0.005f&&
+           (error>380.0f||(g.started&&now-g.progress>uint32_t(OSMillisecondsToTicks(550))))){
+            g.zoomPhase=1;g.zoomTick=g.zoomProgress=now;
+            g.zoomOriginal=g.zoomLast=scale;g.zoomOutDirection=-1;
+            g.zoomReversed=false;resetDrive();
+        }
+        if(g.zoomPhase==1||g.zoomPhase==3){
+            const bool outward=g.zoomPhase==1;
+            const float eps=std::fmax(0.0004f,g.zoomLast*0.004f);
+            if(std::fabs(scale-g.zoomLast)>eps){
+                if(outward&&scale>g.zoomLast+eps&&!g.zoomReversed){
+                    g.zoomOutDirection=-g.zoomOutDirection;g.zoomReversed=true;
+                }
+                g.zoomLast=scale;g.zoomProgress=now;
+            }
+            const bool reduced=scale<g.zoomOriginal*0.85f;
+            const bool reached=outward?(reduced&&(error<=220.0f||scale<=g.zoomOriginal*0.34f)):
+                                      (g.restoreFromAbove?scale<=g.zoomOriginal*1.015f:scale>=g.zoomOriginal*0.985f);
+            const bool expired=now-g.zoomTick>uint32_t(OSMillisecondsToTicks(outward?1800:2200))||
+                now-g.zoomProgress>uint32_t(OSMillisecondsToTicks(500));
+            if(reached||expired){
+                g.zoomPhase=outward?(reduced?2:4):4;
+                // If the native zoom moved the wrong way and could not
+                // recover, restore before trying another route.
+                if(outward&&!reduced&&std::fabs(scale-g.zoomOriginal)>g.zoomOriginal*0.02f){
+                    g.zoomPhase=3;g.restoreFromAbove=scale>g.zoomOriginal;
+                }
+                g.zoomTick=g.zoomProgress=now;g.zoomLast=scale;resetDrive();
+                return;
+            }
+            p.rightStick.y=float((outward||g.restoreFromAbove)?g.zoomOutDirection:-g.zoomOutDirection);
+            return;
+        }
+        if((g.zoomPhase==2||g.zoomPhase==4)&&
+           now-g.zoomTick<uint32_t(OSMillisecondsToTicks(170)))return;
+        if(g.zoomPhase==2&&(pinArrived||error<=14.0f||
+           (g.started&&now-g.progress>uint32_t(OSMillisecondsToTicks(4000))))){
+            g.zoomPhase=3;g.restoreFromAbove=scale>g.zoomOriginal;g.zoomTick=g.zoomProgress=now;g.zoomLast=scale;
+            resetDrive();return;
+        }
+        // Exact native pin selection is terminal after original zoom
+        // restoration; a pin route never sends A.
+        if(pin&&pinArrived){
             stockPanState=0;stockActionState=0;clearSelectionNotice();
             liveSelectorResult=13;liveSelectorPhase=5;return;
         }
@@ -8309,10 +8366,14 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
         if(manual)stopStockPan();
         else {
-            const float beforeX=buffers[0].leftStick.x,beforeY=buffers[0].leftStick.y;
+            const float beforeX=buffers[0].leftStick.x,beforeY=buffers[0].leftStick.y,
+                        beforeRY=buffers[0].rightStick.y;
             serviceStockPan(buffers[0],requestMinus);
-            if(stockPanState.load()==3&&(beforeX!=buffers[0].leftStick.x||beforeY!=buffers[0].leftStick.y)) {
-                for(uint32_t i=1;i<numSamples;++i)buffers[i].leftStick=buffers[0].leftStick;
+            if(stockPanState.load()==3){
+                if(beforeX!=buffers[0].leftStick.x||beforeY!=buffers[0].leftStick.y)
+                    for(uint32_t i=1;i<numSamples;++i)buffers[i].leftStick=buffers[0].leftStick;
+                if(beforeRY!=buffers[0].rightStick.y)
+                    for(uint32_t i=1;i<numSamples;++i)buffers[i].rightStick.y=buffers[0].rightStick.y;
             }
         }
     }
