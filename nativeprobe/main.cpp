@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.70 — trial native stamp selector replay onto the GamePad.
+// Super64 Sheikah Slate U v0.1.71 — native 854x480 map and bounded zoom fallback suppression.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.70");
+WUPS_PLUGIN_VERSION("0.1.71");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -92,6 +92,7 @@ static std::atomic<uint32_t> latched{0};
 static std::atomic_flag zoomGate=ATOMIC_FLAG_INIT;
 static std::atomic<uintptr_t> zoomManager{0};
 static std::atomic<int> zoomExpected{-1};
+static std::atomic<uint32_t> nativeZoomRefreshTick{0};
 // Opening the actual world map is independent of the native minimap flag.
 // Only a deliberate Minus edge arms a bounded stock zoom input.
 static std::atomic<uint32_t> worldZoomRequest{0},worldZoomFrame{0};
@@ -371,7 +372,7 @@ static ResolutionTrace resolutionTrace{};
 // Separate GPU allocation. The original game's 192x192 storage never grows.
 struct HDSize { unsigned width,height; };
 // One fixed native target for every manual and automatic zoom level.
-static constexpr HDSize hdSizes[]={{480,270}};
+static constexpr HDSize hdSizes[]={{854,480}};
 static constexpr unsigned hdTierCount=sizeof(hdSizes)/sizeof(hdSizes[0]);
 static bool hdSupportedSize(unsigned width,unsigned height) {
     for(const auto& size:hdSizes)if(width==size.width&&height==size.height)return true;
@@ -1508,6 +1509,8 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
     // The original action passes precisely (s32 level, false). The flag's
     // game-data declaration allows -1..3, is non-save and defaults to -1.
     using SetScale=void(*)(int,uint32_t);
+    if(direction)nativeZoomRefreshTick=uint32_t(OSGetTime());
+    else nativeZoomRefreshTick=0;
     reinterpret_cast<SetScale>(setter)(wanted,0);
     zoomManager=wanted==-1?0:manager;zoomExpected=wanted;
     return true;
@@ -3402,6 +3405,20 @@ static void previewFinishTV(const LayoutToken& token) {
             if(map&&icon&&picture&&sourceDesc.surface.image) {
                 if(routeSourceLock.test_and_set())++publishBusy;
                 else {
+                    // During a manual zoom, a brief stock-resolution capture must not
+                    // replace a still-valid native HD frame from the same map session.
+                    // Do not renew its timestamp; normal fallback resumes after 80ms.
+                    // Each completed fresh HD render is published immediately.
+                    const auto zoom=nativeZoomRefreshTick.load();
+                    const bool hold=preview.sampledTier>=hdTierCount&&liveRoute&&hdRequested.load()&&
+                        hdFrameValid.load()&&interiorScene.load()<2&&!loadingMirrorState.load()&&!preGameMirror.load()&&
+                        zoom&&uint32_t(preview.finished)-zoom<=uint32_t(OSMillisecondsToTicks(250))&&
+                        published.serial&&published.epoch==generation&&published.pane==picture&&
+                        published.map==map&&published.icon==icon&&
+                        published.desc.surface.image==hdTargets[0].texture.surface.image&&
+                        hdSupportedSize(published.desc.surface.width,published.desc.surface.height)&&
+                        preview.finished>=published.tick&&preview.finished-published.tick<=OSMillisecondsToTicks(80);
+                    if(hold){routeSourceLock.clear();lock.clear();return;}
                     // Publish exactly the texture the native TV picture used in this pass.
                     // The DRC never re-resolves a mutable global tier for an older ticket.
                     published.desc=preview.sampledTier<hdTierCount?hdTargets[preview.sampledTier].texture:sourceDesc;
@@ -3844,7 +3861,7 @@ static void startIconPick(uintptr_t info) {
     p.y=iconTouchFlipY?-y:y;iconPickListening=true;
 }
 // Only the existing orthographic projection upload in the verified native
-// 480x270 map target is modified. Preserve the vertical extent and expand
+// 854x480 map target is modified. Preserve the vertical extent and expand
 // horizontal coverage; do not alter pane memory, target size or stock menus.
 static const void* widescreenMapProjection(uint32_t offset,uint32_t count,const void* data,float (&out)[16]) {
     if(count!=16||(offset!=28&&offset!=32)||!hdOwner()||!hdBound)return data;
@@ -7859,7 +7876,7 @@ static void activateSlate(bool manual) {
                 menuMirrorReady=scanReady;
                 menuFrameTick=0;if(!preGameMirror.load())menuCopyTick=0;
                 if(loadingMirrorReady)installLoadingFinalizerHook();
-                // Default to the fixed 480x270 native target at every zoom level.
+                // Default to the fixed 854x480 native target at every zoom level.
                 const bool hdDefault=markers&&installResolutionHooks()&&(resolutionHooks&0xFu)==0xFu;
                 if(hdDefault){hdCachePrevious=0;hdRequested=true;}
                 activationNotice=true;
@@ -8255,7 +8272,7 @@ ON_APPLICATION_START() {
     hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;
-    stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;zoomGate.clear();
+    stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;nativeZoomRefreshTick=0;zoomGate.clear();
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
