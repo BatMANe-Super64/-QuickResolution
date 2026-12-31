@@ -1,0 +1,24 @@
+name: Build native DisplayProbe
+on:
+  push:
+    branches: [experiment/chroma-preservation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --pull -t quickresolution-builder .
+      - run: |
+          docker run --rm -v "$PWD:/project" quickresolution-builder sh -lc '
+            make -f Makefile.displayprobe
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Super64-DisplayProbe-v1
+          path: |
+            DisplayProbe.wuhb
+            DisplayProbe.rpx
+          if-no-files-found: error
