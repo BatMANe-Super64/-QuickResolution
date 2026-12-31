@@ -8,15 +8,16 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/wut/share/wut_rules
 
-APP_NAME := DisplayProbe
-APP_SHORTNAME := DisplayProbe
+APP_NAME := ScalerProbe
+APP_SHORTNAME := ScalerProbe
 APP_AUTHOR := Super64
+export APP_NAME APP_SHORTNAME APP_AUTHOR
 
-TARGET   := DisplayProbe
-BUILD    := build-displayprobe
-SOURCES  := displayprobe
+TARGET   := ScalerProbe
+BUILD    := build-scalerprobe
+SOURCES  := native/scaler-probe
 DATA     :=
-INCLUDES := displayprobe
+INCLUDES := native/scaler-probe
 CONTENT  :=
 ICON     :=
 TV_SPLASH :=
@@ -27,7 +28,7 @@ CFLAGS   += $(INCLUDE) -D__WIIU__ -D__WUT__
 CXXFLAGS := $(CFLAGS) -std=c++20
 ASFLAGS  := -g $(ARCH)
 LDFLAGS  = -g $(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
-LIBS     := -lwhb -lwut
+LIBS     := -lwut
 LIBDIRS  := $(PORTLIBS) $(WUT_ROOT)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
@@ -57,9 +58,10 @@ export LIBPATHS   := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 .PHONY: all clean
 all: $(BUILD)
 
+.PHONY: $(BUILD)
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
-	@$(MAKE) --no-print-directory -C $@ -f $(CURDIR)/Makefile.displayprobe
+	@$(MAKE) --no-print-directory -C $@ -f $(CURDIR)/Makefile.scalerprobe
 
 clean:
 	@echo "Cleaning build outputs..."

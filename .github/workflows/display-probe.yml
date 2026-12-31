@@ -1,4 +1,4 @@
-name: Build native DisplayProbe
+name: Build ScalerProbe
 on:
   push:
     branches: [experiment/chroma-preservation]
@@ -8,17 +8,43 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: ghcr.io/wiiu-env/devkitppc:20260225
     steps:
       - uses: actions/checkout@v4
-      - run: docker build --pull -t quickresolution-builder .
-      - run: |
-          docker run --rm -v "$PWD:/project" quickresolution-builder sh -lc '
-            make -f Makefile.displayprobe
-          '
+      - name: Verify WUT and compile
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$DEVKITPRO/devkitPPC/bin:$DEVKITPRO/tools/bin:$PATH"
+          command -v powerpc-eabi-g++
+          test -f "$DEVKITPRO/wut/share/wut_rules"
+          make -f Makefile.scalerprobe clean
+          make -f Makefile.scalerprobe -j2
+          test -s ScalerProbe.rpx
+          test -s ScalerProbe.wuhb
+          sha256sum ScalerProbe.rpx ScalerProbe.wuhb > SHA256SUMS.txt
+      - name: Detect application version
+        id: version
+        shell: bash
+        run: |
+          version=$(grep -oE 'ScalerProbe v[0-9]+\.[0-9]+\.[0-9]+' native/scaler-probe/main.cpp | head -n 1 | cut -d ' ' -f 2)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: Super64-DisplayProbe-v1
+          name: ScalerProbe-${{ steps.version.outputs.version }}
           path: |
-            DisplayProbe.wuhb
-            DisplayProbe.rpx
+            ScalerProbe.rpx
+            ScalerProbe.wuhb
+            SHA256SUMS.txt
           if-no-files-found: error
+        id: upload
+      - name: Recover WUHB if artifact storage is unavailable
+        if: failure() && steps.upload.outcome == 'failure' && steps.version.outputs.version == 'v0.9.63'
+        shell: bash
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          sha256sum ScalerProbe.wuhb
+          gzip -cn ScalerProbe.wuhb | base64 -w 2048 | sed 's/^/WUHB63 /'

@@ -1,0 +1,1258 @@
+// ScalerProbe v0.9.63 — Passive TV and DRC pipeline mapping.
+#include <coreinit/screen.h>
+#include <coreinit/foreground.h>
+#include <coreinit/time.h>
+#include <coreinit/thread.h>
+#include <proc_ui/procui.h>
+#include <vpad/input.h>
+#include <whb/sdcard.h>
+#include <malloc.h>
+#include <cstdio>
+#include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <unistd.h>
+#include <initializer_list>
+
+static uint32_t save_callback(void*) { OSSavesDone_ReadyToRelease(); return 0; }
+static unsigned page=13;
+static unsigned patternPage=1; // new read-only chroma validation pages
+// Diagnostic build: no experimental MMIO writes reachable from controls.
+static constexpr bool readOnly=true;
+static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
+static void drawMathReference(decltype(SCREEN_TV) screen,unsigned w,unsigned h);
+// The original OSScreen path uses a 1280x720 TV source and 854x480 DRC.
+// TV pixel tests therefore require 720p output (not an upscaled 1080p signal).
+static constexpr uint32_t chartGrey(unsigned v){return v*0x01010100u|255u;}
+static constexpr uint32_t chartMagenta=0xFF00FFFFu,chartGreen=0x006600FFu;
+static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
+    const unsigned yy=y-72,hh=h-72;
+    const uint32_t bars[]={0xFFFFFFFFu,0xFFFF00FFu,0x00FFFFFFu,0x00FF00FFu,0xFF00FFFFu,0xFF0000FFu,0x0000FFFFu,0x000000FFu};
+    if(patternPage==0){
+        unsigned band=yy*6/hh,v=x*255/(w-1);
+        return band==0?bars[x*8/w]:band==1?chartGrey(v):band==2?(v<<24|255u):band==3?(v<<16|255u):band==4?(v<<8|255u):chartGrey((x*16/w)*17);
+    }
+    if(patternPage==1){
+        // Columns: 1/2/4 source pixels. Rows: vertical/horizontal/checker.
+        const unsigned col=x*3/w,row=yy*3/hh,step=1u<<col;
+        const unsigned x0=(col*w+2)/3,y0=(row*hh+2)/3;
+        const unsigned x1=((col+1)*w+2)/3,y1=((row+1)*hh+2)/3;
+        const unsigned lx=x-x0,ly=yy-y0,cw=x1-x0,ch=y1-y0;
+        if(lx<2||ly<2||lx+2>=cw||ly+2>=ch)return chartGrey(29);
+        const bool mono=ly>=ch*3/4;
+        const unsigned cy=mono?ly-ch*3/4:ly;
+        const unsigned bit=(row==0?lx/step:row==1?cy/step:lx/step+cy/step)&1;
+        return mono?(bit?chartGrey(255):chartGrey(0)):(bit?chartGreen:chartMagenta);
+    }
+    if(patternPage==2){
+        static constexpr unsigned levels[2][16]={{0,1,2,3,4,6,8,10,12,15,16,17,18,20,24,32},{223,231,235,236,237,239,241,243,245,247,249,250,251,253,254,255}};
+        const unsigned row=yy*3/hh;
+        return chartGrey(row<2?levels[row][x*16/w]:x*255/(w-1));
+    }
+    // Single-pixel colour impulses on near-matched Rec.709 luma gray.
+    const unsigned col=x*2/w,row=yy*2/hh;
+    const unsigned x0=(col*w+1)/2,y0=(row*hh+1)/2;
+    const unsigned cw=((col+1)*w+1)/2-x0,ch=((row+1)*hh+1)/2-y0;
+    const unsigned lx=x-x0,ly=yy-y0;
+    if(lx<2||ly<2||lx+2>=cw||ly+2>=ch)return chartGrey(29);
+    const unsigned along=row?ly:lx,extent=row?ch:cw;
+    for(unsigned i=0;i<3;i++){
+        const unsigned start=(i+1)*extent/4;
+        if(along>=start && along<start+(1u<<i))return col?chartGreen:chartMagenta;
+    }
+    return chartGrey(73);
+}
+static void draw(const char* msg) {
+ for(auto screen:{SCREEN_TV,SCREEN_DRC}) {
+  const unsigned w=screen==SCREEN_TV?1280:854,h=screen==SCREEN_TV?720:480;
+  OSScreenClearBufferEx(screen,0x242424FFu);
+  for(unsigned y=72;y<h;y++)for(unsigned x=0;x<w;x++)OSScreenPutPixelEx(screen,x,y,chartPixel(x,y,w,h));
+  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX"};
+  char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
+  OSScreenPutFontEx(screen,1,0,line);
+  OSScreenPutFontEx(screen,1,1,msg);
+  OSScreenPutFontEx(screen,1,2,"MINUS page | A map | X extended | HOME exit");
+  OSScreenFlipBuffersEx(screen);
+ }
+}
+static bool journal(FILE* f) { return fflush(f)==0 && fsync(fileno(f))==0; }
+static bool chromaProbe(FILE* f) {
+    const uintptr_t offsets[] = {0x613Cu,0x6140u,0x65B8u,0x65BCu,0x65C8u,0x65DCu};
+    for (unsigned bank=0; bank<2; ++bank) {
+        for (auto offset : offsets) {
+            uintptr_t addr=0xFC200000u+bank*0x800u+offset;
+            fprintf(f,"CHROMA BEFORE bank=%u addr=%08lX\n",bank,(unsigned long)addr);
+            if (!journal(f)) return false;
+            asm volatile("sync" ::: "memory");
+            uint32_t value=*reinterpret_cast<volatile const uint32_t*>(addr);
+            asm volatile("eieio" ::: "memory");
+            fprintf(f,"CHROMA AFTER bank=%u addr=%08lX raw=%08lX\n",bank,(unsigned long)addr,(unsigned long)value);
+            if(offset==0x613Cu) fprintf(f,"CHROMA mode=%u\n",(unsigned)(value&3u));
+            if (!journal(f)) return false;
+        }
+    }
+    fprintf(f,"CHROMA COMPLETE\n");
+    return journal(f);
+}
+static bool probe(FILE* f) {
+    const struct { const char* name; uintptr_t addr; } regs[] = {
+        {"VIEWPORT",0xFC206580u},{"ENABLE",0xFC206590u},
+        {"TAPS",0xFC206594u},{"AUTO",0xFC2065A4u},
+        {"H_FILTER",0xFC2065B0u},{"V_FILTER",0xFC2065C0u}
+    };
+    for (const auto& r : regs) {
+        char msg[96];
+        snprintf(msg,sizeof(msg),"Reading %s %08lX",r.name,(unsigned long)r.addr);
+        draw(msg);
+        fprintf(f,"BEFORE %s %08lX\n",r.name,(unsigned long)r.addr);
+        if (!journal(f)) return false;
+        asm volatile("sync" ::: "memory");
+        uint32_t value=*reinterpret_cast<volatile const uint32_t*>(r.addr);
+        asm volatile("eieio" ::: "memory");
+        fprintf(f,"AFTER %s %08lX\n",r.name,(unsigned long)value);
+        if (!journal(f)) return false;
+    }
+    fprintf(f,"COMPLETE\n");
+    return journal(f);
+}
+static constexpr uintptr_t H=0xFC2065B0u, V=0xFC2065C0u;
+static uint32_t oldH=0, oldV=0;
+static bool active=false;
+static bool coeffActive=false;
+static constexpr uintptr_t CI=0xFC206578u, CD=0xFC20657Cu;
+static uint32_t savedIndex=0;
+static uint32_t original[2][9][2]{};
+static OSTime deadline=0;
+static constexpr uintptr_t EN=0xFC206590u,TAP=0xFC206594u;
+static bool expanded=false, backed=false;
+static unsigned nPairs=0;
+static uint32_t expandedStock[4][9][4]{};
+static uint32_t expandedMode=0;
+static unsigned countPairs(unsigned b) { return b==3?2:nPairs; }
+static uint32_t rd(uintptr_t a) {
+    asm volatile("sync" ::: "memory");
+    uint32_t v=*reinterpret_cast<volatile const uint32_t*>(a);
+    asm volatile("eieio" ::: "memory");
+    return v;
+}
+static void wr(uintptr_t a,uint32_t v) {
+    if(readOnly) return;
+    *reinterpret_cast<volatile uint32_t*>(a)=v;
+    asm volatile("eieio; sync" ::: "memory");
+}
+static bool readWord(uint32_t idx,uint32_t& value) {
+    wr(CI,idx); if(rd(CI)!=idx) return false;
+    value=rd(CD); return true;
+}
+// Read all selector candidates, including aliases; never write coefficient data.
+static bool snapshot(uint32_t (&out)[4][9][4],uint32_t (&next)[4][9][4]) {
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) {
+        if(!readWord((b<<16)|(p<<8)|k,out[b][p][k])) return false;
+        next[b][p][k]=rd(CI);
+    }
+    return true;
+}
+static bool putField(uint32_t idx,uint32_t value,uint32_t strobe) {
+    wr(CI,idx); if(rd(CI)!=idx) return false;
+    wr(CD,(value&0x3fff3fffu)|strobe);
+    return true;
+}
+static uint32_t baseline[4][9][4]{}, baselineNext[4][9][4]{};
+static uint32_t baselineIndex=0;
+static bool trialActive=false;
+static OSTime trialEnd=0;
+// Read-only candidate register window; names/encoding not yet established.
+static void geometry(FILE* f,const char* stage) {
+    for(uint32_t index=0x1960;index<=0x1976;index++) {
+        uintptr_t addr=0xFC200000u+index*4u;
+        fprintf(f,"GEOMETRY %s %04lX %08lX\n",stage,(unsigned long)index,(unsigned long)rd(addr));
+    }
+    journal(f);
+}
+// Candidate AVIVO LUT control addresses; no indexed data-port reads or writes.
+// Only LUT interface selectors may be written. Never write LUT RAM or calibration controls.
+// Read-only candidate transform snapshot. No selector or coefficient writes.
+static bool matrixCapture(FILE* f) {
+    constexpr uintptr_t base=0xFC200000u;
+    const unsigned regs[]={0x184F,0x1850,0x1880,0x1881,0x1882,0x1883,0x1884,0x1885,0x1886,0x1887,0x1888,0x1889,0x188A,0x188B,0x188C,0x18E0,0x18E1,0x18E2,0x18E3,0x18E4,0x18E5,0x18E6,0x18E7,0x18E8,0x18E9,0x18EA,0x18EB,0x18EC};
+    constexpr unsigned count=sizeof(regs)/sizeof(regs[0]);
+    uint32_t values[2][2][count]{};
+    unsigned mismatches=0;
+    fprintf(f,"MATRIX CAPTURE BEGIN READ_ONLY 1\n");
+    if(!journal(f)) return false;
+    for(unsigned pass=0;pass<2;pass++) for(unsigned bank=0;bank<2;bank++) for(unsigned i=0;i<count;i++) {
+        unsigned reg=regs[i]+bank*0x200;
+        uintptr_t addr=base+4*reg;
+        fprintf(f,"MATRIX BEFORE BANK %u PASS %u REG %04X ADDR %08lX\n",bank,pass,reg,(unsigned long)addr);
+        if(!journal(f)) return false;
+        values[pass][bank][i]=rd(addr);
+        fprintf(f,"MATRIX AFTER BANK %u PASS %u REG %04X RAW %08lX\n",bank,pass,reg,(unsigned long)values[pass][bank][i]);
+        if(!journal(f)) return false;
+    }
+    for(unsigned bank=0;bank<2;bank++) for(unsigned i=0;i<count;i++) {
+        bool same=values[0][bank][i]==values[1][bank][i];
+        if(!same) mismatches++;
+        fprintf(f,"MATRIX COMPARE BANK %u REG %04X FIRST %08lX SECOND %08lX SAME %u\n",bank,regs[i]+bank*0x200,(unsigned long)values[0][bank][i],(unsigned long)values[1][bank][i],unsigned(same));
+    }
+    fprintf(f,"MATRIX CAPTURE END READS %u MISMATCHES %u WRITES 0\n",4*count,mismatches);
+    return journal(f) && mismatches==0;
+}
+
+static bool colourCapture(FILE* f) {
+    constexpr uintptr_t base=0xFC200000u;
+    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926};
+    uint32_t saved[4]{}, table[2][2][256]{};
+    for(unsigned j=0;j<4;j++) saved[j]=rd(base+4*regs[j]);
+    if(saved[0]>1 || saved[1]>1 || saved[2]>255 || saved[3]>1) return false;
+    auto select=[&](unsigned reg,uint32_t v) {
+        if(reg!=0x1920 && reg!=0x1921 && reg!=0x1922 && reg!=0x1926) return false;
+        *reinterpret_cast<volatile uint32_t*>(base+4*reg)=v;
+        asm volatile("eieio; sync" ::: "memory");
+        return rd(base+4*reg)==v;
+    };
+    fprintf(f,"LUT SELECTOR SNAPSHOT %08lX %08lX %08lX %08lX\n",(unsigned long)saved[0],(unsigned long)saved[1],(unsigned long)saved[2],(unsigned long)saved[3]);
+    if(!journal(f)) return false;
+    bool ok=true;
+    for(unsigned bank=0;bank<2 && ok;bank++) {
+        fprintf(f,"LUT READ BEGIN BANK %u\n",bank);
+        if(!journal(f)){ok=false;break;}
+        ok=select(0x1920,bank)&&select(0x1926,bank)&&select(0x1921,0);
+        for(unsigned pass=0;pass<2 && ok;pass++) {
+            ok=select(0x1922,0);
+            for(unsigned i=0;i<256 && ok;i++) table[bank][pass][i]=rd(base+4*0x1925);
+            fprintf(f,"LUT STREAM BANK %u PASS %u END_INDEX %08lX\n",bank,pass,(unsigned long)rd(base+4*0x1922));
+        }
+        if(ok) {
+            ok=select(0x1921,1)&&select(0x1922,0);
+            for(unsigned i=0;i<384 && ok;i++) {
+                uint32_t v=rd(base+4*0x1924);
+                fprintf(f,"LUT PWL BANK %u ACCESS %u RAW %08lX INDEX %08lX\n",bank,i,(unsigned long)v,(unsigned long)rd(base+4*0x1922));
+            }
+        }
+    }
+    bool restored=true;
+    for(unsigned j=0;j<4;j++) if(!select(regs[j],saved[j])) restored=false;
+    for(unsigned j=0;j<4;j++) if(rd(base+4*regs[j])!=saved[j]) restored=false;
+    fprintf(f,"LUT SELECTORS RESTORED %u READ_OK %u\n",unsigned(restored),unsigned(ok));
+    if(ok) for(unsigned bank=0;bank<2;bank++) {
+        unsigned mismatch=0, nonzero=0, distinct=0;
+        for(unsigned i=0;i<256;i++) {
+            uint32_t v=table[bank][0][i];
+            if(v!=table[bank][1][i]) mismatch++;
+            if(v) nonzero++;
+            if(i && v!=table[bank][0][i-1]) distinct++;
+            fprintf(f,"LUT STOCK %u %u %08lX %08lX\n",bank,i,(unsigned long)v,(unsigned long)table[bank][1][i]);
+        }
+        fprintf(f,"LUT BANK %u MISMATCH %u NONZERO %u TRANSITIONS %u\n",bank,mismatch,nonzero,distinct);
+        if(mismatch || !distinct) ok=false;
+    }
+    return journal(f)&&ok&&restored;
+}
+
+// GamePad-only chroma-zero trial; preserve stock luma and offsets.
+static constexpr unsigned monoSlots[]={1,2,3,9,10,11};
+static constexpr uint32_t monoStock[]={1,0x7020,0x80009A20,0x8000F5C0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0x8000E640,0x8000A9A0,0x7020,0x02000000};
+static uint32_t monoTarget[13]{};
+static bool monoActive=false,monoFault=false;
+static OSTime monoEnd=0;
+static uintptr_t monoAddr(unsigned i){return 0xFC200000u+4*(0x1AE0+i);}
+static void monoWrite(unsigned i,uint32_t v){
+    for(unsigned slot:monoSlots) if(i==slot) {
+        *reinterpret_cast<volatile uint32_t*>(monoAddr(i))=v;
+        asm volatile("eieio; sync" ::: "memory");
+        return;
+    }
+}
+static bool monoVerify(FILE* f,bool candidate){
+    bool ok=true;
+    for(unsigned i=0;i<13;i++){
+        uint32_t want=monoStock[i];
+        if(candidate) want=monoTarget[i];
+        uint32_t got=rd(monoAddr(i));
+        fprintf(f,"MONO VERIFY REG %04X WANT %08lX GOT %08lX\n",0x1AE0+i,(unsigned long)want,(unsigned long)got);
+        ok=(want==got)&&ok;
+    }
+    return journal(f)&&ok;
+}
+static bool monoRestore(FILE* f){
+    if(!monoActive) return !monoFault;
+    for(unsigned slot:monoSlots) monoWrite(slot,monoStock[slot]);
+    bool ok=monoVerify(f,false);
+    monoActive=false; monoFault=!ok;
+    fprintf(f,"MONO RESTORE VERIFIED %u\n",unsigned(ok));journal(f);
+    return ok;
+}
+static const char* monoTest(FILE* f,unsigned percent){
+    if(monoActive||monoFault) return "Mono refused";
+    if(rd(0xFC206940u)!=1 || !monoVerify(f,false)||!monoVerify(f,false)) return "Mono stock guard refused";
+    if(percent!=0 && percent!=65 && percent!=130 && percent!=175) return "Invalid saturation";
+    for(unsigned i=0;i<13;i++) monoTarget[i]=monoStock[i];
+    for(unsigned slot:monoSlots) {
+        uint32_t raw=monoStock[slot];
+        // Candidate sign-magnitude format, preserve sign and quantize to stock 32-unit granularity.
+        uint32_t mag=raw&0x7fffffffu;
+        uint32_t scaled=((mag/32*percent+50)/100)*32;
+        if(scaled>0x1ffffu) return "Chroma range refused";
+        monoTarget[slot]=scaled?((raw&0x80000000u)|scaled):0;
+    }
+    fprintf(f,"MONO BEGIN DRC ONLY 10 SECOND TRIAL SATURATION %u\n",percent);
+    if(!journal(f)) return "Journal failed";
+    monoActive=true;
+    monoEnd=OSGetTime()+OSMillisecondsToTicks(10000);
+    for(unsigned slot:monoSlots) monoWrite(slot,monoTarget[slot]);
+    if(!monoVerify(f,true)) return monoRestore(f)?"Mono rejected - stock verified":"Mono restore failed - reboot";
+    return percent==0?"Silver Screen 10s":percent==65?"Soft Cinema 10s":percent==130?"Vivid Natural 10s":"Technicolor 10s";
+}
+
+namespace linkedLab {
+static FILE* logFile=nullptr;
+static void colourWrite(uintptr_t a,uint32_t v) {
+ const unsigned r=(a-0xFC200000u)/4;
+ if(a<0xFC200000u || (a&3) || !(r==0x1920||r==0x1921||r==0x1922||r==0x1924||r==0x1926||r==0x1927||(r>=0x18E0&&r<=0x18EC)||(r>=0x1AE1&&r<=0x1AEC))) return;
+ if(logFile) fprintf(logFile,"QR WRITE %04X %08lX\n",r,(unsigned long)v);
+ *reinterpret_cast<volatile uint32_t*>(a)=v; asm volatile("eieio; sync" ::: "memory");
+}
+static constexpr uintptr_t lut(unsigned r) { return 0xFC200000u+4*r; }
+ static uint32_t colourStock[2][384]{}, colourCurrent[384]{};
+ static bool colourActive=false, colourFault=false, colourPending=false;
+ static bool colourQueued=false;
+ static unsigned pendingColour=0;
+ static const char* colourStatus="Colour: stock";
+ static bool colourTransfer(unsigned bank,uint32_t* data,bool write) {
+   const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
+   uint32_t saved[5]; for(unsigned i=0;i<5;i++) saved[i]=rd(lut(regs[i]));
+   if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) {colourStatus="Colour: selector snapshot refused";return false;}
+   if(bank>1||rd(lut(0x1930+bank*0x200))!=0x10101u) {colourStatus="Colour: LUT control mismatch";return false;}
+   auto set=[](unsigned r,uint32_t v){colourWrite(lut(r),v);return rd(lut(r))==v;};
+   bool ok=set(0x1920,bank)&&set(0x1926,bank)&&set(0x1921,1)&&set(0x1922,0);
+   if(!ok) colourStatus="Colour: selector setup failed";
+   if(write&&ok) ok=set(0x1927,63);
+   if(ok) for(unsigned i=0;i<384;i++) {
+     if(write) colourWrite(lut(0x1924),data[i]); else data[i]=rd(lut(0x1924));
+   }
+   if(rd(lut(0x1922))!=0) {colourStatus="Colour: LUT index did not wrap";ok=false;}
+   for(unsigned i=0;i<5;i++) ok=set(regs[i],saved[i])&&ok;
+   return ok;
+ }
+ static bool colourEqual(const uint32_t* a,const uint32_t* b) {
+   for(unsigned i=0;i<384;i++) if(a[i]!=b[i]) return false;
+   return true;
+ }
+ // Silver Screen: independently validated TV and DRC matrix configurations.
+ static bool matrixActive=false, lutActive=false;
+ static uint32_t matrixCurrent[2][13]{};
+ static constexpr uint32_t matrixStock[2][13]={{0},{1,0x7020,0x80009A20,0x8000F5C0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0x8000E640,0x8000A9A0,0x7020,0x02000000}};
+ static constexpr uint32_t matrixMono[2][13]={{1,0x5560,0x5540,0x5560,0,0x5560,0x5540,0x5560,0,0x5560,0x5540,0x5560,0},{1,0,0,0,0x02000000,0x2EA0,0x9CC0,0xFE0,0x86898000,0,0,0,0x02000000}};
+ static constexpr unsigned matrixChroma[]={1,2,3,9,10,11};
+ static uintptr_t matrixAddr(unsigned b,unsigned i){return lut(0x18E0+b*0x200+i);}
+ static bool matrixMatch(const uint32_t (&want)[2][13]){
+   bool ok=true;
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) ok=(rd(matrixAddr(b,i))==want[b][i])&&ok;
+   return ok;
+ }
+ static bool restoreMatrix(){
+   colourWrite(matrixAddr(0,0),0);
+   for(unsigned i=1;i<13;i++) colourWrite(matrixAddr(0,i),0);
+   for(unsigned i=1;i<13;i++) if(rd(matrixAddr(1,i))!=matrixStock[1][i]) colourWrite(matrixAddr(1,i),matrixStock[1][i]);
+   bool ok=matrixMatch(matrixStock);
+   matrixActive=!ok;colourActive=matrixActive||lutActive;colourFault=!ok;
+   colourStatus=ok?"Colour: both matrices stock verified":"Matrix recovery failed - reboot";
+   return ok;
+ }
+ static bool applyMatrix(unsigned p){
+   if(rd(lut(0x1850))!=0||rd(lut(0x1A50))!=1||!matrixMatch(matrixStock)||!matrixMatch(matrixStock)){
+     colourStatus="Matrix: stock guard refused";return false;
+   }
+   for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
+   // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
+   if(p>=18 && p<=20){
+     const double sat=p==18?0.65:p==19?1.15:1.30;
+     for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++) {
+       unsigned i=1+4*row+c;
+       double v=sat*(row==c?1.0:0.0)+(1.0-sat)/3.0;
+       int q=int(std::round(v*2048.0))*32;
+       matrixCurrent[0][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
+     }
+     for(unsigned i:matrixChroma){uint32_t raw=matrixStock[1][i];int q=int(raw&0xffffu)-(raw&0x80000000u?65536:0);q=int(std::round(q*sat/32.0))*32;matrixCurrent[1][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);}
+   }
+   matrixActive=true;colourActive=true;
+   for(unsigned i=1;i<13;i++) colourWrite(matrixAddr(0,i),matrixCurrent[0][i]);
+   colourWrite(matrixAddr(0,0),1);
+   for(unsigned i:matrixChroma) colourWrite(matrixAddr(1,i),matrixCurrent[1][i]);
+   if(!matrixMatch(matrixCurrent)){
+     bool ok=restoreMatrix();
+     if(ok) colourStatus="Matrix rejected - stock verified";
+     return false;
+   }
+   colourStatus="Colour: both matrices verified";return true;
+ }
+ static bool rollbackColour() {
+   uint32_t check[384]{};
+   bool ok=true;
+   for(unsigned b=0;b<2;b++) { bool wrote=colourTransfer(b,colourStock[b],true); ok=wrote&&ok; }
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,colourStock[b]); ok=verified&&ok; }
+   lutActive=!ok; colourActive=matrixActive||lutActive; colourFault=!ok;
+   colourStatus=ok?"Colour: both stock verified":"Colour recovery failed - reboot";
+   return ok;
+ }
+ static bool restoreColour() {
+   if(!colourActive) return !colourFault;
+   if(colourFault) return false;
+   if(matrixActive) {
+     if(!matrixMatch(matrixCurrent)){colourFault=true;colourStatus="Matrix changed externally - reboot";return false;}
+     if(lutActive) { uint32_t check[384]{}; for(unsigned b=0;b<2;b++) if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)){colourFault=true;colourStatus="LUT changed externally - reboot";return false;} }
+     if(!restoreMatrix()) return false;
+     if(!lutActive) return true;
+   }
+   uint32_t check[384]{};
+   for(unsigned b=0;b<2;b++) {
+     if(!colourTransfer(b,check,false)||!colourEqual(check,colourCurrent)) {
+       colourFault=true; colourStatus="Colour changed externally - reboot"; return false;
+     }
+   }
+   return rollbackColour();
+ }
+ static bool applyColour(unsigned p) {
+   if(colourFault||!restoreColour()) return false;
+   if(!p) return true;
+   if(p==15 || (p>=18 && p<=20)) return applyMatrix(p);
+   if(p>21) return false;
+   uint32_t check[384]{}, target[384]{};
+   for(unsigned b=0;b<2;b++) {
+     if(!colourTransfer(b,colourStock[b],false)||!colourTransfer(b,check,false)) return false;
+     if(!colourEqual(check,colourStock[b])) {colourStatus="Colour: capture mismatch";return false;}
+     for(unsigned i=0;i<384;i++) {
+       unsigned j=i/3;
+       uint32_t expected=((j==127?448u:512u)<<16)|(j*512u);
+       if(colourStock[b][i]!=expected) {colourStatus="Colour: non-stock LUT refused";return false;}
+     }
+   }
+   unsigned q[3][129]{};
+   // Experimental RGB slot order; verify with a primary-colour test on both outputs.
+   for(unsigned c=0;c<3;c++) {
+   for(unsigned i=0;i<=128;i++) {
+     double x=double(i)/128.0,y=x;
+     if(p==1) y=std::pow(x,0.85);
+     if(p==2) y=std::pow(x,1.15);
+     if(p==3) y=x+0.20*x*(1-x)*(2*x-1);
+     if(p==6) y=x*x*(3-2*x);
+     if(p==21) y=x+0.65*x*(1-x)*(2*x-1);
+     if(p==4||p==5) y=x+(p==4?0.30:0.55)*x*(1-x)*(1.5-x);
+     if(p>=8 && p<=11) {
+       static constexpr double shadow[4][3]={{0.65,0.25,-0.85},{-0.85,0.15,0.75},{0.45,-0.55,0.65},{-0.85,0.55,0.75}};
+       static constexpr double light[4][3]={{0.85,0.35,-0.75},{-0.65,0.25,0.85},{0.75,0.15,0.35},{0.85,0.15,-0.75}};
+       y=x+x*(1-x)*(shadow[p-8][c]*(1-x)+light[p-8][c]*x);
+     }
+     if(p>=12 && p<=14 && c==p-12) y=x*x*x;
+     if(p==16 || p==17) { const double tone[3]={1.0,0.83,0.62}; y=(p==16?x:x*x*(3-2*x))*tone[c]; }
+     if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
+     q[c][i]=unsigned(std::round(y*1023.0))*64u;
+     if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
+   }
+   }
+   for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=((q[c][i+1]-q[c][i])<<16)|q[c][i];
+   // Descending staircase with zero delta avoids assuming signed slope support.
+   if(p==7) for(unsigned i=0;i<128;i++) for(unsigned c=0;c<3;c++) target[3*i+c]=(1023u-(i*1023u+63u)/127u)*64u;
+   if((p==16||p==17)&&!applyMatrix(15)) return false;
+   if(p==21&&!applyMatrix(19)) return false;
+   lutActive=true;
+   bool ok=true;
+   for(unsigned b=0;b<2&&ok;b++) ok=colourTransfer(b,target,true);
+   for(unsigned b=0;b<2;b++) { bool verified=colourTransfer(b,check,false)&&colourEqual(check,target); ok=verified&&ok; }
+   if(!ok) {
+     bool recovered=rollbackColour();
+     if(matrixActive) {bool m=restoreMatrix(); recovered=m&&recovered; colourFault=!recovered;}
+     colourStatus=recovered?"Colour rejected - both stock restored":"Colour recovery failed - reboot"; return false;
+   }
+   for(unsigned i=0;i<384;i++) colourCurrent[i]=target[i];
+   colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
+ }
+ 
+// Native dc.rpl diagonal path: gain .25, offset -512*.25.
+static bool nativeTV(unsigned profile){
+ if(colourFault||!restoreColour()||rd(lut(0x1850))!=0||rd(lut(0x1A50))!=1||!matrixMatch(matrixStock)) return false;
+ for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixStock[b][i];
+ matrixCurrent[0][0]=1;
+ for(unsigned row=0;row<3;row++){
+   matrixCurrent[0][1+5*row]=profile>=23?0x10000:0x4000;
+   matrixCurrent[0][4+4*row]=profile>=23?0x86000000:0x87800000;
+ }
+ if(profile>=24){
+   // Preserve the original equal-weight Silver Screen transform.
+   for(unsigned row=0;row<3;row++) for(unsigned c=0;c<3;c++)
+     matrixCurrent[0][1+4*row+c]=matrixMono[0][1+4*row+c];
+   for(unsigned i:matrixChroma) matrixCurrent[1][i]=matrixMono[1][i];
+   // Equal-weight candidates: preserve native row sum or match TV unity sum.
+   if(profile==25){matrixCurrent[1][5]=0x4920;matrixCurrent[1][6]=0x4900;matrixCurrent[1][7]=0x4920;}
+   if(profile==26){matrixCurrent[1][5]=0x5560;matrixCurrent[1][6]=0x5540;matrixCurrent[1][7]=0x5560;}
+   // Single-slot diagnostics preserve total native gain.
+   if(profile>=27&&profile<=29) for(unsigned c=0;c<3;c++) matrixCurrent[1][5+c]=(c==profile-27?0xDB40:0);
+ }
+ fprintf(logFile,"NATIVE TV PROFILE %u DIAGONAL %08lX OFFSET %08lX DRC MONO IF PROFILE 24\n",profile,(unsigned long)matrixCurrent[0][1],(unsigned long)matrixCurrent[0][4]);
+ if(!journal(logFile)) return false;
+ matrixActive=true;colourActive=true;
+ for(unsigned i=1;i<13;i++) colourWrite(matrixAddr(0,i),matrixCurrent[0][i]);
+ colourWrite(matrixAddr(0,0),1);
+ if(profile>=24) for(unsigned i=1;i<13;i++) if(matrixCurrent[1][i]!=matrixStock[1][i]) colourWrite(matrixAddr(1,i),matrixCurrent[1][i]);
+ if(!matrixMatch(matrixCurrent)){restoreMatrix();return false;}
+ colourStatus=profile==24?"Silver Screen linked matrix verified":"Native TV diagonal verified; DRC stock";return true;
+}
+static unsigned selected=25;
+static OSTime end=0;
+static char label[100];
+static bool snapshot(FILE* f,const char* phase) {
+ logFile=f; bool ok=true;
+ fprintf(f,"QR SNAPSHOT %s PROFILE %u\n",phase,selected);
+ for(unsigned b=0;b<2;b++){
+  for(unsigned i=0;i<13;i++){
+   uint32_t a=rd(matrixAddr(b,i)),v=rd(matrixAddr(b,i));
+   fprintf(f,"MATRIX BANK %u SLOT %u RAW %08lX REPEAT %08lX\n",b,i,(unsigned long)a,(unsigned long)v);
+   ok=(a==v)&&ok;
+  }
+  for(unsigned r=0x1930;r<=0x1936;r++) fprintf(f,"QR RANGE BANK %u REG %04X RAW %08lX\n",b,r+b*0x200,(unsigned long)rd(lut(r+b*0x200)));
+ }
+ fprintf(f,"DRC LUMA RAW SUM %lu\n",(unsigned long)(rd(matrixAddr(1,5))+rd(matrixAddr(1,6))+rd(matrixAddr(1,7))));
+ return journal(f)&&ok;
+}
+static bool stop(FILE* f) {
+ if(!colourActive) return !colourFault;
+ logFile=f;
+ bool ok=restoreColour();
+ bool captured=snapshot(f,"RESTORED");
+ fprintf(f,"QR RESTORE %u CAPTURE %u\n",unsigned(ok),unsigned(captured));journal(f);
+ return ok&&captured;
+}
+static const char* run(FILE* f) {
+ logFile=f;
+ if(!stop(f)||colourFault||!snapshot(f,"BEFORE")) return "QR stock capture refused";
+ bool ok=selected>=22?nativeTV(selected):applyColour(selected);
+ bool captured=snapshot(f,"AFTER");
+ fprintf(f,"QR APPLY %u CAPTURE %u STATUS %s\n",unsigned(ok),unsigned(captured),colourStatus);journal(f);
+ if(!ok||!captured){stop(f);return "QR trial refused - see log";}
+ end=OSGetTime()+OSMillisecondsToTicks(30000);
+ snprintf(label,sizeof(label),"QR profile %u active - B restores",selected);return label;
+}
+}
+static bool tvMonoActive=false,tvMonoFault=false;
+static unsigned tvMode=0;
+static void tvModeWrite(unsigned v){ *reinterpret_cast<volatile uint32_t*>(0xFC206140u)=v; asm volatile("eieio; sync" ::: "memory"); }
+static OSTime tvMonoEnd=0;
+static uint32_t tvMonoTarget[13]{};
+static void tvMonoWrite(unsigned i,uint32_t v){
+    if(i>=13) return;
+    *reinterpret_cast<volatile uint32_t*>(0xFC206380u+4*i)=v;
+    asm volatile("eieio; sync" ::: "memory");
+}
+static bool tvMonoVerify(FILE* f,bool candidate){
+    bool ok=true;
+    for(unsigned i=0;i<13;i++){
+        uint32_t want=candidate?tvMonoTarget[i]:0;
+        uint32_t got=rd(0xFC206380u+4*i);
+        fprintf(f,"TV MONO REG %04X WANT %08lX GOT %08lX\n",0x18E0+i,(unsigned long)want,(unsigned long)got);
+        ok=(want==got)&&ok;
+    }
+    uint32_t mode=rd(0xFC206140u);
+    fprintf(f,"TV MODE WANT %u GOT %08lX\n",candidate?tvMode:0u,(unsigned long)mode);
+    return journal(f)&&ok&&mode==(candidate?tvMode:0u);
+}
+static bool tvMonoRestore(FILE* f){
+    if(!tvMonoActive) return !tvMonoFault;
+    tvMonoWrite(0,0);
+    tvModeWrite(0);
+    for(unsigned i=1;i<13;i++) tvMonoWrite(i,0);
+    bool ok=tvMonoVerify(f,false);
+    tvMonoActive=false;tvMonoFault=!ok;
+    fprintf(f,"TV MONO RESTORE VERIFIED %u\n",unsigned(ok));journal(f);
+    return ok;
+}
+static uint32_t calGain=0x4000u;
+static uint32_t calChroma=0x4000u;
+static bool calChromaSelect=false;
+static int calOffset=-128;
+static bool calFine=false;
+static char calStatus[128];
+static const char* calLabel(bool active){
+    snprintf(calStatus,sizeof(calStatus),"%s %s Y:%04lX C:%04lX O:%d %s",active?"TV ON":"STOCK",calChromaSelect?"C":"Y",(unsigned long)calGain,(unsigned long)calChroma,calOffset,calFine?"FINE":"COARSE");
+    return calStatus;
+}
+static const char* tvMonoTest(FILE* f){
+    if(tvMonoActive||tvMonoFault||rd(0xFC206140u)!=0||!tvMonoVerify(f,false)||!tvMonoVerify(f,false)) return "TV stock guard refused";
+    for(unsigned i=0;i<13;i++) tvMonoTarget[i]=0;
+    uint32_t off=calOffset<0?(0x80000000u|((uint32_t(4096+2*calOffset)&0xfffu)<<15)):(uint32_t(2*calOffset)<<15);
+    // RGB-domain luma/chroma separation, Rec.709 weights; no DRC coefficients.
+    const double w[3]={0.2126,0.7152,0.0722};
+    tvMonoTarget[0]=1;
+    for(unsigned row=0;row<3;row++) for(unsigned col=0;col<3;col++) {
+        double v=double(calChroma)*(row==col?1.0:0.0)+(double(calGain)-double(calChroma))*w[col];
+        int q=int(std::round(v/32.0));
+        if(q< -4096||q>4095) return "Coefficient out of range";
+        tvMonoTarget[1+4*row+col]=(uint32_t(q)&0xfffu)<<5;
+        if(q<0) tvMonoTarget[1+4*row+col]|=0x80000000u;
+    }
+    tvMonoTarget[4]=tvMonoTarget[8]=tvMonoTarget[12]=off;
+    fprintf(f,"TV CAL BEGIN LUMA %08lX CHROMA %08lX OFFSET %d RAW %08lX\n",(unsigned long)calGain,(unsigned long)calChroma,calOffset,(unsigned long)off);
+    if(!journal(f)) return "Journal failed";
+    tvMonoActive=true;tvMonoEnd=OSGetTime()+OSMillisecondsToTicks(30000);
+    for(unsigned i=1;i<13;i++) tvMonoWrite(i,tvMonoTarget[i]);
+    tvModeWrite(tvMode);
+    tvMonoWrite(0,1);
+    if(!tvMonoVerify(f,true)) return tvMonoRestore(f)?"TV rejected - stock verified":"TV restore failed - reboot";
+    return calLabel(true);
+}
+
+static uint32_t negativeStock[2][384]{};
+
+
+static bool negativeActive=false, negativeFault=false;
+static OSTime negativeEnd=0;
+static bool negativeTransfer(FILE* f,unsigned bank,uint32_t* data,bool write) {
+    constexpr uintptr_t base=0xFC200000u;
+    const unsigned regs[]={0x1920,0x1921,0x1922,0x1926,0x1927};
+    uint32_t saved[5]{};
+    for(unsigned i=0;i<5;i++) {saved[i]=rd(base+4*regs[i]);fprintf(f,"NEG SELECTOR %04X %08lX\n",regs[i],(unsigned long)saved[i]);}
+    if(saved[0]>1||saved[1]>1||saved[2]>255||saved[3]>1||saved[4]>63) return false;
+    auto lutWrite=[&](unsigned reg,uint32_t v){
+        if(reg!=0x1920&&reg!=0x1921&&reg!=0x1922&&reg!=0x1926&&reg!=0x1927&&!(write&&reg==0x1924)) return;
+        *reinterpret_cast<volatile uint32_t*>(base+4*reg)=v;
+        asm volatile("eieio; sync" ::: "memory");
+    };
+    auto set=[&](unsigned reg,uint32_t v){lutWrite(reg,v);uint32_t got=rd(base+4*reg);fprintf(f,"NEG SET %04X WANT %08lX GOT %08lX\n",reg,(unsigned long)v,(unsigned long)got);return got==v;};
+    bool ok=set(0x1920,bank)&&set(0x1926,bank)&&set(0x1921,1)&&set(0x1922,0);
+    if(write&&ok) ok=set(0x1927,63);
+    if(ok) ok=journal(f);
+    if(ok) for(unsigned i=0;i<384;i++) {
+        if(write) lutWrite(0x1924,data[i]); else data[i]=rd(base+4*0x1924);
+        fprintf(f,"NEG %s BANK %u WORD %u RAW %08lX INDEX %08lX\n",write?"WRITE":"READ",bank,i,(unsigned long)data[i],(unsigned long)rd(base+4*0x1922));
+    }
+    ok=(rd(base+4*0x1922)==0)&&ok;
+    for(unsigned i=0;i<5;i++) ok=set(regs[i],saved[i])&&ok;
+    fprintf(f,"NEG TRANSFER OK %u\n",unsigned(ok));
+    return journal(f)&&ok;
+}
+static bool negativeMatch(const uint32_t* a,const uint32_t* b) {
+    for(unsigned i=0;i<384;i++) if(a[i]!=b[i]) return false;
+    return true;
+}
+static bool negativeRestore(FILE* f) {
+    if(!negativeActive) return !negativeFault;
+    uint32_t check[384]{};
+    bool ok=true;
+    for(unsigned b=0;b<1;b++) {
+        bool wrote=negativeTransfer(f,b,negativeStock[b],true);
+        ok=wrote&&ok;
+    }
+    for(unsigned b=0;b<1;b++) {
+        bool verified=negativeTransfer(f,b,check,false)&&negativeMatch(check,negativeStock[b]);
+        fprintf(f,"NEG RESTORE BANK %u VERIFIED %u\n",b,unsigned(verified));
+        ok=verified&&ok;
+    }
+    negativeActive=false; negativeFault=!ok;
+    fprintf(f,"NEG TV RESTORE VERIFIED %u\n",unsigned(ok));journal(f);
+    return ok;
+}
+static const char* negativeTest(FILE* f) {
+    if(negativeActive||negativeFault) return "Negative refused";
+    constexpr uintptr_t base=0xFC200000u;
+    uint32_t check[384]{},target[384]{};
+    for(unsigned b=0;b<1;b++) {
+        if(rd(base+4*(0x1930+b*0x200))!=0x10101u) return "LUT control guard refused";
+        if(!negativeTransfer(f,b,negativeStock[b],false)||!negativeTransfer(f,b,check,false)||!negativeMatch(check,negativeStock[b])) return "Negative capture failed";
+        for(unsigned i=0;i<384;i++) {
+            unsigned j=i/3;
+            if(negativeStock[b][i]!=(((j==127?448u:512u)<<16)|(j*512u))) return "Negative non-stock LUT refused";
+            target[i]=(1023u-(j*1023u+63u)/127u)*64u;
+        }
+    }
+    fprintf(f,"NEG TV BEGIN 30 SECOND TRIAL\n"); if(!journal(f)) return "Journal failed";
+    negativeActive=true;
+    bool ok=true;
+    for(unsigned b=0;b<1&&ok;b++) ok=negativeTransfer(f,b,target,true);
+    for(unsigned b=0;b<1;b++) {
+        bool verified=negativeTransfer(f,b,check,false)&&negativeMatch(check,target);
+        fprintf(f,"NEG CANDIDATE BANK %u VERIFIED %u\n",b,unsigned(verified));
+        ok=verified&&ok;
+    }
+    fprintf(f,"NEG TV CANDIDATE VERIFIED %u\n",unsigned(ok));journal(f);
+    if(!ok) return negativeRestore(f)?"Negative rejected - TV stock verified":"Restore failed - reboot";
+    negativeEnd=OSGetTime()+OSMillisecondsToTicks(30000);
+    return "TV inversion reference 30s - B restores";
+}
+
+static uint32_t lanczosWord(unsigned taps,unsigned p,unsigned pair) {
+    double w[8]{}, sum=0;
+    int q[8]{};
+    const double pi=3.14159265358979323846;
+    for(unsigned j=0;j<taps;j++) {
+        double x=double(j)-double(taps/2-1)-double(p)/16.0;
+        double a=double(taps)/2;
+        w[j]=std::abs(x)<1e-10?1.0:std::abs(x)>=a?0.0:std::sin(pi*x)*std::sin(pi*x/a)/(pi*pi*x*x/a);
+        sum+=w[j];
+    }
+    int total=0;
+    for(unsigned j=0;j<taps;j++) {
+        bool center=j==taps/2-1 || j==taps/2;
+        int step=center?32:8;
+        q[j]=int(std::round(w[j]*4096.0/sum/step))*step;
+        total+=q[j];
+    }
+    // Outer fields absorb the residual in units of eight, preserving midpoint symmetry.
+    if(p==8) { q[0]+=(4096-total)/2; q[taps-1]+=(4096-total)/2; }
+    else q[0]+=4096-total;
+    return (uint32_t(q[pair*2])&0x3fffu)|((uint32_t(q[pair*2+1])&0x3fffu)<<16);
+}
+
+// All profiles use the validated 8H/6V layout and identical phase offsets.
+static const char* profileName(unsigned profile) {
+    const char* names[]={"High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Ultra Precision"};
+    return names[profile];
+}
+static double cubicWeight(double x,double B,double C) {
+    x=std::abs(x);
+    if(x<1) return ((12-9*B-6*C)*x*x*x+(-18+12*B+6*C)*x*x+6-2*B)/6;
+    if(x<2) return ((-B-6*C)*x*x*x+(6*B+30*C)*x*x+(-12*B-48*C)*x+8*B+24*C)/6;
+    return 0;
+}
+static const int precision6[9][6]={{0,0,4096,0,0,0},{40,-128,4000,224,-40,0},{40,-224,3840,512,-80,8},{72,-304,3680,768,-128,8},{72,-352,3456,1088,-184,16},{104,-384,3200,1376,-232,32},{88,-392,2944,1696,-280,40},{80,-384,2656,2016,-328,56},{72,-360,2336,2336,-360,72}};
+static const int precision8[9][8]={{0,0,0,4096,0,0,0,0},{-32,48,-136,4000,256,-56,16,0},{-8,88,-256,3840,512,-120,40,0},{-32,120,-344,3680,800,-184,64,-8},{-40,144,-408,3456,1120,-248,80,-8},{-8,160,-448,3200,1408,-304,104,-16},{-24,168,-464,2944,1728,-360,128,-24},{-16,168,-464,2656,2048,-408,144,-32},{-40,160,-440,2368,2368,-440,160,-40}};
+static bool profileTable(unsigned taps,unsigned profile,uint32_t (&out)[9][4]) {
+    if(profile>5 || (taps!=6 && taps!=8)) return false;
+    for(unsigned p=0;p<9;p++) {
+        if(profile==5) { for(unsigned k=0;k<taps/2;k++) { int a=taps==6?precision6[p][2*k]:precision8[p][2*k], b=taps==6?precision6[p][2*k+1]:precision8[p][2*k+1]; out[p][k]=(uint32_t(a)&0x3fff)|((uint32_t(b)&0x3fff)<<16); } }
+        else if(!profile) {
+            for(unsigned k=0;k<taps/2;k++) out[p][k]=lanczosWord(taps,p,k);
+        } else {
+            double w[8]{},sum=0; int q[8]{},total=0;
+            for(unsigned j=0;j<taps;j++) {
+                double x=double(j)-double(taps/2-1)-double(p)/16;
+                if(profile==3) {
+                    const double pi=3.14159265358979323846,a=double(taps)/2;
+                    double l=std::abs(x)<1e-10?1:std::abs(x)>=a?0:std::sin(pi*x)*std::sin(pi*x/a)/(pi*pi*x*x/a);
+                    w[j]=0.65*l+0.35*(std::abs(x)<1?1-std::abs(x):0);
+                } else w[j]=cubicWeight(x,profile==1?1.0/3:profile==4?1:0,profile==1?1.0/3:profile==2?0.5:0);
+                sum+=w[j];
+            }
+            if(!std::isfinite(sum)||sum<=0) return false;
+            for(unsigned j=0;j<taps;j++) {
+                int step=(j==taps/2-1||j==taps/2)?32:8;
+                q[j]=int(std::round(w[j]*4096/sum/step))*step; total+=q[j];
+            }
+            int residual=4096-total;
+            if(p==8) { if(residual%16) return false; q[0]+=residual/2; q[taps-1]+=residual/2; }
+            else q[0]+=residual;
+            for(unsigned k=0;k<taps/2;k++) out[p][k]=(uint32_t(q[2*k])&0x3fff)|((uint32_t(q[2*k+1])&0x3fff)<<16);
+        }
+        int total=0;
+        for(unsigned j=0;j<taps;j++) {
+            int v=(out[p][j/2]>>(16*(j%2)))&0x3fff;
+            if(v&0x2000) v-=0x4000;
+            bool center=j==taps/2-1||j==taps/2;
+            if(center?(v<0||v>8160||v%32):(v< -2048||v>2040||v%8)) return false;
+            total+=v;
+            if(p==8) {
+                unsigned m=taps-1-j;
+                if(((out[p][j/2]>>(16*(j%2)))&0x3fff)!=((out[p][m/2]>>(16*(m%2)))&0x3fff)) return false;
+            }
+        }
+        if(total!=4096) return false;
+    }
+    return true;
+}
+
+
+struct KernelMetrics { double over=0, under=0, hf=0; bool valid=false; };
+static KernelMetrics kernelMetrics(unsigned taps,unsigned profile,FILE* f=nullptr) {
+    KernelMetrics m;
+    uint32_t table[9][4]{};
+    if(!profileTable(taps,profile,table)) return m;
+    m.valid=true;
+    for(unsigned p=0;p<9;p++) {
+        double accum=0,re=0,im=0;
+        if(f) fprintf(f,"MATH taps=%u profile=%u phase=%u q=",taps,profile,p);
+        for(unsigned j=0;j<taps;j++) {
+            int q=(table[p][j/2]>>(16*(j%2)))&0x3fff;
+            if(q&0x2000) q-=0x4000;
+            double a=q/4096.0;
+            accum+=a;
+            if(accum>1 && accum-1>m.over) m.over=accum-1;
+            if(accum<0 && -accum>m.under) m.under=-accum;
+            double angle=2.0*3.14159265358979323846*0.4*j;
+            re+=a*std::cos(angle); im+=a*std::sin(angle);
+            if(f) fprintf(f,"%d,",q);
+        }
+        m.hf+=std::sqrt(re*re+im*im)/9.0;
+        if(f) fprintf(f," sum=%.6f\n",accum);
+    }
+    if(f) fprintf(f,"MATH SUMMARY taps=%u profile=%u over=%.6f under=%.6f hf04=%.6f\n",taps,profile,m.over,m.under,m.hf);
+    return m;
+}
+static void drawMathReference(decltype(SCREEN_TV) screen,unsigned w,unsigned h) {
+    (void)w; (void)h;
+    OSScreenPutFontEx(screen,1,0,"V ULTRA / QUANTIZED KERNEL REFERENCE");
+    OSScreenPutFontEx(screen,1,3,"Profile / taps: overshoot undershoot HF");
+    const char* names[]={"Lanczos","Mitchell","Catmull","Reduced","B-spline","Precision"};
+    for(unsigned p=0;p<6;p++) for(unsigned axis=0;axis<2;axis++) {
+        unsigned taps=axis?6:8;
+        auto m=kernelMetrics(taps,p);
+        char line[96];
+        if(m.valid) snprintf(line,sizeof(line),"%s %u: %5.1f%% %5.1f%% %5.1f%%",names[p],taps,100*m.over,100*m.under,100*m.hf);
+        else snprintf(line,sizeof(line),"%s %u: validation failed",names[p],taps);
+        OSScreenPutFontEx(screen,1,4+p*2+axis,line);
+    }
+    OSScreenPutFontEx(screen,1,17,"HF: mean gain at 0.4 cycles/source pixel");
+    OSScreenPutFontEx(screen,1,18,"A: log all phases | MINUS: next page");
+    OSScreenPutFontEx(screen,1,19,"CPU model only - no register writes");
+}
+static bool mathReport(FILE* f) {
+    fprintf(f,"MATH REFERENCE Q12 unity=4096 phases=0..8/16 HF=0.4\n");
+    for(unsigned p=0;p<6;p++) for(unsigned taps:{8u,6u}) {
+        fprintf(f,"MATH PROFILE %s\n",profileName(p));
+        if(!kernelMetrics(taps,p,f).valid) fprintf(f,"MATH INVALID taps=%u profile=%u\n",taps,p);
+    }
+    return journal(f);
+}
+
+static bool verticalTrial=false, nearestTrial=false, combinedTrial=false;
+static constexpr uintptr_t HP0=0xFC2065B8u, HP1=0xFC2065BCu;
+static bool phaseTrial=false, vPhaseTrial=false;
+static constexpr uintptr_t VP0=0xFC2065C8u;
+static uint32_t vPhaseOld=0;
+static OSTime cooldownUntil=0;
+static uint32_t phaseOld0=0,phaseOld1=0;
+static OSTime disabledAt=0;
+static void disableTimed() { disabledAt=OSGetTime(); wr(EN,0); }
+static void enableTimed(FILE* f,const char* stage) {
+    wr(EN,1);
+    auto elapsed=OSGetTime()-disabledAt;
+    fprintf(f,"DISABLED %s ticks=%llu ms=%llu\n",stage,(unsigned long long)elapsed,(unsigned long long)OSTicksToMilliseconds(elapsed));
+}
+static constexpr uintptr_t D2=0xFC206D80u;
+static bool drcTrial=false;
+static uint32_t drcH=0,drcV=0;
+static bool drcRestore(FILE* f) {
+    wr(D2+0x30,drcH); wr(D2+0x40,drcV);
+    bool ok=rd(D2+0x30)==drcH && rd(D2+0x40)==drcV;
+    drcTrial=!ok; trialActive=!ok;
+    cooldownUntil=OSGetTime()+OSMillisecondsToTicks(500);
+    fprintf(f,"DRC RESTORE ok=%u\n",unsigned(ok)); journal(f);
+    return ok;
+}
+static const char* drcProbe(FILE* f) {
+    uint32_t a[23]{},b[23]{};
+    for(unsigned i=0;i<23;i++) a[i]=rd(D2+i*4);
+    OSSleepTicks(OSMillisecondsToTicks(32));
+    for(unsigned i=0;i<23;i++) {
+        b[i]=rd(D2+i*4);
+        fprintf(f,"DRC REG %04X first=%08lX second=%08lX\n",0x1b60+i,(unsigned long)a[i],(unsigned long)b[i]);
+    }
+    if(!journal(f)) return "DRC journal failed";
+    if(a[4]!=1 || b[4]!=1) return "DRC scaler inactive - capture saved";
+    for(unsigned i:{1u,4u,5u,9u,12u,13u,16u,17u}) if(a[i]!=b[i]) return "DRC state unstable - capture only";
+    if(!b[1] || !b[13] || !b[17] || (b[12]&1) || (b[16]&1)) return "DRC mode unknown - capture only";
+    return "DRC active - capture saved";
+}
+static const char* drcNearest(FILE* f) {
+    if(drcTrial || phaseTrial || vPhaseTrial || trialActive) return "DRC recovery required";
+    uint32_t size=rd(D2+4), taps=rd(D2+0x14), mode=rd(D2+0x24);
+    uint32_t hr=rd(D2+0x34),vr=rd(D2+0x44);
+    drcH=rd(D2+0x30); drcV=rd(D2+0x40);
+    if(rd(D2+0x10)!=1 || !size || !hr || !vr || (drcH&1) || (drcV&1)) return "DRC inactive or unknown - no writes";
+    fprintf(f,"DRC BEFORE size=%08lX taps=%08lX auto=%08lX H=%08lX V=%08lX ratio=%08lX/%08lX\n",(unsigned long)size,(unsigned long)taps,(unsigned long)mode,(unsigned long)drcH,(unsigned long)drcV,(unsigned long)hr,(unsigned long)vr);
+    if(!journal(f)) return "DRC journal failed";
+    if(rd(D2+0x10)!=1 || rd(D2+4)!=size || rd(D2+0x14)!=taps || rd(D2+0x24)!=mode || rd(D2+0x34)!=hr || rd(D2+0x44)!=vr || rd(D2+0x30)!=drcH || rd(D2+0x40)!=drcV) return "DRC state changed - no writes";
+    drcTrial=true; trialActive=true;
+    wr(D2+0x30,drcH|1); wr(D2+0x40,drcV|1);
+    trialEnd=OSGetTime()+OSMillisecondsToTicks(5000);
+    bool ok=rd(D2+0x30)==(drcH|1) && rd(D2+0x40)==(drcV|1);
+    fprintf(f,"DRC NEAREST ACTIVE ok=%u\n",unsigned(ok)); journal(f);
+    if(!ok) return drcRestore(f)?"DRC write rejected - restored":"DRC restore failed - reboot";
+    return "DRC nearest ACTIVE - watch GamePad";
+}
+static const char* nearestTest(FILE* f) {
+    if(rd(EN)!=1 || rd(TAP)!=0x303 || rd(H)!=0 || rd(V)!=0x01000000u) return "Nearest refused";
+    oldH=rd(H); oldV=rd(V);
+    fprintf(f,"NEAREST BEFORE H=%08lX V=%08lX\n",(unsigned long)oldH,(unsigned long)oldV);
+    if(!journal(f)) return "Journal failed";
+    nearestTrial=true; trialActive=true;
+    wr(H,oldH|1); wr(V,oldV|1);
+    trialEnd=OSGetTime()+OSMillisecondsToTicks(5000);
+    bool ok=rd(H)==(oldH|1) && rd(V)==(oldV|1);
+    fprintf(f,"NEAREST ACTIVE ok=%u\n",unsigned(ok)); journal(f);
+    if(!ok) { wr(H,oldH); wr(V,oldV); nearestTrial=false; trialActive=false; return "Nearest failed - reboot"; }
+    return "Nearest reference ACTIVE";
+}
+static bool restoreLinear(FILE* f) {
+    if(drcTrial) return drcRestore(f);
+    if(nearestTrial) {
+        wr(H,oldH); wr(V,oldV);
+        bool ok=rd(H)==oldH && rd(V)==oldV;
+        nearestTrial=false; trialActive=false;
+        fprintf(f,"NEAREST RESTORE ok=%u\n",unsigned(ok)); journal(f); return ok;
+    }
+    geometry(f,"PRE_RESTORE");
+    disableTimed();
+    if(rd(EN)!=0) return false;
+    wr(TAP,0x303);
+    if(rd(TAP)!=0x303) return false;
+    bool ok=true;
+    if(phaseTrial) { wr(HP0,phaseOld0); wr(HP1,phaseOld1); ok=rd(HP0)==phaseOld0 && rd(HP1)==phaseOld1; }
+    if(vPhaseTrial) { wr(VP0,vPhaseOld); ok=ok && rd(VP0)==vPhaseOld; }
+    for(unsigned b=combinedTrial||verticalTrial?0u:2u;b<(combinedTrial?3u:verticalTrial?2u:3u);b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<(b<2?3u:4u);k++)
+        if(!putField((b<<16)|(p<<8)|k,baseline[b][p][k],0x80008000u)) ok=false;
+    uint32_t now[4][9][4]{}, next[4][9][4]{};
+    ok=snapshot(now,next)&&ok;
+    unsigned diffs=0;
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        if(now[b][p][k]!=baseline[b][p][k] || next[b][p][k]!=baselineNext[b][p][k]) {
+            diffs++;
+            fprintf(f,"LINEAR RESTORE DIFF %08lX before=%08lX after=%08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)baseline[b][p][k],(unsigned long)now[b][p][k]);
+        }
+    wr(CI,baselineIndex);
+    ok=ok && !diffs && rd(CI)==baselineIndex;
+    if(ok) enableTimed(f,"restore");
+    ok=ok && rd(EN)==1;
+    if(phaseTrial) {
+        ok=ok && rd(HP0)==phaseOld0 && rd(HP1)==phaseOld1;
+        fprintf(f,"PHASE RESTORE p0=%08lX p1=%08lX ok=%u\n",(unsigned long)rd(HP0),(unsigned long)rd(HP1),unsigned(ok));
+        if(ok) phaseTrial=false;
+    }
+    if(vPhaseTrial) { ok=ok && rd(VP0)==vPhaseOld; fprintf(f,"VPHASE RESTORE %08lX ok=%u\n",(unsigned long)rd(VP0),unsigned(ok)); if(ok) vPhaseTrial=false; }
+    cooldownUntil=OSGetTime()+OSMillisecondsToTicks(500);
+    trialActive=false;
+    geometry(f,"RESTORED");
+    fprintf(f,"LINEAR RESTORE diffs=%u ok=%u\n",diffs,unsigned(ok)); journal(f);
+    return ok;
+}
+static const char* architecture(FILE* f,bool wide=true,bool lanczos=false,uint32_t phase=0) {
+    if(phaseTrial || vPhaseTrial) return "Phase recovery required - reboot";
+    if(wide && lanczos && !phase) phase=0x4D400u;
+    if(phase && (!wide || !lanczos || (phase!=0x3D400u && phase!=0x4D400u && phase!=0x5D400u) || rd(HP0)!=0x2D400u || rd(HP1)!=0x2D400u || rd(0xFC2065B4u)!=0x00AAAAA0u)) return "Phase guard refused";
+    combinedTrial=false; verticalTrial=false;
+    if(rd(EN)!=1 || rd(TAP)!=0x303 || rd(H)!=0 || rd(V)!=0x01000000u || rd(0xFC2065A4u)!=0)
+        return "Refused: expected stock 1080p state";
+    geometry(f,"STOCK");
+    baselineIndex=rd(CI);
+    bool ok=snapshot(baseline,baselineNext); wr(CI,baselineIndex);
+    if(!ok || rd(CI)!=baselineIndex || baseline[2][0][0]!=0x10000000 || baseline[2][8][1]!=0x3F000900)
+        return "Stock capture failed - reboot";
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        fprintf(f,"LINEAR STOCK %08lX %08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)baseline[b][p][k]);
+    if(!journal(f)) return "Journal failed";
+    const uint32_t mode=wide?0x703u:0x303u;
+    uint32_t target[9][4]{};
+    for(unsigned p=0;p<9;p++) {
+        if(lanczos && wide) { for(unsigned k=0;k<4;k++) target[p][k]=lanczosWord(8,p,k); }
+        else if(wide) { target[p][1]=(4096u-p*256u)<<16; target[p][2]=p*256u; }
+        else { target[p][0]=(4096u-p*256u)<<16; target[p][1]=p*256u; }
+    }
+    if(phase) {
+        phaseOld0=rd(HP0); phaseOld1=rd(HP1);
+        fprintf(f,"PHASE TRIAL stock=%08lX %08lX target=%08lX\n",(unsigned long)phaseOld0,(unsigned long)phaseOld1,(unsigned long)phase);
+        if(!journal(f)) return "Journal failed";
+    }
+    disableTimed();
+    if(rd(EN)!=0) return "Disable failed - reboot";
+    wr(TAP,mode); ok=rd(TAP)==mode;
+    if(phase && ok) { phaseTrial=true; wr(HP0,phase); wr(HP1,phase); ok=rd(HP0)==phase && rd(HP1)==phase; }
+    for(unsigned p=0;p<9 && ok;p++) for(unsigned k=0;k<(wide?4u:2u) && ok;k++) {
+        uint32_t idx=0x20000u|(p<<8)|k;
+        ok=putField(idx,target[p][k],0x80008000u);
+    }
+    uint32_t now[4][9][4]{}, next[4][9][4]{};
+    ok=ok && snapshot(now,next);
+    for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) {
+        fprintf(f,"LINEAR TABLE %08lX expected=%08lX got=%08lX\n",(unsigned long)(0x20000u|(p<<8)|k),(unsigned long)target[p][k],(unsigned long)now[2][p][k]);
+        if(k<(wide?4u:2u) && now[2][p][k]!=target[p][k]) ok=false;
+    }
+    for(unsigned b=0;b<2;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        if(now[b][p][k]!=baseline[b][p][k]) ok=false;
+    wr(CI,baselineIndex);
+    if(!ok || rd(CI)!=baselineIndex)
+        return restoreLinear(f)?"Table mismatch - stock restored":"Stopped - reboot console";
+    fprintf(f,"LINEAR VERIFIED candidate unity=4096\n");
+    trialActive=true;
+    trialEnd=OSGetTime()+OSMillisecondsToTicks(5000);
+    enableTimed(f,"activate");
+    if(rd(EN)!=1) return restoreLinear(f)?"Enable failed - restored":"Stopped - reboot console";
+    if(phase) {
+        bool phaseOK=rd(HP0)==phase && rd(HP1)==phase;
+        fprintf(f,"PHASE ACTIVE target=%08lX p0=%08lX p1=%08lX ok=%u\n",(unsigned long)phase,(unsigned long)rd(HP0),(unsigned long)rd(HP1),unsigned(phaseOK));
+        if(!phaseOK) return restoreLinear(f)?"Phase mismatch - restored":"Stopped - reboot console";
+    }
+    fprintf(f,"LINEAR ACTIVE taps=%08lX enable=%lu\n",(unsigned long)rd(TAP),(unsigned long)rd(EN)); journal(f);
+    geometry(f,"WIDE_ACTIVE");
+    if(phase) return phase==0x3D400u?"Lanczos H phase +1 ACTIVE":phase==0x4D400u?"Lanczos H phase +2 ACTIVE":"Lanczos H phase +3 ACTIVE";
+    return lanczos?"Lanczos 4 horizontal ACTIVE":wide?"8-tap horizontal linear ACTIVE":"4-tap horizontal linear ACTIVE";
+}
+static const char* verticalMap(FILE* f) {
+    if(rd(EN)!=1 || rd(TAP)!=0x303 || rd(H)!=0 || rd(V)!=0x01000000u || rd(0xFC2065A4u)!=0)
+        return "Refused: expected stock 1080p state";
+    baselineIndex=rd(CI);
+    bool ok=snapshot(baseline,baselineNext);
+    wr(CI,baselineIndex);
+    if(!ok || rd(CI)!=baselineIndex) return "Capture failed";
+    for(unsigned mode:{0x305u,0x307u}) {
+        fprintf(f,"VERTICAL MAP BEGIN %08lX\n",(unsigned long)mode);
+        if(!journal(f)) return "Journal failed";
+        wr(EN,0);
+        if(rd(EN)!=0) return "Disable failed - reboot";
+        wr(TAP,mode);
+        uint32_t now[4][9][4]{}, next[4][9][4]{};
+        ok=rd(TAP)==mode && snapshot(now,next);
+        for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+            fprintf(f,"VERTICAL MAP %08lX stock=%08lX wide=%08lX next=%08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)baseline[b][p][k],(unsigned long)now[b][p][k],(unsigned long)next[b][p][k]);
+        wr(TAP,0x303);
+        bool restored=rd(TAP)==0x303 && snapshot(now,next);
+        unsigned diffs=0;
+        for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+            if(now[b][p][k]!=baseline[b][p][k] || next[b][p][k]!=baselineNext[b][p][k]) ++diffs;
+        wr(CI,baselineIndex);
+        restored=restored && !diffs && rd(CI)==baselineIndex;
+        if(restored) wr(EN,1);
+        restored=restored && rd(EN)==1;
+        fprintf(f,"VERTICAL MAP END mode=%08lX read=%u diffs=%u restored=%u\n",(unsigned long)mode,unsigned(ok),diffs,unsigned(restored));
+        bool logged=journal(f);
+        if(!restored) return "Stopped - reboot console";
+        if(!ok || !logged) return "Map incomplete - stock restored";
+    }
+    return "Vertical 6/8 map complete - stock verified";
+}
+static const char* verticalPrecision(FILE* f,bool lanczos=false) {
+    if(phaseTrial || vPhaseTrial || rd(VP0)!=0x2D400u || rd(0xFC2065C4u)!=0x00AAAAA0u) return "Vertical phase guard refused";
+    combinedTrial=false;
+    if(rd(EN)!=1 || rd(TAP)!=0x303 || rd(H)!=0 || rd(V)!=0x01000000u || rd(0xFC2065A4u)!=0)
+        return "Refused: expected stock 1080p state";
+    baselineIndex=rd(CI);
+    bool ok=snapshot(baseline,baselineNext); wr(CI,baselineIndex);
+    if(!ok || rd(CI)!=baselineIndex || baseline[0][0][0]!=0x10000000u || baseline[0][8][1]!=0x3f000900u)
+        return "Stock capture failed";
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        fprintf(f,"V6 STOCK %08lX %08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)baseline[b][p][k]);
+    if(!journal(f)) return "Journal failed";
+    verticalTrial=true;
+    vPhaseOld=rd(VP0);
+    fprintf(f,"VPHASE STOCK %08lX target=0003D400\n",(unsigned long)vPhaseOld);
+    if(!journal(f)) return "Journal failed";
+    uint32_t target[9][3]{};
+    for(unsigned p=0;p<9;p++) { if(lanczos) { for(unsigned k=0;k<3;k++) target[p][k]=lanczosWord(6,p,k); } else target[p][1]=(4096u-p*256u)|((p*256u)<<16); }
+    disableTimed(); if(rd(EN)!=0) return "Disable failed - reboot";
+    wr(TAP,0x305); ok=rd(TAP)==0x305;
+    if(ok) { vPhaseTrial=true; wr(VP0,0x3D400u); ok=rd(VP0)==0x3D400u; }
+    // Program both vertical banks with the same candidate kernel.
+    for(unsigned b=0;b<2 && ok;b++) for(unsigned p=0;p<9 && ok;p++) for(unsigned k=0;k<3 && ok;k++)
+        ok=putField((b<<16)|(p<<8)|k,target[p][k],0x80008000u);
+    uint32_t now[4][9][4]{}, next[4][9][4]{};
+    ok=ok && snapshot(now,next);
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++) {
+        uint32_t expected=b<2?target[p][k==3?2:k]:baseline[b][p][k];
+        fprintf(f,"V6 TABLE %08lX expected=%08lX got=%08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)expected,(unsigned long)now[b][p][k]);
+        if(now[b][p][k]!=expected) ok=false;
+    }
+    wr(CI,baselineIndex);
+    if(!ok || rd(CI)!=baselineIndex)
+        return restoreLinear(f)?"V6 mismatch - stock restored":"Stopped - reboot console";
+    fprintf(f,"V6 VERIFIED candidate unity=4096\n");
+    trialActive=true;
+    trialEnd=OSGetTime()+OSMillisecondsToTicks(5000);
+    enableTimed(f,"activate");
+    if(rd(EN)!=1) return restoreLinear(f)?"Enable failed - restored":"Stopped - reboot console";
+    if(rd(VP0)!=0x3D400u) return restoreLinear(f)?"Vertical phase mismatch - restored":"Stopped - reboot console";
+    fprintf(f,"VPHASE ACTIVE %08lX\n",(unsigned long)rd(VP0));
+    fprintf(f,"V6 ACTIVE taps=%08lX enable=%lu\n",(unsigned long)rd(TAP),(unsigned long)rd(EN)); journal(f);
+    return lanczos?"Lanczos 3 vertical ACTIVE":"6-tap vertical linear ACTIVE";
+}
+
+static const char* combinedTest(FILE* f,unsigned profile=0) {
+    if(phaseTrial || vPhaseTrial || rd(HP0)!=0x2D400u || rd(HP1)!=0x2D400u || rd(VP0)!=0x2D400u || rd(0xFC2065B4u)!=0x00AAAAA0u || rd(0xFC2065C4u)!=0x00AAAAA0u) return "Combined phase guard refused";
+    if(rd(EN)!=1 || rd(TAP)!=0x303 || rd(H)!=0 || rd(V)!=0x01000000u || rd(0xFC2065A4u)!=0)
+        return "Combined refused: expected stock";
+    baselineIndex=rd(CI);
+    bool ok=snapshot(baseline,baselineNext); wr(CI,baselineIndex);
+    if(!ok || rd(CI)!=baselineIndex || baseline[0][0][0]!=0x10000000u || baseline[2][0][0]!=0x10000000u || baseline[0][8][1]!=0x3f000900u || baseline[2][8][1]!=0x3f000900u)
+        return "Combined capture failed";
+    uint32_t target[3][9][4]{};
+    for(unsigned b=0;b<3;b++) if(!profileTable(b<2?6:8,profile,target[b])) return "Profile coefficient validation failed";
+    fprintf(f,"PROFILE %u %s\n",profile,profileName(profile));
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        fprintf(f,"COMBINED STOCK %08lX %08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)baseline[b][p][k]);
+    if(!journal(f)) return "Journal failed";
+    combinedTrial=true; verticalTrial=false;
+    phaseOld0=rd(HP0); phaseOld1=rd(HP1); vPhaseOld=rd(VP0);
+    fprintf(f,"COMBINED PHASE STOCK %08lX %08lX %08lX\n",(unsigned long)phaseOld0,(unsigned long)phaseOld1,(unsigned long)vPhaseOld);
+    if(!journal(f)) return "Journal failed";
+    disableTimed();
+    if(rd(EN)!=0) return "Disable failed - reboot";
+    wr(TAP,0x705); ok=rd(TAP)==0x705;
+    if(ok) { phaseTrial=true; vPhaseTrial=true; wr(HP0,0x4D400u); wr(HP1,0x4D400u); wr(VP0,0x3D400u); ok=rd(HP0)==0x4D400u && rd(HP1)==0x4D400u && rd(VP0)==0x3D400u; }
+    for(unsigned b=0;b<3 && ok;b++) for(unsigned p=0;p<9 && ok;p++) for(unsigned k=0;k<(b<2?3u:4u) && ok;k++)
+        ok=putField((b<<16)|(p<<8)|k,target[b][p][k],0x80008000u);
+    uint32_t now[4][9][4]{}, next[4][9][4]{};
+    ok=ok && snapshot(now,next);
+    unsigned diffs=0;
+    for(unsigned b=0;b<3;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        if(now[b][p][k]!=target[b][p][b<2 && k==3?2:k]) ++diffs;
+    wr(CI,baselineIndex);
+    if(!ok || diffs || rd(CI)!=baselineIndex) {
+        fprintf(f,"COMBINED mismatch=%u\n",diffs);
+        return restoreLinear(f)?"Combined mismatch - restored":"Stopped - reboot console";
+    }
+    trialActive=true;
+    enableTimed(f,"combined activate");
+    if(rd(EN)!=1) return restoreLinear(f)?"Enable failed - restored":"Stopped - reboot console";
+    trialEnd=OSGetTime()+OSMillisecondsToTicks(10000);
+    if(rd(HP0)!=0x4D400u || rd(HP1)!=0x4D400u || rd(VP0)!=0x3D400u) return restoreLinear(f)?"Combined phase mismatch - restored":"Stopped - reboot console";
+    fprintf(f,"COMBINED PHASE ACTIVE %08lX %08lX %08lX\n",(unsigned long)rd(HP0),(unsigned long)rd(HP1),(unsigned long)rd(VP0));
+    fprintf(f,"COMBINED ACTIVE taps=%08lX enable=%lu diffs=%u\n",(unsigned long)rd(TAP),(unsigned long)rd(EN),diffs);
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+        fprintf(f,"COMBINED TABLE %08lX expected=%08lX got=%08lX\n",(unsigned long)((b<<16)|(p<<8)|k),(unsigned long)(b<3?target[b][p][b<2 && k==3?2:k]:baseline[b][p][k]),(unsigned long)now[b][p][k]);
+    journal(f); geometry(f,"COMBINED_ACTIVE");
+    return profileName(profile);
+}
+
+// Experimental readback only: do not infer phase units from writable bits.
+static const char* phaseProbe(FILE* f) {
+    constexpr uintptr_t P0=0xFC2065B8u,P1=0xFC2065BCu;
+    if(rd(EN)!=1 || rd(TAP)!=0x303 || rd(P0)!=0x2D400 || rd(P1)!=0x2D400 ||
+       rd(H)!=0 || rd(V)!=0x01000000u || rd(0xFC2065A4u)!=0 ||
+       rd(0xFC2065B4u)!=0x00AAAAA0u) return "Phase probe refused: stock guard";
+    const uint32_t a=rd(P0),b=rd(P1);
+    fprintf(f,"PHASE BEGIN %08lX %08lX\n",(unsigned long)a,(unsigned long)b);
+    if(!journal(f)) return "Journal failed";
+    uint32_t got[2][6]{},other[2][6]{};
+    const unsigned bits[]={8,10,12,16,17,18};
+    disableTimed();
+    if(rd(EN)!=0) return "Disable failed - reboot";
+    bool ok=true;
+    for(unsigned i=0;i<2 && ok;i++) for(unsigned j=0;j<6 && ok;j++) {
+        uintptr_t addr=i?P1:P0;
+        uint32_t base=i?b:a;
+        wr(addr,base^(1u<<bits[j]));
+        got[i][j]=rd(addr); other[i][j]=rd(i?P0:P1);
+        wr(P0,a); wr(P1,b);
+        ok=rd(P0)==a && rd(P1)==b && rd(TAP)==0x303 && rd(EN)==0;
+    }
+    if(ok) enableTimed(f,"phase probe");
+    ok=ok && rd(EN)==1 && rd(P0)==a && rd(P1)==b;
+    for(unsigned i=0;i<2;i++) for(unsigned j=0;j<6;j++)
+        fprintf(f,"PHASE TEST reg=%u bit=%u got=%08lX other=%08lX\n",i,bits[j],(unsigned long)got[i][j],(unsigned long)other[i][j]);
+    fprintf(f,"PHASE END restored=%u\n",unsigned(ok)); journal(f);
+    return ok?"Phase readback complete - stock verified":"Stopped - reboot console";
+}
+
+static bool homeCapture(FILE* f,const char* stage) {
+    if(!f) return false;
+    const uintptr_t regs[]={EN,TAP,H,V,HP0,HP1,VP0,0xFC206584u,0xFC2065A4u,0xFC2065B4u,0xFC2065C4u};
+    fprintf(f,"HOME_CAPTURE %s ticks=%llu active=%u phase=%u vphase=%u\n",stage,(unsigned long long)OSGetTime(),unsigned(trialActive),unsigned(phaseTrial),unsigned(vPhaseTrial));
+    for(auto a:regs) fprintf(f,"REG %08lX %08lX\n",(unsigned long)a,(unsigned long)rd(a));
+    const uint32_t selector=rd(CI);
+    uint32_t words[4][9][4]{},next[4][9][4]{};
+    bool ok=snapshot(words,next);
+    wr(CI,selector);
+    ok=ok && rd(CI)==selector;
+    fprintf(f,"SELECTOR %08lX ok=%u\n",(unsigned long)selector,unsigned(ok));
+    for(unsigned b=0;b<4;b++) for(unsigned p=0;p<9;p++) for(unsigned k=0;k<4;k++)
+      fprintf(f,"COEFF %u %u %u %08lX %08lX\n",b,p,k,(unsigned long)words[b][p][k],(unsigned long)next[b][p][k]);
+    return journal(f)&&ok;
+}
+// Only sample offsets used by dualCapture, chromaProbe and the colour lab.
+// No coefficient or LUT data ports. Unknown fields remain raw observations.
+static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
+    static constexpr const char* labels[]={
+        "VIEW_START","VIEW_SIZE","RAW_6588","RAW_658C","ENABLE","TAPS",
+        "RAW_6598","RAW_659C","RAW_65A0","RAW_65A4","RAW_65A8","RAW_65AC",
+        "H_CTRL","H_RATIO","H_PHASE0","H_PHASE1","V_CTRL","V_RATIO",
+        "V_PHASE0","UPDATE","RAW_65D0","RAW_65D4","RAW_65D8","SELECTOR",
+        "RAW_65DC","CHROMA_MODE","COLOUR_MODE","MATRIX_CTRL","LUT_CTRL"
+    };
+    static constexpr uintptr_t extra[]={0x65DC,0x613C,0x6140,0x6380,0x64C0};
+    constexpr unsigned count=sizeof(labels)/sizeof(*labels);
+    static_assert(count==24+sizeof(extra)/sizeof(*extra));
+    static uint32_t base[2][count]{},last[2][count]{},values[2][2][count]{};
+    static bool seen[count]{};
+    const unsigned n=extended?count:24;
+    auto address=[](unsigned bank,unsigned j)->uintptr_t {
+        return 0xFC200000u+bank*0x800u+(j<23?0x6580u+j*4u:j==23?0x6578u:extra[j-24]);
+    };
+    if(!f || fprintf(f,"BEGIN %u %s extended=%u\n",seq,stage,unsigned(extended))<0 || !journal(f)) return false;
+    unsigned long long ticks[2]{};
+    for(unsigned t=0;t<2;t++){
+        if(t) OSSleepTicks(OSMillisecondsToTicks(32));
+        ticks[t]=(unsigned long long)OSGetTime();
+        for(unsigned j=0;j<n;j++) for(unsigned bank=0;bank<2;bank++)
+            values[t][bank][j]=rd(address(bank,j));
+    }
+    fprintf(f,"DUAL_CAPTURE %s ticks=%llu second=%llu\n",stage,ticks[0],ticks[1]);
+    for(unsigned bank=0;bank<2;bank++){
+        const auto v=values[1][bank];
+        fprintf(f,"PIPE %s viewport=%ux%u H_ratio_raw=%08lX V_ratio_raw=%08lX\n",
+            bank?"DRC":"TV",unsigned(v[1]>>16),unsigned(v[1]&65535),(unsigned long)v[13],(unsigned long)v[17]);
+    }
+    for(unsigned j=0;j<n;j++){
+        if(j<23) fprintf(f,"OFFSET %02X TV %08lX %08lX DRC %08lX %08lX\n",j*4,
+            (unsigned long)values[0][0][j],(unsigned long)values[1][0][j],
+            (unsigned long)values[0][1][j],(unsigned long)values[1][1][j]);
+        for(unsigned bank=0;bank<2;bank++){
+            uint32_t a=values[0][bank][j],b=values[1][bank][j];
+            if(!seen[j]) base[bank][j]=last[bank][j]=b;
+            fprintf(f,"MAP %s %08lX %s %08lX %08lX xor32ms=%08lX xorFirst=%08lX xorPrev=%08lX first=%u\n",
+                bank?"DRC":"TV",(unsigned long)address(bank,j),labels[j],(unsigned long)a,(unsigned long)b,
+                (unsigned long)(a^b),(unsigned long)(base[bank][j]^b),(unsigned long)(last[bank][j]^b),unsigned(!seen[j]));
+            last[bank][j]=b;
+        }
+        seen[j]=true;
+    }
+    fprintf(f,"SELECTOR TV %08lX DRC %08lX (passive read only)\n",
+        (unsigned long)values[1][0][23],(unsigned long)values[1][1][23]);
+    return !ferror(f) && fprintf(f,"END %u\n",seq)>0 && journal(f);
+}
+int main() {
+    ProcUIInitEx(save_callback,nullptr);
+    OSScreenInit();
+    void* tv=memalign(0x100,OSScreenGetBufferSizeEx(SCREEN_TV));
+    void* drc=memalign(0x100,OSScreenGetBufferSizeEx(SCREEN_DRC));
+    if (!tv || !drc) { free(tv); free(drc); OSScreenShutdown(); ProcUIShutdown(); return 1; }
+    OSScreenSetBufferEx(SCREEN_TV,tv);
+    OSScreenSetBufferEx(SCREEN_DRC,drc);
+    OSScreenEnableEx(SCREEN_TV,TRUE);
+    OSScreenEnableEx(SCREEN_DRC,TRUE);
+    bool mounted=WHBMountSdCard();
+    FILE* f=nullptr;
+    if (mounted && WHBGetSdCardMountPath()) {
+        char path[512];
+        int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
+        if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
+    }
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.63 DUAL SCALER LAB READ ONLY\n")>0 && journal(f);
+    bool running=true,foreground=false;
+    unsigned captures=0;
+    while(running) {
+      switch(ProcUIProcessMessages(TRUE)){
+      case PROCUI_STATUS_IN_FOREGROUND:{
+        VPADStatus pad{}; VPADReadError err;
+        bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
+        if(foreground && input && (pad.trigger&VPAD_BUTTON_MINUS)){
+          patternPage=(patternPage+1)%4;
+          draw("Pattern changed - A/X to capture");
+        }
+        const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
+        if(!foreground || extended || (input && (pad.trigger&VPAD_BUTTON_A))){
+          const char* stage=!foreground?(captures?"HOME_RETURN":"STARTUP"):extended?"EXTENDED":"MANUAL";
+          foreground=true;
+          if(ready) fprintf(f,"PATTERN page=%u TV source=1280x720 DRC source=854x480\n",patternPage);
+          bool ok=ready&&dualCapture(f,stage,extended,captures+1);
+          ++captures;
+          char msg[100];snprintf(msg,sizeof(msg),"TV EN %08lX DRC EN %08lX | %s",(unsigned long)rd(EN),(unsigned long)rd(D2+0x10),ok?(extended?"X saved":"Saved"):"Log failed");
+          draw(msg);
+        }
+        break;
+      }
+      case PROCUI_STATUS_IN_BACKGROUND: foreground=false;break;
+      case PROCUI_STATUS_RELEASE_FOREGROUND: foreground=false;ProcUIDrawDoneRelease();break;
+      case PROCUI_STATUS_EXITING: running=false;break;
+      }
+    }
+    if(f) { fprintf(f,"EXIT\n"); journal(f); fclose(f); }
+    if(mounted) WHBUnmountSdCard();
+    ProcUIShutdown();
+    // Preserve the CPU-only baseline: no screen shutdown/free during title teardown.
+    return 0;
+}
