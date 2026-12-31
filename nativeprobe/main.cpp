@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.45 — embedded stamp selector state transition.
+// Super64 Sheikah Slate U v0.1.46 — read-only map selector activation code survey.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.45");
+WUPS_PLUGIN_VERSION("0.1.46");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -477,6 +477,13 @@ static EditStateSample editStateSamples[3]{};
 static unsigned editStateStage=0;
 struct EditSelectorChain {unsigned count;uintptr_t pane[10],info;char name[10][25];};
 static EditSelectorChain editSelectorChain{};
+struct EditCodeCandidate {uint32_t pc,entry,words[4];unsigned kind;};
+static constexpr unsigned editCodeMax=12;
+static EditCodeCandidate editCodeCandidates[editCodeMax]{};
+static unsigned editCodeCount=0,editCodeTotal=0;
+static uint32_t editNativeState[2]{},editStateObjectWords[2][12]{};
+static unsigned editStateObjectMask[2]{};
+static unsigned editCodeScanned=0;
 struct StampDrawDetail {
     char leaf[25],parent[25];
     unsigned alpha,textureBinds,texW,texH,draws,lists,modelSeen,projectionSeen,pixelSeen;
@@ -5124,6 +5131,70 @@ static void sampleEditState(EditStateSample& out,const UI& ui){
         out.valid[i]=readWord(at,out.words[i]);
     }
 }
+static uint32_t editCandidateEntry(uintptr_t pc){
+    // This is a nearby possible conventional entry, not a verified ABI.
+    const auto link=warpLink(pc);
+    if(!link)return 0;
+    for(unsigned j=0;j<512&&link>=0x02000000u+4*j;++j){
+        const auto at=pc-4*j;uint32_t w=0;
+        if(!readWord(at,w))break;
+        if(safePrologue(w)){
+            uint32_t prev=0;
+            if(w!=0x7C0802A6u&&readWord(at-4,prev)&&prev==0x7C0802A6u)return warpLink(at-4);
+            return warpLink(at);
+        }
+    }
+    return 0;
+}
+static void editRecordCode(uintptr_t pc,unsigned kind){
+    ++editCodeTotal;
+    if(editCodeCount>=editCodeMax)return;
+    auto& out=editCodeCandidates[editCodeCount++];
+    out.pc=warpLink(pc);out.entry=editCandidateEntry(pc);out.kind=kind;
+    for(unsigned i=0;i<4;++i)readWord(pc-8+4*i,out.words[i]);
+}
+static void surveyEditActivation(){
+    // +0xc8 changed from the stock map state to the embedded selector state.
+    // Follow only the captured pointers, not arbitrary process-wide memory.
+    const unsigned stateIndex=editReceiverWords+editScreenWords+0xc8/4;
+    for(unsigned j=0;j<2;++j){
+        const auto& snap=editStateSamples[j?2:0];
+        if(!snap.valid[stateIndex])continue;
+        const auto p=snap.words[stateIndex];editNativeState[j]=p;
+        if(!dataPtr(p))continue;
+        for(unsigned k=0;k<12;++k)if(readWord(p+4*k,editStateObjectWords[j][k]))
+            editStateObjectMask[j]|=1u<<k;
+    }
+    if(!verified||mainModule<0||!editNativeState[0]||!editNativeState[1]||
+       editNativeState[0]==editNativeState[1])return;
+    // Scan only the AppMap and map receiver code neighborhoods, page-guarded.
+    // Match actual store displacement or construction of the observed
+    // selector-state address. Never execute or patch any candidate.
+    static constexpr uintptr_t ranges[][2]={{0x02f50000u,0x02f80000u},{0x02ed0000u,0x02ef0000u}};
+    for(const auto& range:ranges)for(uintptr_t page=range[0];page<range[1];page+=0x1000){
+        const auto p=translateText(page),last=translateText(page+0xffc);
+        if(!p||last!=p+0xffc||!mapped(p)||!mapped(last))continue;
+        auto* words=reinterpret_cast<const volatile uint32_t*>(p);
+        for(unsigned i=0;i<1024;++i){
+            const uint32_t w=words[i];++editCodeScanned;
+            const unsigned op=w>>26;
+            if((op==36||op==38||op==44)&&(w&0xffffu)==0x1ba0u){
+                editRecordCode(p+4*i,1);continue;
+            }
+            // The observed state object is in the native data region.
+            // Find a matching low-half addi/ori with a corresponding lis.
+            if((op!=14&&op!=24)||i<1||(w&0xffffu)!=(editNativeState[1]&0xffffu))continue;
+            const unsigned reg=op==14?((w>>16)&31u):((w>>21)&31u);
+            const unsigned high=op==14?((editNativeState[1]+0x8000u)>>16):(editNativeState[1]>>16);
+            for(unsigned k=1;k<=12&&k<=i;++k){
+                const uint32_t a=words[i-k];
+                if((a>>26)==15&&((a>>16)&31u)==0&&((a>>21)&31u)==reg&&(a&0xffffu)==high){
+                    editRecordCode(p+4*i,2);break;
+                }
+            }
+        }
+    }
+}
 static void serviceMapEditProbe(const VPADStatus& p){
     const auto phase=mapEditProbePhase.load(std::memory_order_relaxed);
     if(!phase||phase==4||mapEditProbeGate.test_and_set())return;
@@ -5151,6 +5222,7 @@ static void serviceMapEditProbe(const VPADStatus& p){
         sampleEditState(editStateSamples[1],ui);editStateStage=1;
     }else if(phase==3&&editStateStage&&now-mapEditProbeTick>=uint32_t(OSMillisecondsToTicks(1300))){
         sampleEditState(editStateSamples[2],ui);editStateStage=2;
+        surveyEditActivation();
         auto& after=mapEditProbe[1];
         snapshotMapEditContext(after,ui);
         // Record nearest registry object only as an address correlation.
@@ -6997,50 +7069,23 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
                 root.add(WUPSConfigItemStub::Create(std::string(row)));
             }
             char actionRow[120]{};
-            snprintf(actionRow,sizeof actionRow,"Selector chain %u / state %u",editSelectorChain.count,editStateStage);
+            snprintf(actionRow,sizeof actionRow,"State closed %08X open %08X",editNativeState[0],editNativeState[1]);
             root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            for(unsigned j=0;j<editSelectorChain.count;++j){
-                snprintf(actionRow,sizeof actionRow,"%s @%08X",editSelectorChain.name[j],unsigned(editSelectorChain.pane[j]));
+            for(unsigned j=0;j<2;++j)for(unsigned k=0;k<12;k+=4){
+                const auto* w=editStateObjectWords[j]+k;
+                snprintf(actionRow,sizeof actionRow,"%s+%02X %08X %08X %08X %08X",j?"Open":"Closed",k*4,w[0],w[1],w[2],w[3]);
                 root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
             }
-            unsigned stableCount=0,shown=0;
-            const auto& pre=editStateSamples[0];const auto& first=editStateSamples[1];const auto& last=editStateSamples[2];
-            if(editStateStage==2&&pre.receiver&&pre.receiver==first.receiver&&first.receiver==last.receiver&&pre.screen==last.screen){
-                for(unsigned pass=0;pass<2;++pass)for(unsigned j=0;j<editStateWords;++j){
-                    if(!pre.valid[j]||!first.valid[j]||!last.valid[j]||
-                       pre.words[j]==last.words[j]||first.words[j]!=last.words[j])continue;
-                    const auto v=pre.words[j],w=last.words[j];
-                    // Flag/integer transitions first, pointers and other
-                    // stable changes second. No writes and no semantic guesses.
-                    const bool small=(v<=0xffffu&&w<=0xffffu)||((v^w)<0x100u)||
-                        (!(v&0x00ffffffu)&&!(w&0x00ffffffu));
-                    if((pass==0&&!small)||(pass==1&&small))continue;
-                    ++stableCount;
-                    if(shown>=18)continue;
-                    const char* kind=j<editReceiverWords?"R":j<editReceiverWords+editScreenWords?"S":"H";
-                    const unsigned off=j<editReceiverWords?4*j:j<editReceiverWords+editScreenWords?
-                        0x1b00+4*(j-editReceiverWords):4*(j-editReceiverWords-editScreenWords);
-                    snprintf(actionRow,sizeof actionRow,"%s+%03X %08X > %08X",kind,off,v,w);
-                    root.add(WUPSConfigItemStub::Create(std::string(actionRow)));++shown;
-                }
-            }
-            snprintf(actionRow,sizeof actionRow,"Stable changes %u / shown %u",stableCount,shown);
+            snprintf(actionRow,sizeof actionRow,"Code matches %u / shown %u / words %u",editCodeTotal,editCodeCount,editCodeScanned);
             root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            unsigned newCount=0;
-            for(unsigned j=0;j<mapEditProbe[1].count&&newCount<10;++j){
-                const auto& a=mapEditProbe[1].rows[j];bool seen=false;
-                for(unsigned k=0;k<mapEditProbe[0].count;++k)
-                    if(mapEditProbe[0].rows[k].pane==a.pane&&mapEditProbe[0].rows[k].info==a.info){seen=true;break;}
-                if(seen)continue;
-                ++newCount;char row[120]{};
-                snprintf(row,sizeof row,"%s P%08X I%08X @%08X",a.name,unsigned(a.pane),unsigned(a.info),a.caller);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));
-                if(a.slot){
-                    snprintf(row,sizeof row,"Registry candidate %u / info delta %+d",a.slot-1,a.delta);
-                    root.add(WUPSConfigItemStub::Create(std::string(row)));
-                }
+            for(unsigned j=0;j<editCodeCount;++j){
+                const auto& c=editCodeCandidates[j];
+                snprintf(actionRow,sizeof actionRow,"%s %08X (entry %08X)",c.kind==1?"Store":"State",c.pc,c.entry);
+                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
+                snprintf(actionRow,sizeof actionRow,"Code %08X %08X %08X %08X",c.words[0],c.words[1],c.words[2],c.words[3]);
+                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
             }
-            if(!newCount)root.add(WUPSConfigItemStub::Create("No newly visible root/edit panes"));
+
         }
         const auto phase=stampProbePhase.load();
         const char* status=phase==StampWaitFull?"Stamp test: open full map":
@@ -7176,6 +7221,7 @@ static void slateConfigClose(){
         mapEditActionSelf=mapEditActionWrapper=0;mapEditActionType=mapEditActionClass=0;mapEditActionWorldOK=false;
         mapEditOpenFlags=0;memset(mapEditOpenContext,0,sizeof mapEditOpenContext);
         for(auto& sample:editStateSamples)sample={};editStateStage=0;editSelectorChain={};
+        editCodeCount=editCodeTotal=editCodeScanned=0;memset(editNativeState,0,sizeof editNativeState);memset(editStateObjectWords,0,sizeof editStateObjectWords);memset(editStateObjectMask,0,sizeof editStateObjectMask);
         mapEditProbeRegistry=mapEditProbeScreen=0;mapEditProbePhase=1;mapEditProbeGate.clear();
     }
     if(pendingStampProbe){
