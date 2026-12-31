@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.84 — stable closest-zoom terrain feedback and sustained player-marker departure.
+// Super64 Sheikah Slate U v0.1.85 — Remastered Edition release cleanup; preserve v0.1.84 functionality.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -9,7 +9,6 @@
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
-#include <wups/config/WUPSConfigItemStub.h>
 #include <span>
 #include <optional>
 #include <string>
@@ -51,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.84");
+WUPS_PLUGIN_VERSION("0.1.85");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -96,14 +95,10 @@ static std::atomic_flag zoomGate=ATOMIC_FLAG_INIT;
 static std::atomic<uintptr_t> zoomManager{0};
 static std::atomic<int> zoomExpected{-1};
 static std::atomic<uint32_t> nativeZoomRefreshTick{0};
-static void installTerrainFileHooks();
 static bool installTerrainQualityHook();
 static bool terrainQualityTried=false;
-static std::atomic<unsigned> terrainQualityHook{0},terrainQualityPromoted{0};
-static std::atomic<unsigned> terrainQualityCalls[4]{},terrainQualityUpgrades[3]{};
+static std::atomic<unsigned> terrainQualityHook{0};
 static std::atomic<int> terrainFileIntent{-1};
-static std::atomic<unsigned> terrainFileHooks{0};
-static bool terrainFileHooksTried=false;
 // Opening the actual world map is independent of the native minimap flag.
 // Only a deliberate Minus edge arms a bounded stock zoom input.
 static std::atomic<uint32_t> worldZoomRequest{0},worldZoomFrame{0};
@@ -272,9 +267,7 @@ static std::atomic<uintptr_t> inventoryLiveRoot{0};
 static std::atomic<uint32_t> inventoryLiveTick{0};
 static std::atomic<unsigned> equipAutoPhase{0},equipDiagCode{0};
 static std::atomic<unsigned> equipDiagCount[38]{};
-static void equipDiag(unsigned code){
-    if(code<38&&equipDiagCode.exchange(code)!=code)++equipDiagCount[code];
-}
+static inline void equipDiag(unsigned) {}
 static std::atomic<uint32_t> equipAutoStart{0},equipAutoPulse{0},equipAutoReady{0},equipAutoLabelTick{0},equipAutoFocusTick{0},equipAutoItemTick{0},equipAutoTextCheck{0},equipAutoGridTick{0};
 static std::atomic<uintptr_t> equipAutoItem{0},equipAutoPopupInfo{0};
 static std::atomic<uintptr_t> equipAutoCursorInfo{0},equipVisualOwner{0},equipVisualFadeInfo{0};
@@ -466,9 +459,7 @@ static bool navigationMoveFault=false;
 // Temporary, opt-in diagnostic. Only two settled frames are sampled; no SD I/O.
 enum StampProbePhase : unsigned { StampIdle,StampWaitFull,StampWaitLive,StampWaitOverlay,StampComplete };
 static std::atomic<unsigned> stampProbePhase{StampIdle};
-static bool pendingStampProbe=false;
 // One opt-in stock A observation; never sends input or writes game state.
-static bool pendingMapEditProbe=false;
 // 0 idle, 2 await finger release, 3 queued, 4 requested, 5 finished.
 static std::atomic<unsigned> liveSelectorPhase{0},liveSelectorEpoch{0},liveSelectorTick{0},liveSelectorResult{0};
 static std::atomic<bool> liveSelectorPinRoute{false};
@@ -1530,7 +1521,6 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
         // The resource-name hook is installed only after a fresh, verified live-map touch.
         // It runs before the native request manager allocates or opens the resource.
         installTerrainQualityHook();
-        installTerrainFileHooks();
         terrainFileIntent=wanted;nativeZoomRefreshTick=uint32_t(OSGetTime());
     }else {nativeZoomRefreshTick=0;terrainFileIntent=-1;}
     reinterpret_cast<SetScale>(setter)(wanted,0);
@@ -1733,7 +1723,6 @@ static bool startMarkerFrame(uintptr_t tid,const Surface& target) {
             markerFrame.sourceImage=reinterpret_cast<uintptr_t>(src.image);
     } else {markerCache={};slateProMapRootCache={};}
     markerOwner.store(tid);
-    prepareStampSample(ui);
     beginMapSnapFrame(ui);
     hdBeginFrame();startResolutionFrame();
     return true;
@@ -2166,80 +2155,13 @@ static bool hdOwner() {
     const auto tid=markerOwner.load(std::memory_order_relaxed);
     return tid&&tid==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
 }
-// One completed native terrain pass per manual zoom level. Read existing
-// texture descriptors only; no sampler changes, texture copies or new hooks.
-struct TerrainDetailSample {
-    unsigned w,h,mips,first,views,format,caller,calls;
-    unsigned image,desc,bytes,pane,stackCount,stack[8];
-};
-struct TerrainDetailFrame {
-    unsigned terrainCalls,targetCalls,terrainCount,targetCount;
-    TerrainDetailSample terrain[4],target[4];
-};
-static TerrainDetailFrame terrainDetailFrame{},terrainDetailLevels[4]{};
-static std::atomic<bool> terrainDetailReady[4]{};
-static int terrainDetailLevel=-1; // native map render owner only
-static uint32_t terrainDetailZoom=0;
-static void beginTerrainDetail() {
-    terrainDetailLevel=-1;
-    if(!hdRequested.load()||!markerFrame.eligible||interiorScene.load()>=2)return;
-    const int z=zoomExpected.load();
-    if(z<0||z>3||terrainDetailReady[z].load(std::memory_order_acquire))return;
-    const auto tick=nativeZoomRefreshTick.load(),now=uint32_t(OSGetTime());
-    if(!tick||now-tick<uint32_t(OSMillisecondsToTicks(900))||
-       now-tick>uint32_t(OSMillisecondsToTicks(8000)))return;
-    terrainDetailFrame={};terrainDetailZoom=tick;terrainDetailLevel=z;
-}
-static void terrainDetailRecord(TerrainDetailSample (&rows)[4],unsigned& count,
-                                const GX2Texture& t,uintptr_t caller,uintptr_t frame) {
-    const auto& x=t.surface;
-    TerrainDetailSample sample{};
-    sample.w=x.width;sample.h=x.height;sample.mips=x.mipLevels;sample.first=t.viewFirstMip;sample.views=t.viewNumMips;
-    sample.format=unsigned(x.format);sample.caller=warpLink(caller);sample.calls=1;
-    sample.image=unsigned(reinterpret_cast<uintptr_t>(x.image));sample.desc=unsigned(reinterpret_cast<uintptr_t>(&t));
-    sample.bytes=x.imageSize;sample.pane=unsigned(markerFrame.current);
-    for(unsigned i=0;i<count;++i){auto& r=rows[i];
-        if(r.w==sample.w&&r.h==sample.h&&r.mips==sample.mips&&r.first==sample.first&&
-           r.views==sample.views&&r.format==sample.format&&r.caller==sample.caller){++r.calls;return;}}
-    if(count<4){
-        if(sample.caller)sample.stack[sample.stackCount++]=sample.caller;
-        uintptr_t sp=0;uint32_t lr=0;
-        if(warpStackLink(frame,sp)&&readWord(sp+4,lr)&&lr==caller){
-            while(sample.stackCount<8){uintptr_t next=0;
-                if(!warpStackLink(sp,next)||!readWord(next+4,lr))break;
-                const auto link=warpLink(lr);if(!link)break;
-                sample.stack[sample.stackCount++]=link;sp=next;
-            }
-        }
-        rows[count++]=sample;
-    }
-}
-static void observeTerrainDetail(const GX2Texture* t,unsigned unit,uintptr_t caller,uintptr_t frame) {
-    if(terrainDetailLevel<0||!hdBound||!hdOwner()||unit||!t||!t->surface.image||
-       reinterpret_cast<uintptr_t>(t->surface.image)==hdFrameSource||
-       terrainDetailFrame.targetCalls>=128)return;
-    auto& f=terrainDetailFrame;++f.targetCalls;
-    terrainDetailRecord(f.target,f.targetCount,*t,caller,frame);
-    if(!markerFrame.relocating&&(markerFrame.terrainScope||markerFrame.current==markerFrame.map)){
-        ++f.terrainCalls;terrainDetailRecord(f.terrain,f.terrainCount,*t,caller,frame);
-    }
-}
-static void finishTerrainDetail() {
-    const int z=terrainDetailLevel;terrainDetailLevel=-1;
-    if(z<0||z>3||!hdFrameSource||hdBound||hdPendingSource||!hdFrameValid.load()||
-       zoomExpected.load()!=z||nativeZoomRefreshTick.load()!=terrainDetailZoom)return;
-    terrainDetailLevels[z]=terrainDetailFrame;
-    terrainDetailReady[z].store(true,std::memory_order_release);
-}
 static void hdBeginFrame() {
-    beginTerrainDetail();
     hdBound=hdVP=hdSC=hdFault=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
     // One tier per complete native TV layout, including all terrain/marker rebinds.
     hdFrameTier=0;
     if(!hdRequested||!markerFrame.eligible)hdReadySource=0;
 }
 static void hdEndFrame() {
-    finishTerrainDetail();
     if(hdBound){hdBound=false;hdReadySource=0;hdRequested=false;hdMessage=3;}
     if(hdPendingSource){hdPendingSource=0;hdReadySource=0;}
 }
@@ -3316,10 +3238,8 @@ static void finishStampSample() {
 }
 static void publishAutoStockAim();
 static void finishMarkerFrame() {
-    finishStampSample();
     publishAutoStockAim();
     updateMenuAim();
-    captureFullscreenMapGeometry();
     auto& f=markerFrame;
     if(f.corrected)markerCorrected.fetch_add(f.corrected,std::memory_order_relaxed);
     if(f.alreadyLocal)markerLocal.fetch_add(f.alreadyLocal,std::memory_order_relaxed);
@@ -3834,7 +3754,7 @@ static void finishStampDrcSample(){
     stampDrcResult=stampDrcWorking;
     stampProbePhase=StampComplete;
 }
-static void stampActualDraw(bool list=false,uintptr_t caller=0){
+static void stampActualDraw(bool=false,uintptr_t=0){
     // At distant zoom levels a pin can reuse the already-bound texture.
     // Accept the actual native draw as proof, without requiring a new
     // redundant texture bind in that individual picture callback.
@@ -3844,14 +3764,7 @@ static void stampActualDraw(bool list=false,uintptr_t caller=0){
         auto* v=markerFrame.pick.visit;
         if(v&&v->pin&&v->pane==markerFrame.current)v->drawn=true;
     }
-    if(auto* d=stampDrawDetail()){
-        if(list)++d->lists;else ++d->draws;
-        if(stampDrcScope()){d->drawW=854;d->drawH=480;d->hd=0;}
-        else {d->drawW=markerFrame.target.w;d->drawH=markerFrame.target.h;d->hd=hdBound?1u:0u;}
-    }else if(stampDrcScope()&&pad.touchMapReady){
-        if(list)++stampDrcWorking.looseLists;else ++stampDrcWorking.looseDraws;
-        if(!stampDrcWorking.looseCaller)stampDrcWorking.looseCaller=warpLink(caller);
-    }
+
 }
 static void recordControlUniform(uint32_t offset,uint32_t count,const void* data) {
     // The exact v0.0.72 picture shader uploaded projection (28,16), model
@@ -5152,8 +5065,6 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     if(const auto camera=cameraScanAction(b,dst,now))return camera;
     if(dst==GX2_SCAN_TARGET_TV){
         if(worldZoomRequest.load())sampleWorldOpenZoom(now);
-        captureEquipSnapshot(now);
-        capturePopupSelectionProbe(now);
         const bool liveInventory=inventoryScanReady(now);
         if(equipAutoPhase.load()==1||equipAutoPhase.load()==3)sampleEquipAuto(now);
         const auto frame=menuFrameTick.exchange(0),placeholder=placeholderTick.load();
@@ -5220,7 +5131,7 @@ static bool routeEntryMatches(unsigned kind,const TravelGuardReport& g) {
     return true;
 }
 static bool install();
-static bool installDiagnostics();
+static bool installMirrorHooks();
 static bool installScanHook();
 static bool installTargetHook();
 static bool installMarkerModelHook();
@@ -6065,194 +5976,6 @@ static uint32_t editCandidateEntry(uintptr_t pc){
         }
     }
     return 0;
-}
-// Map tile resolution is chosen before GX2 binding. Locate the two documented
-// native filename literals and their PPC references, using mapped U-King pages
-// only. Runs in small slices after a deliberate live-map zoom, not at boot.
-struct TerrainPathRef { unsigned kind,pc,entry,hi,lo,words[8]; };
-static constexpr unsigned terrainPathMax=4,terrainRefMax=16;
-static uintptr_t terrainPathStrings[2][terrainPathMax]{};
-static unsigned terrainPathCounts[2]{},terrainRefCounts[2]{},terrainRefTotals[2]{};
-static TerrainPathRef terrainPathRefs[2][terrainRefMax]{};
-static std::atomic<unsigned> terrainPathPhase{0}; // idle, strings, code, done
-static std::atomic_flag terrainPathGate=ATOMIC_FLAG_INIT;
-static unsigned terrainPathSection=0,terrainPathOffset=0;
-static uint32_t terrainPathLast=0;
-static constexpr const char* terrainPathNeedles[]={"UI/MapTex/MainField/MapTex","%s%s_%c-%c%s.bmaptex"};
-static void terrainPathRecord(unsigned kind,uintptr_t p){
-    auto& n=terrainPathCounts[kind];
-    for(unsigned i=0;i<n;++i)if(terrainPathStrings[kind][i]==p)return;
-    if(n<terrainPathMax)terrainPathStrings[kind][n++]=p;
-}
-static void terrainPathTextRef(unsigned kind,uintptr_t pc,uint32_t hi,uint32_t lo){
-    ++terrainRefTotals[kind];
-    auto& n=terrainRefCounts[kind];if(n>=terrainRefMax)return;
-    auto& r=terrainPathRefs[kind][n++];r={};r.kind=kind;r.pc=warpLink(pc);
-    r.entry=editCandidateEntry(pc);r.hi=hi;r.lo=lo;
-    for(unsigned j=0;j<8;++j)readWord(pc-12+4*j,r.words[j]);
-}
-static void serviceTerrainPathScan(){
-    if(terrainPathPhase.load(std::memory_order_relaxed)==3||!liveRoute.load()||!verified||mainModule<0||
-       !hdRequested.load()||!nativeZoomRefreshTick.load()||configMenuOpen.load()||loadingMirrorState.load()||
-       terrainPathGate.test_and_set())return;
-    struct Unlock { ~Unlock(){terrainPathGate.clear();} } unlock;
-    auto phase=terrainPathPhase.load(std::memory_order_relaxed);
-    if(phase==3)return;
-    const auto now=uint32_t(OSGetTime());
-    if(terrainPathLast&&now-terrainPathLast<uint32_t(OSMillisecondsToTicks(16)))return;
-    terrainPathLast=now;
-    if(!phase){terrainPathSection=terrainPathOffset=0;phase=1;terrainPathPhase.store(1);}
-    const auto& m=modules[mainModule];
-    // Limit work to 16 mapped pages per input update (64 KiB maximum).
-    for(unsigned budget=0;budget<16;++budget){
-        if(phase==1){
-            if(terrainPathSection>=2){
-                terrainPathOffset=0;phase=2;terrainPathPhase.store(2);
-                if(!terrainPathCounts[0]&&!terrainPathCounts[1]){terrainPathPhase.store(3,std::memory_order_release);return;}
-                continue;
-            }
-            const uintptr_t base=terrainPathSection?m.data:m.read;
-            const unsigned size=terrainPathSection?m.dataSize:m.readSize;
-            if(!base||terrainPathOffset>=size){++terrainPathSection;terrainPathOffset=0;continue;}
-            const uintptr_t p=base+terrainPathOffset;
-            unsigned bytes=0x1000u-unsigned(p&0xfffu);if(bytes>size-terrainPathOffset)bytes=size-terrainPathOffset;
-            terrainPathOffset+=bytes;
-            if(!bytes||!mapped(p)||!mapped(p+bytes-1))continue;
-            const auto* data=reinterpret_cast<const char*>(p);
-            for(unsigned j=0;j<bytes;++j){
-                const unsigned kind=data[j]=='U'?0u:data[j]=='%'?1u:2u;
-                if(kind>=2||terrainPathCounts[kind]>=terrainPathMax)continue;
-                const auto n=std::strlen(terrainPathNeedles[kind])+1;
-                if(n<=bytes-j&&!std::memcmp(data+j,terrainPathNeedles[kind],n))terrainPathRecord(kind,p+j);
-            }
-        } else {
-            if(terrainPathOffset>=m.textSize||!m.text){terrainPathPhase.store(3,std::memory_order_release);return;}
-            const uintptr_t p=m.text+terrainPathOffset;
-            unsigned bytes=0x1000u-unsigned(p&0xfffu);if(bytes>m.textSize-terrainPathOffset)bytes=m.textSize-terrainPathOffset;
-            terrainPathOffset+=bytes;
-            if(bytes<4||(p&3u)||!mapped(p)||!mapped(p+bytes-4))continue;
-            const auto* code=reinterpret_cast<const volatile uint32_t*>(p);
-            for(unsigned i=0;i<bytes/4;++i){
-                const uint32_t w=code[i];const unsigned op=w>>26;
-                if(op!=14&&op!=24)continue; // addi or ori following lis
-                const unsigned reg=op==14?((w>>16)&31u):((w>>21)&31u);
-                if(op==14&&!reg)continue;
-                for(unsigned k=0;k<2;++k)for(unsigned a=0;a<terrainPathCounts[k];++a){
-                    const uintptr_t addr=terrainPathStrings[k][a];
-                    if((w&0xffffu)!=(addr&0xffffu))continue;
-                    const unsigned high=unsigned(op==14?((addr+0x8000u)>>16):(addr>>16))&0xffffu;
-                    for(unsigned j=1;j<=24;++j){
-                        if(p+4*i<m.text+4*j)break;
-                        uint32_t v=0;const auto at=p+4*i-4*j;
-                        if(j<=i)v=code[i-j];else if(!readWord(at,v))break;
-                        if((v>>26)==15&&((v>>16)&31u)==0&&((v>>21)&31u)==reg&&(v&0xffffu)==high){
-                            terrainPathTextRef(k,p+4*i,v,w);break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-// Capture map resource requests without changing paths or touching SD in FS hooks.
-// The extra hooks are installed only following a deliberate live-map zoom.
-struct TerrainFileRow { char path[192]; int zoom; unsigned api,caller,calls; };
-static TerrainFileRow terrainFiles[192]{};
-static unsigned terrainFileCount=0,terrainFileOverflow=0;
-static std::atomic_flag terrainFileGate=ATOMIC_FLAG_INIT;
-static std::atomic<unsigned> terrainReportStatus{0}; // pending, saved, failed, busy
-static std::atomic<int> terrainReportError{0};
-static std::atomic<unsigned> terrainReportMethod{0};
-static void observeTerrainFile(const char* path,unsigned api,uintptr_t caller){
-    const int zoom=terrainFileIntent.load(std::memory_order_relaxed);
-    if(zoom<0||zoom>3||!path||configMenuOpen.load()||!liveRoute.load()||terrainReportStatus.load()!=0)return;
-    if(!std::strstr(path,"MapTex")||!std::strstr(path,"bmaptex"))return;
-    if(terrainFileGate.test_and_set())return;
-    struct Unlock { ~Unlock(){terrainFileGate.clear();} } unlock;
-    const auto link=warpLink(caller);
-    for(unsigned i=0;i<terrainFileCount;++i){auto& r=terrainFiles[i];
-        if(r.zoom==zoom&&r.api==api&&r.caller==link&&!std::strncmp(r.path,path,sizeof r.path-1)){++r.calls;return;}}
-    if(terrainFileCount>=sizeof terrainFiles/sizeof terrainFiles[0]){++terrainFileOverflow;return;}
-    auto& r=terrainFiles[terrainFileCount++];r={};r.zoom=zoom;r.api=api;r.caller=link;r.calls=1;
-    std::snprintf(r.path,sizeof r.path,"%s",path);
-}
-static unsigned terrainReadyMask(){
-    unsigned mask=0;for(unsigned z=0;z<4;++z)if(terrainDetailReady[z].load(std::memory_order_acquire))mask|=1u<<z;return mask;
-}
-// Export solely through standard stdio on the existing mounted WUT devices.
-// Never initialize, mount, or use a separate native FS client.
-struct TerrainReportWriter {
-    FILE* fp=nullptr;int error=0;unsigned method=0;
-    bool open(){
-        errno=0;method=1;
-        fp=std::fopen("fs:/vol/external01/wiiu/SheikahSlateU-terrain.txt","w");
-        if(fp)return true;
-        const int nativeAlias=errno;errno=0;method=2;
-        fp=std::fopen("sd:/wiiu/SheikahSlateU-terrain.txt","w");
-        if(fp)return true;
-        error=errno?errno:(nativeAlias?nativeAlias:EIO);return false;
-    }
-    template<typename... A> void print(const char* fmt,A... args){
-        if(error)return;
-        if(!fp){error=EIO;return;}
-        if(std::fprintf(fp,fmt,args...)<0)error=errno?errno:EIO;
-    }
-    bool finish(){
-        if(fp){if(std::ferror(fp)&&!error)error=errno?errno:EIO;
-            if(std::fclose(fp)&&!error)error=errno?errno:EIO;fp=nullptr;
-        }
-        return !error;
-    }
-};
-static void terrainReportCode(TerrainReportWriter& out,unsigned from,unsigned to){
-    if(from>=to)return;
-    for(unsigned link=from;link<to;link+=4){const auto ea=translateText(link);uint32_t w=0;
-        if(ea&&readWord(ea,w))out.print("%08X %08X\n",link,w);
-    }
-}
-static void saveTerrainReport(){
-    // UI callback only, after publication of all four native samples and scan.
-    // No file operations in GX2, input, or resource request callbacks.
-    if(terrainReportStatus.load()==1||terrainPathPhase.load(std::memory_order_acquire)!=3||terrainReadyMask()!=15u)return;
-    if(terrainFileGate.test_and_set())return;
-    terrainReportStatus=3;
-    TerrainReportWriter out;
-    if(!out.open()){out.finish();terrainReportMethod=out.method;terrainReportError=out.error;terrainReportStatus=2;terrainFileGate.clear();return;}
-    terrainReportMethod=out.method;terrainReportError=0;
-    out.print("Sheikah Slate U v0.1.84 terrain report; title=%08X; native target=854x480\n",titleID);
-    out.print("TILE QUALITY hook=%u promoted=%u tier calls 0=%u 1=%u 2=%u 3=%u\n",terrainQualityHook.load(),terrainQualityPromoted.load(),terrainQualityCalls[0].load(),terrainQualityCalls[1].load(),terrainQualityCalls[2].load(),terrainQualityCalls[3].load());
-    out.print("PROMOTIONS by zoom 0=%u 1=%u 2=%u\n",terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
-    if(mainModule>=0){const auto& m=modules[mainModule];
-        out.print("U-King text=%08X+%08X data=%08X+%08X read=%08X+%08X\n",m.text,m.textSize,m.data,m.dataSize,m.read,m.readSize);}
-    for(unsigned z=0;z<4;++z){const auto& f=terrainDetailLevels[z];
-        out.print("\nZOOM %u terrain=%u target=%u\n",z,f.terrainCalls,f.targetCalls);
-        for(unsigned k=0;k<2;++k){const auto* rows=k?f.target:f.terrain;const unsigned n=k?f.targetCount:f.terrainCount;
-            for(unsigned j=0;j<n;++j){const auto& r=rows[j];
-                out.print("%c %ux%u mips=%u view=%u+%u format=%X calls=%u caller=%08X image=%08X tex=%08X bytes=%u pane=%08X stack:",k?'B':'T',r.w,r.h,r.mips,r.first,r.views,r.format,r.calls,r.caller,r.image,r.desc,r.bytes,r.pane);
-                for(unsigned i=0;i<r.stackCount;++i)out.print(" %08X",r.stack[i]);out.print("\n");
-            }
-        }
-    }
-    out.print("\nMAP FILE REQUESTS hooks=%X rows=%u overflow=%u\n",terrainFileHooks.load(),terrainFileCount,terrainFileOverflow);
-    for(unsigned i=0;i<terrainFileCount;++i){const auto& r=terrainFiles[i];
-        out.print("Z%d API%u @%08X x%u %s\n",r.zoom,r.api,r.caller,r.calls,r.path);}
-    terrainFileGate.clear();
-    for(unsigned k=0;k<2;++k){
-        out.print("\nLITERAL %s strings=%u refs=%u shown=%u\n",terrainPathNeedles[k],terrainPathCounts[k],terrainRefTotals[k],terrainRefCounts[k]);
-        for(unsigned j=0;j<terrainPathCounts[k];++j){const auto p=terrainPathStrings[k][j];
-            out.print("literal @%08X nearby words:\n",unsigned(p));
-            const auto a=p&~uintptr_t(3);const auto& m=modules[mainModule];
-            for(int off=-0x40;off<0xc0;off+=4){const auto at=a+off;uint32_t w=0;
-                if((inside(m.read,m.readSize,at,4)||inside(m.data,m.dataSize,at,4))&&readWord(at,w))out.print("%08X %08X\n",unsigned(at),w);}
-        }
-        for(unsigned i=0;i<terrainRefCounts[k];++i){const auto& r=terrainPathRefs[k][i];
-            out.print("\nXREF %c pc=%08X entry=%08X hi=%08X lo=%08X\n",k?'F':'P',r.pc,r.entry,r.hi,r.lo);
-            const unsigned from=r.entry&&r.entry<=r.pc&&r.pc-r.entry<=0x1000u?r.entry:(r.pc>=0x02000180u?r.pc-0x180u:0x02000000u);
-            terrainReportCode(out,from,r.pc+0x300u);
-        }
-    }
-    const bool saved=out.finish();terrainReportError=out.error;
-    terrainReportStatus=saved?1u:2u;
 }
 static void editRecordCode(uintptr_t pc,unsigned kind){
     ++editCodeTotal;
@@ -7477,7 +7200,6 @@ static void publishInventoryFocus() {
     }
     a.currentX=sx;a.currentY=sy;a.frame=uint32_t(OSGetTime());
     if(a.released&&std::fabs(a.targetX-sx)<2.0f&&std::fabs(a.targetY-sy)<2.0f)
-        captureEquipFocus(a.start,a.xy);
 }
 struct InventoryNavScope {
     bool active=false;
@@ -8225,7 +7947,7 @@ static void activateSlate(bool manual) {
                 if(markers)installDirectHook();
                 installProQueryHook();
                 // Keep native fast travel exactly on the hardware-proven route.
-                const bool scanReady=installDiagnostics();
+                const bool scanReady=installMirrorHooks();
                 loadingMirrorReady=scanReady&&installTravelSceneHook();
                 menuMirrorReady=scanReady;
                 menuFrameTick=0;if(!preGameMirror.load())menuCopyTick=0;
@@ -8365,8 +8087,6 @@ static bool resumeStockInputIfNeeded(const VPADStatus* buffers) {
 }
 static void slateSettingChanged(ConfigItemBoolean*,bool value){pendingSlate=value;}
 static void slateProSettingChanged(ConfigItemBoolean*,bool value){pendingSlatePro=value;}
-static void stampProbeSettingChanged(ConfigItemBoolean*,bool value){pendingStampProbe=value;}
-static void mapEditProbeSettingChanged(ConfigItemBoolean*,bool value){pendingMapEditProbe=value;}
 static constexpr WUPSConfigItemMultipleValues::ValuePair breathingOptions[]={
     {BreathingOff,"OFF (100%)"},{BreathingSoft,"Soft (75-100%)"},
     {BreathingReduced,"Reduced (50-100%)"},{BreathingOriginal,"Original"}};
@@ -8375,8 +8095,7 @@ static void slateBreathingChanged(ConfigItemMultipleValues*,uint32_t value){
 }
 static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle handle){
     configMenuOpen=true;pendingSlate=configuredSlate.load();pendingSlatePro=configuredSlatePro.load();
-    saveTerrainReport();
-    pendingBreathing=configuredBreathing.load();pendingStampProbe=false;pendingMapEditProbe=false;
+    pendingBreathing=configuredBreathing.load();
     WUPSConfigCategory root(handle);
     try {
         root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("enabled"),"Enable Sheikah Slate U",false,pendingSlate,slateSettingChanged));
@@ -8385,173 +8104,6 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             std::optional<const std::string>("gamepad_breathing"),"GamePad Breathing",
             BreathingOff,pendingBreathing,
             std::span<const WUPSConfigItemMultipleValues::ValuePair>(breathingOptions),slateBreathingChanged));
-        {
-            const unsigned phase=terrainPathPhase.load(std::memory_order_acquire);
-            char row[100]{};
-            root.add(WUPSConfigItemStub::Create(std::string(phase==3?"Tile selector: scan complete":phase==2?"Tile selector: scanning code":phase==1?"Tile selector: scanning strings":"Tile selector: zoom once to start")));
-            const auto report=terrainReportStatus.load();
-            snprintf(row,sizeof row,"Terrain log: %s / levels %X",report==1?"SAVED":report==2?"SD write failed": "waiting",terrainReadyMask());
-            if(report==2){root.add(WUPSConfigItemStub::Create(std::string(row)));
-                snprintf(row,sizeof row,"SD method %u / error %d",terrainReportMethod.load(),terrainReportError.load());}
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Tile quality: hook %u / upgrades %u %u %u",terrainQualityHook.load(),terrainQualityUpgrades[0].load(),terrainQualityUpgrades[1].load(),terrainQualityUpgrades[2].load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            if(phase==3){
-                snprintf(row,sizeof row,"Path strings %u / format %u; refs %u / %u",terrainPathCounts[0],terrainPathCounts[1],terrainRefTotals[0],terrainRefTotals[1]);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));
-                for(unsigned k=0;k<2;++k)for(unsigned i=0;i<terrainRefCounts[k]&&i<2;++i){
-                    const auto& r=terrainPathRefs[k][i];
-                    snprintf(row,sizeof row,"%c %08X entry %08X",k?'F':'P',r.pc,r.entry);
-                    root.add(WUPSConfigItemStub::Create(std::string(row)));
-                    snprintf(row,sizeof row,"Code %08X %08X %08X %08X",r.words[0],r.words[1],r.words[2],r.words[3]);
-                    root.add(WUPSConfigItemStub::Create(std::string(row)));
-                    snprintf(row,sizeof row,"Next %08X %08X %08X %08X",r.words[4],r.words[5],r.words[6],r.words[7]);
-                    root.add(WUPSConfigItemStub::Create(std::string(row)));
-                }
-            }
-        }
-        root.add(WUPSConfigItemStub::Create(std::string("Terrain detail: zoom 0 (far) to 3 (near)")));
-        for(unsigned z=0;z<4;++z){
-            char row[100]{};
-            if(!terrainDetailReady[z].load(std::memory_order_acquire)){
-                snprintf(row,sizeof row,"Zoom %u: not sampled",z);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));continue;
-            }
-            const auto& f=terrainDetailLevels[z];
-            snprintf(row,sizeof row,"Zoom %u: terrain %u / target %u",z,f.terrainCalls,f.targetCalls);
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            const auto* rows=f.terrainCount?f.terrain:f.target;
-            const unsigned count=f.terrainCount?f.terrainCount:f.targetCount;
-            for(unsigned i=0;i<count;++i){const auto& r=rows[i];
-                snprintf(row,sizeof row,"%c %ux%u M%u V%u+%u F%X @%08X x%u",
-                    f.terrainCount?'T':'B',r.w,r.h,r.mips,r.first,r.views,r.format,r.caller,r.calls);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));
-            }
-        }
-        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_stamp_probe"),
-            "Arm stamp test (temporary)",false,pendingStampProbe,stampProbeSettingChanged));
-        root.add(WUPSConfigItemBoolean::Create(std::optional<const std::string>("arm_map_edit_probe"),
-            "Arm map edit test (temporary)",false,pendingMapEditProbe,mapEditProbeSettingChanged));
-        {
-            char row[100]{};
-            snprintf(row,sizeof row,"Live selector: P%u R%u ID%X Vis%u",liveSelectorPhase.load(),liveSelectorResult.load(),liveSelectorStateID.load(),liveSelectorVisible.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Selector layer: TV%u / Pad%u / guard%u",selectorOverlayTV.load(),selectorOverlayPad.load(),selectorOverlayGuard.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"State %08X > %08X",liveSelectorBefore.load(),liveSelectorAfter.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Pin touch: cells %u / focus %u / result %u",pinTouchCells.load(),pinTouchFocus.load(),pinTouchResult.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            snprintf(row,sizeof row,"Tap scale: S%u X%u Y%u E%u",tapScaleSource.load(),tapScaleX1000.load(),tapScaleY1000.load(),tapScaleResidual100.load());
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-        }
-        const auto editPhase=mapEditProbePhase.load();
-        root.add(WUPSConfigItemStub::Create(editPhase==4?"Map edit: complete":
-            editPhase==3?"Map edit: sampling selector":editPhase==2?"Map edit: press A on map":
-            editPhase==1?"Map edit: open full map":"Map edit: not armed"));
-        if(editPhase==4&&!mapEditProbeGate.test_and_set()){
-            struct Unlock{~Unlock(){mapEditProbeGate.clear();}} unlock;
-            for(unsigned i=0;i<2;++i){
-                const auto& m=mapEditProbe[i];char row[120]{};
-                snprintf(row,sizeof row,"%s G%08X W%08X T%X C%X N%u",i?"After":"Before",
-                    unsigned(m.gate),unsigned(m.wrapper),unsigned(m.type),unsigned(m.action),m.count);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));
-            }
-            char actionRow[120]{};
-            snprintf(actionRow,sizeof actionRow,"State closed %08X open %08X",editNativeState[0],editNativeState[1]);
-            root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            for(unsigned j=0;j<2;++j)for(unsigned k=0;k<12;k+=4){
-                const auto* w=editStateObjectWords[j]+k;
-                snprintf(actionRow,sizeof actionRow,"%s+%02X %08X %08X %08X %08X",j?"Open":"Closed",k*4,w[0],w[1],w[2],w[3]);
-                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            }
-            snprintf(actionRow,sizeof actionRow,"Code matches %u / shown %u / words %u",editCodeTotal,editCodeCount,editCodeScanned);
-            root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            for(unsigned j=0;j<editCodeCount;++j){
-                const auto& c=editCodeCandidates[j];
-                snprintf(actionRow,sizeof actionRow,"%s %08X (entry %08X)",c.kind==1?"Store":"State",c.pc,c.entry);
-                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-                snprintf(actionRow,sizeof actionRow,"Code %08X %08X %08X %08X",c.words[0],c.words[1],c.words[2],c.words[3]);
-                root.add(WUPSConfigItemStub::Create(std::string(actionRow)));
-            }
-
-        }
-        const auto phase=stampProbePhase.load();
-        const char* status=phase==StampWaitFull?"Stamp test: open full map":
-            phase==StampWaitLive?"Stamp test: return to gameplay":
-            phase==StampWaitOverlay?"Stamp test: sampling GamePad overlay":
-            phase==StampComplete?"Stamp test: complete":"Stamp test: not armed";
-        root.add(WUPSConfigItemStub::Create(status));
-        if(phase==StampComplete){
-            char summary[100]{};
-            snprintf(summary,sizeof summary,"DRC overlay: %u calls / %u detailed / loose %u+%u @%08X",
-                stampDrcResult.calls,stampDrcResult.detailCount,stampDrcResult.looseDraws,
-                stampDrcResult.looseLists,stampDrcResult.looseCaller);
-            root.add(WUPSConfigItemStub::Create(std::string(summary)));
-            for(unsigned j=0;j<stampDrcResult.detailCount;++j){
-                const auto& d=stampDrcResult.details[j];
-                char title[90]{},state[100]{};
-                snprintf(title,sizeof title,"D%u: %s / %s",j+1,d.leaf,d.parent);
-                snprintf(state,sizeof state,"D%u: XY %.1f %.1f M%u A%u tex %ux%u D%u L%u",
-                    j+1,double(d.x),double(d.y),d.modelSeen,d.alpha,d.texW,d.texH,d.draws,d.lists);
-                root.add(WUPSConfigItemStub::Create(std::string(title)));
-                root.add(WUPSConfigItemStub::Create(std::string(state)));
-            }
-        }
-        // Put the useful class comparison first; compact one row per class.
-        if(phase>=StampWaitLive){
-            root.add(WUPSConfigItemStub::Create("Marker classes: group/picture calls F vs L"));
-            const auto& full=stampProbeResults[0];
-            const auto& live=stampProbeResults[1];
-            for(unsigned i=0;i<full.censusCount;++i){
-                const auto& a=full.census[i];unsigned lg=0,lp=0,lm=0;
-                if(phase==StampComplete)for(unsigned j=0;j<live.censusCount;++j)
-                    if(!strcmp(a.name,live.census[j].name)){lg=live.census[j].groups;lp=live.census[j].pictures;lm=live.census[j].moved;break;}
-                char row[100]{};
-                if(phase==StampComplete)snprintf(row,sizeof row,"%s F%u/%u L%u/%u M%u",a.name,a.groups,a.pictures,lg,lp,lm);
-                else snprintf(row,sizeof row,"%s F%u/%u L pending",a.name,a.groups,a.pictures);
-                root.add(WUPSConfigItemStub::Create(std::string(row)));
-            }
-            if(phase==StampComplete)for(unsigned j=0;j<live.censusCount;++j){
-                const auto& b=live.census[j];bool found=false;
-                for(unsigned i=0;i<full.censusCount;++i)if(!strcmp(full.census[i].name,b.name)){found=true;break;}
-                if(!found){
-                    char row[100]{};
-                    snprintf(row,sizeof row,"%s F0/0 L%u/%u M%u",b.name,b.groups,b.pictures,b.moved);
-                    root.add(WUPSConfigItemStub::Create(std::string(row)));
-                }
-            }
-            if(full.censusOverflow||(phase==StampComplete&&live.censusOverflow))
-                root.add(WUPSConfigItemStub::Create("Marker census limit reached"));
-        }
-        for(unsigned i=0;i<2;++i){
-            if((i==0&&phase<StampWaitLive)||(i==1&&phase!=StampComplete))continue;
-            const auto& r=stampProbeResults[i];
-            char row[100]{},row2[100]{};
-            snprintf(row,sizeof row,"%s: groups %u / leaves %u / visible %u%s",
-                i?"Live":"Full",r.groups.load(),r.leaves.load(),r.visible.load(),
-                r.limited.load()?" (limit)":"");
-            snprintf(row2,sizeof row2,"%s: calls %u / moved %u / detailed %u",
-                i?"Live":"Full",r.calls.load(),r.relocated.load(),r.detailCount);
-            root.add(WUPSConfigItemStub::Create(std::string(row)));
-            root.add(WUPSConfigItemStub::Create(std::string(row2)));
-            for(unsigned j=0;j<r.detailCount&&j<stampDetailLimit;++j){
-                const auto& d=r.details[j];
-                char name[90]{},model[90]{},state[100]{},target[90]{};
-                const char* mode=i?"L":"F";
-                snprintf(name,sizeof name,"%s%u: %s / %s",mode,j+1,d.leaf,d.parent);
-                snprintf(model,sizeof model,"%s%u: XY %.1f %.1f M%u / P %.4f %.4f (%u)",
-                    mode,j+1,double(d.x),double(d.y),d.modelSeen,double(d.projX),double(d.projY),d.projectionSeen);
-                snprintf(state,sizeof state,"%s%u: A%u / shader %.2f (%u) / tex %ux%u (%u)",
-                    mode,j+1,d.alpha,double(d.pixelAlpha),d.pixelSeen,d.texW,d.texH,d.textureBinds);
-                snprintf(target,sizeof target,"%s%u: draws %u lists %u / target %ux%u HD%u",
-                    mode,j+1,d.draws,d.lists,d.drawW,d.drawH,d.hd);
-                root.add(WUPSConfigItemStub::Create(std::string(name)));
-                root.add(WUPSConfigItemStub::Create(std::string(model)));
-                root.add(WUPSConfigItemStub::Create(std::string(state)));
-                root.add(WUPSConfigItemStub::Create(std::string(target)));
-            }
-        }
     }catch(...){configMenuOpen=false;return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;}
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
@@ -8604,19 +8156,6 @@ static void slateConfigClose(){
     }
     if(changed)preferencesDirty=true;
     if(enabled.load())configInputResume=true;
-    if(pendingMapEditProbe&&!mapEditProbeGate.test_and_set()){
-        mapEditProbe[0]={};mapEditProbe[1]={};mapEditProbeTick=0;
-        mapEditActionCalls=mapEditActionCaller=mapEditActionGateBefore=mapEditActionGateAfter=0;
-        mapEditActionSelf=mapEditActionWrapper=0;mapEditActionType=mapEditActionClass=0;mapEditActionWorldOK=false;
-        mapEditOpenFlags=0;memset(mapEditOpenContext,0,sizeof mapEditOpenContext);
-        for(auto& sample:editStateSamples)sample={};editStateStage=0;editSelectorChain={};
-        editCodeCount=editCodeTotal=editCodeScanned=0;memset(editNativeState,0,sizeof editNativeState);memset(editStateObjectWords,0,sizeof editStateObjectWords);memset(editStateObjectMask,0,sizeof editStateObjectMask);
-        mapEditProbeRegistry=mapEditProbeScreen=0;mapEditProbePhase=1;mapEditProbeGate.clear();
-    }
-    if(pendingStampProbe){
-        const auto phase=stampProbePhase.load();
-        if(phase==StampIdle||phase==StampComplete)stampProbePhase=StampWaitFull;
-    }
     configMenuOpen=false;
     queueSlatePreferences();
 }
@@ -8671,16 +8210,7 @@ ON_APPLICATION_START() {
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;
     stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;nativeZoomRefreshTick=0;zoomGate.clear();
-    terrainDetailLevel=-1;terrainDetailZoom=0;terrainDetailFrame={};
-    for(auto& ready:terrainDetailReady)ready.store(false,std::memory_order_relaxed);
-    terrainPathPhase=0;terrainPathGate.clear();terrainPathSection=terrainPathOffset=terrainPathLast=0;
-    memset(terrainPathStrings,0,sizeof terrainPathStrings);memset(terrainPathCounts,0,sizeof terrainPathCounts);
-    memset(terrainRefCounts,0,sizeof terrainRefCounts);memset(terrainRefTotals,0,sizeof terrainRefTotals);
-    terrainFileIntent=-1;terrainFileHooks=0;terrainFileHooksTried=false;terrainFileGate.clear();
-    terrainQualityHook=terrainQualityPromoted=0;terrainQualityTried=false;
-    for(auto& calls:terrainQualityCalls)calls=0;
-    for(auto& upgraded:terrainQualityUpgrades)upgraded=0;
-    terrainFileCount=terrainFileOverflow=0;terrainReportStatus=0;terrainReportMethod=0;terrainReportError=0;
+    terrainFileIntent=-1;terrainQualityHook=0;terrainQualityTried=false;
     cancelWorldOpenZoom();
     touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
@@ -8737,7 +8267,6 @@ DECL_FUNCTION(void,GX2SetColorBuffer,const GX2ColorBuffer* b,GX2RenderTarget slo
 // family suffix before requesting the terrain resource. Forward all other
 // arguments/result exactly; never redirect a low-level FS request.
 DECL_FUNCTION(uintptr_t,TerrainQualityName,uint32_t x,uint32_t y,int tier,void* destination){
-    if(tier>=0&&tier<4)++native::terrainQualityCalls[tier];
     const int zoom=native::terrainFileIntent.load();
     // Only promote the primary tile family for the active outdoor zoom.
     // Unrelated background tiers and the already-maximal closest view are unchanged.
@@ -8747,22 +8276,10 @@ DECL_FUNCTION(uintptr_t,TerrainQualityName,uint32_t x,uint32_t y,int tier,void* 
        !native::loadingMirrorState.load()&&!native::configMenuOpen.load()){
         const auto tick=native::gameplaySourceTick.load(),now=uint32_t(OSGetTime());
         if(tick&&now-tick<=uint32_t(OSMillisecondsToTicks(200))){
-            --tier;++native::terrainQualityPromoted;++native::terrainQualityUpgrades[zoom];
+            --tier;
         }
     }
     return real_TerrainQualityName(x,y,tier,destination);
-}
-DECL_FUNCTION(FSStatus,FSOpenFile,FSClient* client,FSCmdBlock* block,const char* path,const char* mode,FSFileHandle* handle,FSErrorFlag errorMask){
-    native::observeTerrainFile(path,1,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    return real_FSOpenFile(client,block,path,mode,handle,errorMask);
-}
-DECL_FUNCTION(FSStatus,FSOpenFileAsync,FSClient* client,FSCmdBlock* block,const char* path,const char* mode,FSFileHandle* handle,FSErrorFlag errorMask,FSAsyncData* asyncData){
-    native::observeTerrainFile(path,2,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    return real_FSOpenFileAsync(client,block,path,mode,handle,errorMask,asyncData);
-}
-DECL_FUNCTION(FSStatus,FSOpenFileExAsync,FSClient* client,FSCmdBlock* block,const char* path,const char* mode,FSMode createMode,FSOpenFileFlags openFlag,uint32_t preallocSize,FSFileHandle* handle,FSErrorFlag errorMask,FSAsyncData* asyncData){
-    native::observeTerrainFile(path,3,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
-    return real_FSOpenFileExAsync(client,block,path,mode,createMode,openFlag,preallocSize,handle,errorMask,asyncData);
 }
 DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -8774,7 +8291,6 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
         if(native::travelTraceState.load(std::memory_order_relaxed)==1&&!unit&&t&&native::hdStockSurface(t->surface)&&
            native::warpLink(caller)==0x03C58160u)++native::proHudPictures;
         native::resolutionTexture(t,unit,caller);
-        native::observeTerrainDetail(t,unit,caller,reinterpret_cast<uintptr_t>(__builtin_frame_address(0)));
         if(native::hdRequested.load(std::memory_order_relaxed)&&!unit&&t&&caller==native::captureTextureCaller)native::hdCompleteCache(*t);
         native::observeIconTexture(t,unit);
         native::captureRuneIconTexture(t,unit);
@@ -8783,7 +8299,6 @@ DECL_FUNCTION(void,GX2SetPixelTexture,const GX2Texture* t,uint32_t unit) {
         if(!unit&&actual==t&&t&&native::hdOwner()&&native::warpLink(caller)==0x03C58160u)
             if(const auto* sample=native::hdSampling(*t))actual=sample;
     }
-    native::stampTextureState(actual,unit);
     real_GX2SetPixelTexture(actual,unit);
 }
 DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2ScanTarget dst) {
@@ -8958,8 +8473,6 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     serviceStockActionTicket(buffers,numSamples);
     serviceLiveSelectorInput(buffers,numSamples,requestMinus,requestA);
     const auto &p=buffers[0];
-    serviceMapEditProbe(p);
-    serviceTerrainPathScan();
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
     if(!tv&&(p.trigger&(VPAD_BUTTON_B|VPAD_BUTTON_PLUS|VPAD_BUTTON_MINUS))){
@@ -9142,7 +8655,6 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
     if(token.markerTV)native::finishMarkerFrame();
     if(token.featureTV)native::finishFeature();
     if(token.routeDrc) {
-        native::finishStampDrcSample();
         if(native::liveRoute) {
             if(native::pad.seenBg)native::bgMisses=0;
             else if(++native::bgMisses>=4){native::routeBgPane=0;native::routeTextPane=0;native::bgMisses=0;}
@@ -9162,14 +8674,12 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
 DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     if(native::hidePendingPromptPane(pane,drawInfo,caller)||native::hidePromptFocus(pane,drawInfo,caller))return;
-    native::capturePromptPane(pane,drawInfo,caller);
     if(native::liveSelectorPhase.load(std::memory_order_relaxed)==4&&
        !native::liveSelectorVisible.load(std::memory_order_relaxed)){
         const auto p=reinterpret_cast<uintptr_t>(pane);
         if(native::named(p,"Pa_StampBox_00")&&native::visiblePane(p)&&
            native::named(native::readPtr(p+0x0c),"N_Cut_01"))native::liveSelectorVisible=1;
     }
-    native::observeMapEditPane(pane,drawInfo,caller);
     native::observeInventoryRoot(pane,drawInfo);
     native::EquipVisualScope equipVisualScope(pane,drawInfo,caller);
     native::observeEquipPopup(pane,drawInfo,caller);
@@ -9185,9 +8695,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     native::capturePinTouchPane(pane,drawInfo);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
-    native::InventoryFocusScope inventoryFocus(pane,drawInfo,caller);
     native::FeatureVisit featureVisit(pane,drawInfo,caller);
-    native::StampDrawScope stampDrawScope(pane);
     native::MarkerVisit markerVisit(pane,drawInfo,caller);
     if(markerVisit.suppress)return; // the identical native branch already returned in the map capture this pass
     uintptr_t previous=0;
@@ -9303,18 +8811,15 @@ DECL_FUNCTION(void,GX2SetContextState,GX2ContextState* context) {
 }
 DECL_FUNCTION(void,GX2SetVertexUniformReg,uint32_t offset,uint32_t count,const void* data) {
     native::observeInventoryNavUniform(offset,count,data);
-    native::captureInventoryUniform(offset,count,data);
     native::recordControlUniform(offset,count,data);
     alignas(16) float rebased[12],wideProjection[16];
     const void* actual=native::correctedMarkerUpload(offset,count,data,rebased);
     actual=native::widescreenMapProjection(offset,count,actual,wideProjection);
-    native::stampVertexState(offset,count,actual);
     real_GX2SetVertexUniformReg(offset,count,actual);
 }
 DECL_FUNCTION(void,GX2SetPixelUniformReg,uint32_t offset,uint32_t count,const void* data) {
     alignas(16) float sensorColor[4];
     const auto* actual=native::sensorBreathColor(offset,count,data,sensorColor);
-    native::stampPixelState(offset,count,actual);
     real_GX2SetPixelUniformReg(offset,count,actual);
 }
 DECL_FUNCTION(void,GX2SetVertexUniformBlock,uint32_t location,uint32_t size,const void* data) {
@@ -9407,19 +8912,6 @@ static bool installTerrainQualityHook(){
     const auto result=FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active);
     if(result!=FUNCTION_PATCHER_RESULT_SUCCESS){terrainQualityHook=3;return false;}
     ++hookCount;terrainQualityHook=active?1u:3u;return active;
-}
-static void installTerrainFileHooks(){
-    if(terrainFileHooksTried||!patcherReady||!verified)return;
-    terrainFileHooksTried=true;
-    function_replacement_data_t hooks[]={
-        REPLACE_FUNCTION_FOR_PROCESS(FSOpenFile,LIBRARY_COREINIT,FSOpenFile,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(FSOpenFileAsync,LIBRARY_COREINIT,FSOpenFileAsync,FP_TARGET_PROCESS_GAME),
-        REPLACE_FUNCTION_FOR_PROCESS(FSOpenFileExAsync,LIBRARY_COREINIT,FSOpenFileExAsync,FP_TARGET_PROCESS_GAME)
-    };
-    for(unsigned i=0;i<sizeof hooks/sizeof hooks[0]&&hookCount<sizeof handles/sizeof handles[0];++i){
-        bool active=false;
-        if(FunctionPatcher_AddFunctionPatch(&hooks[i],&handles[hookCount],&active)==FUNCTION_PATCHER_RESULT_SUCCESS){++hookCount;if(active)terrainFileHooks.fetch_or(1u<<i);}
-    }
 }
 static void installMetrics() {
     if(metricsTried||!patcherReady)return;
@@ -9780,7 +9272,7 @@ static bool installScanHook() {
     if(FunctionPatcher_AddFunctionPatch(&h,&handles[hookCount],&active)!=FUNCTION_PATCHER_RESULT_SUCCESS)return false;
     ++hookCount;diagReady=active;return active;
 }
-static bool installDiagnostics() {return installTargetHook()&&installScanHook();}
+static bool installMirrorHooks() {return installTargetHook()&&installScanHook();}
 static bool installMarkerModelHook() {
     if(geoHooksTried)return (geoHooksMask&(1u<<5))!=0;
     geoHooksTried=true;
