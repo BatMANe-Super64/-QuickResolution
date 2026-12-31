@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.48 — automatic live native selector activation.
+// Super64 Sheikah Slate U v0.1.49 — fast travel cancellation takes priority over map editing.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.48");
+WUPS_PLUGIN_VERSION("0.1.49");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -618,6 +618,8 @@ struct ActionTarget {
 };
 static ActionTarget actionTarget{}; // actionProbeGate
 static std::atomic<unsigned> actionSelectionEpoch{1};
+// Snapshot whether each new touch started with a travel selection active.
+static std::atomic<unsigned> travelSelectionEpoch{0},cancelTerrainEpoch{0};
 static std::atomic<bool> directHookActive{false};
 static bool directHookTried=false;
 static std::atomic<unsigned> directRequestEpoch{0},directRequestTick{0},directMessage{0};
@@ -888,12 +890,20 @@ static void publishIconResult(unsigned status,const char* name=nullptr,unsigned 
 }
 static void clearIconTouch() {
     clearSelectionNotice();
-    ++actionSelectionEpoch;prepareEpoch=0;directRequestEpoch=0;stockPanState=0;stockActionState=0;stockPanFrameTick=0;
+    ++actionSelectionEpoch;travelSelectionEpoch=0;cancelTerrainEpoch=0;prepareEpoch=0;directRequestEpoch=0;stockPanState=0;stockActionState=0;stockPanFrameTick=0;
     iconTouchRequest=0;touchCancelEpoch=0;reselectTouch=0;iconPulsePane=0;iconPulseUntil=0;
 }
-static void requestIconTouch(unsigned x,unsigned y) {
+static void requestIconTouch(unsigned x,unsigned y,bool fromTravelCancel=false) {
     if(!markerTrial||x>=854||y>=480)return;
-    ++actionSelectionEpoch;prepareEpoch=0;directRequestEpoch=0;stockActionState=0;
+    const auto prior=actionSelectionEpoch.load();
+    const bool cancelsTravel=fromTravelCancel||promptState.load()||
+        prepareEpoch.load()==prior||directRequestEpoch.load()==prior||
+        travelSelectionEpoch.load()==prior;
+    const auto next=++actionSelectionEpoch;
+    // A terrain hit with a previous travel selection is cancel-only. A
+    // marker hit may still select another shrine via the existing path.
+    cancelTerrainEpoch=cancelsTravel?next:0;
+    travelSelectionEpoch=0;prepareEpoch=0;directRequestEpoch=0;stockActionState=0;
     // Replace the selection only after the new contact is resolved.
     iconPulsePane=0;iconPulseUntil=0;
     iconTouchTick=uint32_t(OSGetTime());
@@ -1136,6 +1146,7 @@ static void finishSelectionNoticeLocked() {
     selectionNotice={};selectionNoticeActive=false;selectionInStock=false;
 }
 static void clearSelectionNotice() {
+    travelSelectionEpoch=0;
     if(selectionNoticeGate.test_and_set())return;
     finishSelectionNoticeLocked();selectionNoticeGate.clear();
 }
@@ -5564,7 +5575,7 @@ static void servicePendingTravel(uintptr_t caller) {
             promptClosedTick=now;
             if(next&&nextEpoch==t.epoch&&now-nextTick<=uint32_t(OSMillisecondsToTicks(1000))&&
                live&&now-live<=uint32_t(OSMillisecondsToTicks(150)))
-                requestIconTouch(next&0xffffu,(next>>16)&0x3fffu);
+                requestIconTouch(next&0xffffu,(next>>16)&0x3fffu,true);
         }
         return;
     }
@@ -7597,12 +7608,14 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
             // a busy action-target lock cannot turn a verified ID into "Shrine".
             ShrineIdentity exact{};exact.valid=selection.shrineValid;exact.id=selection.shrineId;exact.travelCandidate=selection.travelCandidate;
             showSelectionNotice(selection.name,(exact.valid||exact.travelCandidate)?&exact:nullptr,selection.nativeLabel);
+            travelSelectionEpoch=exact.travelCandidate?selection.epoch:0;
             if(exact.travelCandidate&&directHookActive.load())prepareEpoch=selection.epoch;
         }
         else {
             clearSelectionNotice();
             const auto selectorPhase=liveSelectorPhase.load();
-            if(selection.status==2&&(selectorPhase==0||selectorPhase==5)){
+            const bool cancelOnly=cancelTerrainEpoch.load()==selection.epoch;
+            if(selection.status==2&&!cancelOnly&&(selectorPhase==0||selectorPhase==5)){
                 liveSelectorResult=liveSelectorBefore=liveSelectorAfter=liveSelectorVisible=liveSelectorStateID=0;
                 liveSelectorScreen=0;liveSelectorEpoch=selection.epoch;
                 liveSelectorTick=uint32_t(OSGetTime());liveSelectorPhase=2;
@@ -7684,7 +7697,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         if(!actionProbeGate.test_and_set()){
             const auto target=actionTarget;actionProbeGate.clear();
             if(target.epoch==actionSelectionEpoch.load()&&target.shrine.valid){
-                auto exact=target.shrine;exact.travelCandidate=0;
+                auto exact=target.shrine;exact.travelCandidate=0;travelSelectionEpoch=0;
                 showSelectionNotice(target.name,&exact,exact.nativeLabel);
             }else clearIconTouch();
         }else clearIconTouch();
