@@ -6,7 +6,7 @@
 #include <notifications/notifications.h>
 #include <vpad/input.h>
 #include <cstdio>
-#include <unistd.h>
+#include <cstring>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rgb-probe6");
+WUPS_PLUGIN_VERSION("v2.2-rgb-probe7");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -684,17 +684,25 @@ static void OnRGBChanged(ConfigItemMultipleValues*,uint32_t value){
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     if(value<=1) rgbRequested=value!=0;
 }
-// One-shot, read-only trace. Close and flush every checkpoint so the last
-// completed operation can be recovered after a hard freeze. No per-frame logs.
+// One-shot, read-only trace in Aroma storage instead of stdio/devoptab.
+// Persist every checkpoint before the next TVE operation. No RGB preference
+// is persisted; the trace is diagnostics only.
+static char rgbTraceBuffer[8192]{};
 static bool rgbTrace(const char* stage,uint32_t a=0,uint32_t b=0,bool reset=false){
-    FILE* f=std::fopen("fs:/vol/external01/full-rgb-probe.txt",reset?"w":"a");
-    if(!f) f=std::fopen("sd:/full-rgb-probe.txt",reset?"w":"a");
-    if(!f) return false;
-    bool ok=std::fprintf(f,"%s  a=%08lX b=%08lX\n",stage,static_cast<unsigned long>(a),static_cast<unsigned long>(b))>=0;
-    if(std::fflush(f)!=0) ok=false;
-    // Some devoptab mounts do not implement fsync; still close the file.
-    (void)fsync(fileno(f));
-    return std::fclose(f)==0 && ok;
+    if(reset) rgbTraceBuffer[0]='\0';
+    if(!reset && !rgbTraceBuffer[0]){
+        uint32_t outSize=0;
+        if(WUPSStorageAPI_GetString(nullptr,"rgbProbeTrace",rgbTraceBuffer,sizeof(rgbTraceBuffer),&outSize)!=WUPS_STORAGE_ERROR_SUCCESS)
+            rgbTraceBuffer[0]='\0';
+        rgbTraceBuffer[sizeof(rgbTraceBuffer)-1]='\0';
+    }
+    size_t used=std::strlen(rgbTraceBuffer);
+    if(used>=sizeof(rgbTraceBuffer)-1) return false;
+    const int n=std::snprintf(rgbTraceBuffer+used,sizeof(rgbTraceBuffer)-used,
+        "%s  a=%08lX b=%08lX\n",stage,static_cast<unsigned long>(a),static_cast<unsigned long>(b));
+    if(n<0 || static_cast<size_t>(n)>=sizeof(rgbTraceBuffer)-used) return false;
+    if(WUPSStorageAPI_StoreString(nullptr,"rgbProbeTrace",rgbTraceBuffer)!=WUPS_STORAGE_ERROR_SUCCESS) return false;
+    return WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS;
 }
 static bool rgbReadTrace(uint32_t address,uint32_t& value){
     if(!rgbTrace("address validation begin",address)) return false;
@@ -724,7 +732,7 @@ static uint32_t rgbImpl(OSDynLoad_Module module,const char* name){
 static bool inspectNativeRGB(){
     OSDynLoad_Module module{};
     if(!rgbTrace("OSDynLoad_Acquire tve.rpl BEGIN")){
-        rgbStatus="TVE probe: SD trace unavailable";return false;
+        rgbStatus="TVE probe: Aroma trace storage unavailable";return false;
     }
     const int32_t rc=OSDynLoad_Acquire("tve.rpl",&module);
     if(!rgbTrace("OSDynLoad_Acquire tve.rpl END",static_cast<uint32_t>(rc),reinterpret_cast<uint32_t>(module)) || rc!=0 || !module){
@@ -1009,8 +1017,8 @@ void ConfigMenuClosedCallback()
         }else{
             rgbArmed=rgbRequested!=rgbSaved;
             rgbStatus=rgbArmed?"HDMI range: armed - launch another Wii U title":"HDMI range: selection unchanged";
-            if(rgbArmed && rgbRequested && !rgbTrace("PROBE 6 ARMED",gCurrentResolution,0,true)){
-                rgbArmed=false;rgbRequested=rgbSaved;rgbStatus="TVE probe: SD trace unavailable";
+            if(rgbArmed && rgbRequested && !rgbTrace("PROBE 7 ARMED",gCurrentResolution,0,true)){
+                rgbArmed=false;rgbRequested=rgbSaved;rgbStatus="TVE probe: Aroma trace storage unavailable";
             }
         }
     }
@@ -1086,7 +1094,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 6"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RGB Probe 7"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
