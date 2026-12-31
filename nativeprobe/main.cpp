@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.58 — restore automatic map entry with guarded relative-scale and pan fallbacks.
+// Super64 Sheikah Slate U v0.1.59 — stabilize automatic map routes through clustered markers.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.58");
+WUPS_PLUGIN_VERSION("0.1.59");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -712,7 +712,17 @@ struct AutoStockFrame {
     float scaleX=0,scaleY=0;StockAim aim{};
 };
 static AutoStockFrame autoStockFrame{}; // openMapGate
-static uint32_t autoStockRetryTick=0;static unsigned autoStockRetries=0;
+// Only automatic live-map routes use this controller. Full-map touch keeps CursorGlide.
+struct AutoRouteDrive {
+    uint32_t frame=0,drive=0,progress=0,quiet=0,escape=0,escapeLast=0,missing=0;
+    uint32_t flipX=0,flipY=0;
+    uintptr_t marker=0;
+    float best=0,dx=0,dy=0,ux=0,uy=0,outX=0,outY=0,closing=0;
+    unsigned escapes=0;
+    bool started=false;
+};
+static AutoRouteDrive autoRoute{};
+static constexpr unsigned autoRouteLimitMs=30000;
 static std::atomic<unsigned> tapScaleSource{0},tapScaleX1000{0},tapScaleY1000{0},tapScaleResidual100{0};
 static bool stockPanReleased=false;
 static constexpr uintptr_t travelEventSite=0x031fb278u,travelSceneSite=0x0338c5fcu;
@@ -4880,7 +4890,7 @@ static bool requestStockMap(bool terrainEdit=false,bool pinRoute=false) {
     if(lastOpenMapTick&&now-lastOpenMapTick<uint32_t(OSMillisecondsToTicks(1000)))return false;
     // Retain the target across the stock Minus transition. A separate
     // release/re-hold of TV+R is required before any analog input is sent.
-    stockActionState=0;stockPanTarget=target;stockPanRequestTick=now;autoStockFrame={};autoStockRetries=0;autoStockRetryTick=0;
+    stockActionState=0;stockPanTarget=target;stockPanRequestTick=now;autoStockFrame={};autoRoute={};
     stockSmoothPhase=0;stockSmoothStrength=0;
     stockPanModeTick=stockPanHoldTick=stockPanPulseTick=stockPanNeutralTick=0;stockPanCheckError=0;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
@@ -5117,7 +5127,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     const bool holding=automatic||((held&chord)==chord);
     if(!holding||automatic)stockPanReleased=true;
     if(!liveRoute||state!=recording||!markerTrial||
-       now-stockPanRequestTick>uint32_t(OSMillisecondsToTicks(15000))) {
+       now-stockPanRequestTick>uint32_t(OSMillisecondsToTicks(automatic?autoRouteLimitMs:15000))) {
         stopStockPan();return;
     }
     // Any manual control, menu switch, touch, or exit cancels rather than
@@ -5135,9 +5145,14 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         now-frame<uint32_t(OSMillisecondsToTicks(120))&&!liveSlate;
     if(!fullMap) {
         stockPanModeTick=0;
-        if(stage>=2)stopStockPan();
+        if(stage>=2){
+            if(!automatic){stopStockPan();return;}
+            if(!autoRoute.missing)autoRoute.missing=now;
+            if(now-autoRoute.missing>uint32_t(OSMillisecondsToTicks(500)))stopStockPan();
+        }
         return;
     }
+    autoRoute.missing=0;
     if(!stockPanModeTick)stockPanModeTick=now;
     if(now-stockPanModeTick<uint32_t(OSMillisecondsToTicks(300)))return;
     if(stage==1) {
@@ -5168,39 +5183,105 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         char msg[112];snprintf(msg,sizeof msg,"Slate: %s cursor distance %.1f",aim.source==1?"marker":"terrain",double(error));
         debugNote(msg,2.0f);
     }
-    if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(automatic&&stockPanTarget.pinRoute?10000:5000))) {
+    if(now-stockPanHoldTick>uint32_t(OSMillisecondsToTicks(automatic?autoRouteLimitMs:5000))) {
         stopStockPan("Slate: bounded pan finished; verify cursor");return;
     }
     if(automatic){
-        if(autoStockRetryTick){
-            if(now-autoStockRetryTick<uint32_t(OSMillisecondsToTicks(200)))return;
-            autoStockRetryTick=0;stockGlide={};stockGlide.floor=0.55f;
+        auto& g=autoRoute;
+        const auto marker=autoStockFrame.marker;
+        const auto selected=marker?readPtr(marker+8u):0;
+        const bool pin=stockPanTarget.pinRoute;
+        const bool matched=pin&&selected&&stockPanTarget.shrine.markerValid&&
+            selected==stockPanTarget.shrine.record;
+        // Exact native pin selection is terminal; a pin route never sends A.
+        if(pin&&(matched||error<=tolerance||(!stockPanTarget.shrine.markerValid&&!marker&&error<=10.0f))){
+            stockPanState=0;stockActionState=0;clearSelectionNotice();
+            liveSelectorResult=13;liveSelectorPhase=5;return;
         }
-        if(stockPanTarget.pinRoute){
-            // A confirmed native pin pickup is the endpoint, not the
-            // start of another alignment cycle. Never chase a neighboring
-            // stamp after reaching the intended pin.
-            const auto selected=autoStockFrame.marker?readPtr(autoStockFrame.marker+8u):0;
-            const bool matched=selected&&stockPanTarget.shrine.markerValid&&
-                selected==stockPanTarget.shrine.record;
-            const bool arrived=error<=tolerance||(matched&&error<=18.0f);
-            const bool trapped=stockGlide.started&&stockGlide.best<=18.0f&&
-                autoStockFrame.marker&&!matched&&
-                now-stockGlide.progress>uint32_t(OSMillisecondsToTicks(220));
-            if(arrived||trapped){
-                stockPanState=0;stockActionState=0;clearSelectionNotice();
-                liveSelectorResult=arrived?13:14;liveSelectorPhase=5;return;
-            }
+        if(!g.started){
+            g.started=true;g.drive=g.progress=now;g.best=error;
+            g.dx=dx;g.dy=dy;g.ux=error>0.001f?dx/error:0;
+            g.uy=error>0.001f?dy/error:0;
         }
-        float x=0,y=0;
-        const unsigned result=advanceCursorGlide(stockGlide,now,autoStockFrame.tick,dx,dy,tolerance,autoStockFrame.marker,x,y);
-        if(result==1){completeStockAlignment(now,error);return;}
-        if(result==0){p.leftStick.x=x;p.leftStick.y=y;return;}
-        // One smooth neutral/restart for terrain if the native dead zone
-        // swallowed the fine approach. Never replay high-strength pulses
-        // or chase a pin around neighboring stamps.
-        if(!stockPanTarget.pinRoute&&!autoStockRetries){++autoStockRetries;autoStockRetryTick=now;return;}
-        stopStockPan();return;
+        const bool newFrame=autoStockFrame.tick!=g.frame;
+        const bool switched=marker!=g.marker;
+        if(newFrame){
+            const float ms=float(OSTicksToMilliseconds(uint32_t(autoStockFrame.tick-g.frame)));
+            // A snapped focus jump is not actual velocity. Only predict
+            // braking from continuous, marker-free rendered motion.
+            if(g.frame&&ms>=8.0f&&ms<=150.0f&&!marker&&!g.marker&&error>0.001f){
+                const float measured=((g.dx-dx)*dx+(g.dy-dy)*dy)/(error*ms);
+                g.closing=0.65f*g.closing+0.35f*smoothClamp(measured,-4.0f,4.0f);
+            }else g.closing=0;
+            g.frame=autoStockFrame.tick;g.marker=marker;
+            if(error+1.25f<g.best){g.best=error;g.progress=now;}
+        }
+        const uint32_t stalled=now-g.progress;
+        // At a proven empty terrain destination, let native damping settle
+        // before granting the existing strictly validated single-A ticket.
+        if(!pin&&!marker&&error<=tolerance){
+            g.outX=g.outY=0;
+            if(!g.quiet)g.quiet=now;
+            if(now-g.quiet>=uint32_t(OSMillisecondsToTicks(120))&&newFrame)
+                completeStockAlignment(now,error);
+            return;
+        }
+        g.quiet=0;
+        // Escape a nearby wrong focus in one continuous direction, not a
+        // fresh correction on each snap. Space attempts out, bound retries.
+        if(!g.escape&&marker&&error<85.0f&&error>tolerance&&
+           stalled>uint32_t(OSMillisecondsToTicks(180))&&g.escapes<2&&
+           (!g.escapeLast||now-g.escapeLast>uint32_t(OSMillisecondsToTicks(350)))){
+            g.escape=now;g.escapeLast=now;++g.escapes;
+            g.ux=dx/error;g.uy=dy/error;g.flipX=g.flipY=0;
+        }
+        const bool escaping=g.escape&&now-g.escape<uint32_t(OSMillisecondsToTicks(130));
+        if(g.escape&&!escaping)g.escape=0;
+        // Stop only after sustained lack of new progress, not after a
+        // fixed short travel duration or a transient native marker pickup.
+        if(stalled>uint32_t(OSMillisecondsToTicks(3300))||
+           (!pin&&marker&&error<=tolerance&&stalled>uint32_t(OSMillisecondsToTicks(600)))){
+            stopStockPan();return;
+        }
+        if(newFrame&&!escaping){
+            float tx=error>0.001f?dx/error:0,ty=error>0.001f?dy/error:0;
+            // Don't fight over the minor axis while the major axis moves
+            // through a town's tightly packed native snap targets.
+            const float dead=marker?12.0f:5.0f;
+            if(std::fabs(dx)<dead&&std::fabs(dy)>dead)tx=0;
+            if(std::fabs(dy)<dead&&std::fabs(dx)>dead)ty=0;
+            const auto axis=[&](float desired,float& current,uint32_t& flip){
+                if(desired*current<0&&std::fabs(current)>0.08f){
+                    if(!flip)flip=now;
+                    if(now-flip<uint32_t(OSMillisecondsToTicks(marker?180:105)))desired=0;
+                }else flip=0;
+                const float blend=(switched&&(marker||error<85.0f))?0.14f:0.32f;
+                current+=(desired-current)*blend;
+            };
+            axis(tx,g.ux,g.flipX);axis(ty,g.uy,g.flipY);
+            g.dx=dx;g.dy=dy;
+        }
+        float u=smoothClamp((error-tolerance)/150.0f,0.0f,1.0f);
+        u=u*u*(3.0f-2.0f*u);
+        float strength=0.38f+0.62f*u;
+        if(!marker&&g.closing>0.025f){
+            const float coast=smoothClamp(g.closing*85.0f,0.0f,120.0f);
+            strength*=smoothClamp((error-tolerance-coast*0.35f)/(coast*0.65f+8.0f),0.0f,1.0f);
+        }
+        if(marker&&error>85.0f)strength=std::fmax(strength,0.82f);
+        if(escaping)strength=0.72f;
+        else if(stalled>uint32_t(OSMillisecondsToTicks(250))&&error>tolerance)
+            strength=std::fmax(strength,smoothClamp(0.50f+float(OSTicksToMilliseconds(stalled))*0.00018f,0.50f,0.76f));
+        if(error<=tolerance)strength=0;
+        const float dt=smoothClamp(float(OSTicksToMilliseconds(uint32_t(now-g.drive))),1.0f,55.0f);
+        g.drive=now;
+        const float alpha=1.0f-std::exp(-dt/(strength==0?36.0f:85.0f));
+        const float length=std::sqrt(g.ux*g.ux+g.uy*g.uy);
+        const float norm=std::fmax(1.0f,length);
+        g.outX+=(g.ux/norm*strength-g.outX)*alpha;
+        g.outY+=(g.uy/norm*strength-g.outY)*alpha;
+        p.leftStick.x=g.outX;p.leftStick.y=g.outY;
+        return;
     }
     if(serviceSmoothApproach(p,now,dx,dy,error,tolerance))return;
     if(stockPanPulseMs) {
@@ -5365,6 +5446,10 @@ static bool queueDirectTravel(const VPADStatus* buffers,unsigned count) {
     if(!stockActionNeutral(buffers,count,0,true))return false;
     const auto ui=inspectUI();
     if(!freshZoomMap(ui)||ui.mapManager!=target.mapManager||ui.map.ptr!=target.mapPane) {
+        // The live map can be between native draws while zooming or
+        // returning from a menu. Keep the same selection briefly rather
+        // than cancelling an otherwise valid travel request immediately.
+        if(uint32_t(OSGetTime())-target.tick<uint32_t(OSMillisecondsToTicks(1200)))return false;
         recordDirectOutcome(13,target.epoch,target.shrine.id,true);return false;
     }
     directCallbackCount=directCallbackCaller=0;
@@ -5591,7 +5676,7 @@ static void serviceLiveSelectorInput(const VPADStatus* b,unsigned count,bool& re
     }
     if(phase==3){
         if(liveSelectorEpoch.load()!=actionSelectionEpoch.load()||
-           now-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(15000))||
+           now-liveSelectorTick.load()>uint32_t(OSMillisecondsToTicks(autoRouteLimitMs))||
            !stockActionNeutral(b,count,0,true)||configMenuOpen.load()||
            preGameMirror.load()||loadingMirrorState.load()||promptState.load()){
             stopStockPan();stockActionState=0;fail(8);return;
