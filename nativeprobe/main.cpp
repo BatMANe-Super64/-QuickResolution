@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.50 — terrain taps use the native full-map cursor and action.
+// Super64 Sheikah Slate U v0.1.51 — native stamp selector touchscreen focus.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -48,7 +48,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.50");
+WUPS_PLUGIN_VERSION("0.1.51");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -6181,7 +6181,179 @@ static bool inventoryNearest(const InventoryNav& a,float x,float y,float toleran
     }
     return hit;
 }
+// Native stamp selector: scoped to the observed AppMap selector state and
+// its real Pa_StampBox_00 subtree. Tap a visible icon, steer only the native
+// focus. A/B remain physical; never place a stamp on an inferred focus.
+struct PinTouchCell {uintptr_t pane;float x,y,w,h;uint32_t tick;};
+struct PinTouchNav {
+    PinTouchCell cells[48];unsigned count=0;
+    uint32_t start=0,command=0,focusTick=0;
+    float tx=0,ty=0,fx=0,fy=0,prior=0;
+    uintptr_t target=0;unsigned steps=0,release=0;
+    bool down=false,active=false;
+};
+static PinTouchNav pinTouch{};
+static std::atomic_flag pinTouchGate=ATOMIC_FLAG_INIT;
+static std::atomic<uintptr_t> pinTouchRoot{0};
+static std::atomic<unsigned> pinTouchCells{0},pinTouchFocus{0},pinTouchResult{0};
+static bool pinFresh(uint32_t now,uint32_t tick,unsigned ms=180){
+    return tick&&now-tick<=uint32_t(OSMillisecondsToTicks(ms));
+}
+static void capturePinTouchPane(void* panePtr,void* infoPtr){
+    const auto root=pinTouchRoot.load(std::memory_order_relaxed);
+    if(!root||routeTvOwner.load(std::memory_order_relaxed)!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
+    const auto pane=reinterpret_cast<uintptr_t>(panePtr);
+    if(!dataPtr(pane)||!visiblePane(pane))return;
+    char name[25]{};copyPaneName(name,pane);
+    const bool cursor=!strcmp(name,"Pa_Cursor_00")||!strcmp(name,"N_Cursor_00");
+    const bool cell=!strncmp(name,"P_StampIcon_",12)||!strncmp(name,"P_Icon_",7)||
+        !strncmp(name,"P_MapPin_",9)||!strncmp(name,"P_Pin_",6)||!strncmp(name,"N_MapPin_",9)||
+        !strncmp(name,"N_StampBtn_",11)||!strcmp(name,"B_Hit_00");
+    if(!cursor&&!cell)return;
+    auto p=pane;bool within=false;
+    for(unsigned d=0;p&&d<12;++d){
+        if(!visiblePane(p))return;
+        if(p==root){within=true;break;}
+        const auto parent=readPtr(p+0xc);if(parent==p)return;p=parent;
+    }
+    if(!within)return;
+    float m[12]{},size[2]{},proj[16]{};
+    if(!readAffine(pane+0x48,m)||!sampleActionVector(pane+0x3c,size,2)||
+       !readControlFloats(infoPtr,proj,16)||std::fabs(proj[0]-1.545456f)>0.04f||
+       std::fabs(proj[5]-2.747478f)>0.04f||
+       std::fabs(m[3])>640.0f||std::fabs(m[7])>360.0f||
+       std::fabs(m[1])+std::fabs(m[4])>0.05f)return;
+    const float w=std::fabs(size[0]*m[0]),h=std::fabs(size[1]*m[5]);
+    if(w<12||h<12||w>140||h>140||pinTouchGate.test_and_set())return;
+    struct Unlock {~Unlock(){pinTouchGate.clear();}} unlock;
+    if(pinTouchRoot.load()!=root)return;
+    const auto now=uint32_t(OSGetTime());
+    if(cursor){
+        // Prefer the independently observed, four-corner native cursor.
+        if(pinTouchFocus.load()!=1||!pinFresh(now,pinTouch.focusTick)){
+            pinTouch.fx=m[3];pinTouch.fy=m[7];pinTouch.focusTick=now;pinTouchFocus=2;
+        }
+        return;
+    }
+    auto& a=pinTouch;
+    unsigned slot=a.count;
+    for(unsigned i=0;i<a.count;++i)if(a.cells[i].pane==pane){slot=i;break;}
+    if(slot==a.count){
+        if(a.count<48)++a.count;
+        else{for(unsigned i=0;i<a.count;++i)if(!pinFresh(now,a.cells[i].tick)){slot=i;break;}}
+    }
+    if(slot>=48)return;
+    a.cells[slot]={pane,m[3],m[7],w,h,now};
+    pinTouchCells=a.count;
+}
+static void publishPinTouchFocus(){
+    if(!pinTouchRoot.load()||inventoryCornerMask!=15||pinTouchGate.test_and_set())return;
+    struct Unlock {~Unlock(){pinTouchGate.clear();}} unlock;
+    const auto& x=inventoryCornerX;const auto& y=inventoryCornerY;
+    const float w=(x[1]+x[3]-x[0]-x[2])*0.5f,h=(y[0]+y[1]-y[2]-y[3])*0.5f;
+    if(w<10||w>180||h<10||h>180||
+       std::fabs(x[0]-x[2])+std::fabs(x[1]-x[3])+std::fabs(y[0]-y[1])+std::fabs(y[2]-y[3])>20)return;
+    pinTouch.fx=(x[0]+x[1]+x[2]+x[3])*0.25f;
+    pinTouch.fy=(y[0]+y[1]+y[2]+y[3])*0.25f;
+    pinTouch.focusTick=uint32_t(OSGetTime());pinTouchFocus=1;
+}
+static bool servicePinTouch(VPADStatus* b,unsigned count){
+    if(!count)return false;
+    const auto now=uint32_t(OSGetTime());
+    uintptr_t root=0;bool selector=false;
+    if(liveRoute&&markerTrial&&fullMapTouchOwned()&&
+       !preGameMirror.load()&&!loadingMirrorState.load()&&!promptState.load()){
+        const auto ui=inspectUI();unsigned id=0;
+        selector=ui.modeOK&&ui.mapMode==1&&ui.screen&&ui.icon.nameOK&&
+           knownEditState(readPtr(ui.screen+0xc8u),id)&&id==0x37u;
+        if(selector){
+            const auto cut=readPtr(ui.icon.ptr+0xc);
+            if(named(cut,"N_Cut_01"))root=stockChild(cut,"Pa_StampBox_00");
+            if(root&&!visiblePane(root))root=0;
+        }
+    }
+    if(!selector&&!pinTouchRoot.load())return false;
+    if(pinTouchGate.test_and_set()){
+        if(selector)clearTouchSamples(b,count);
+        return selector;
+    }
+    struct Unlock{~Unlock(){pinTouchGate.clear();}} unlock;
+    auto& a=pinTouch;
+    if(pinTouchRoot.load()!=root){
+        a={};pinTouchRoot=root;
+        if(root){pinTouchCells=0;pinTouchFocus=0;pinTouchResult=1;}
+    }
+    if(!selector)return false;
+    menuAimActive=false;menuAimDrive=0;
+    bool touch=false,manual=false;VPADTouchData raw{};
+    for(unsigned i=0;i<count;++i){
+        const auto& p=b[i];
+        manual|=((p.hold|p.trigger)&~stockRepeatMask)||std::fabs(p.leftStick.x)>0.15f||
+            std::fabs(p.leftStick.y)>0.15f||std::fabs(p.rightStick.x)>0.15f||std::fabs(p.rightStick.y)>0.15f;
+        const VPADTouchData samples[]={p.tpNormal,p.tpFiltered1,p.tpFiltered2};
+        for(const auto& t:samples){touch|=t.touched;if(!raw.touched&&t.touched&&t.validity==VPAD_VALID)raw=t;}
+    }
+    const bool newTouch=touch&&!a.down;a.down=touch;touchDown=touch;touchDrain=touch;
+    clearTouchSamples(b,count);
+    if(manual&&a.active){a.active=false;pinTouchResult=7;}
+    if(a.release){
+        const auto button=a.release;
+        if(a.active&&!manual&&!touch&&now-a.command<uint32_t(OSMillisecondsToTicks(40))){
+            for(unsigned i=0;i<count;++i){b[i].hold|=button;b[i].release&=~button;}
+            return true;
+        }
+        a.release=0;
+        for(unsigned i=0;i<count;++i)if(!((b[i].hold|b[i].trigger)&button))b[i].release|=button;
+        return true;
+    }
+    if(!root||manual)return true;
+    if(newTouch){
+        a.active=false;a.steps=0;pinTouchResult=2;
+        VPADTouchData position{};
+        if(!raw.touched)return true;
+        VPADGetTPCalibratedPointEx(VPAD_CHAN_0,VPAD_TP_854X480,&position,&raw);
+        if(!position.touched||position.validity!=VPAD_VALID||position.x>=854||position.y>=480)return true;
+        const float x=(float(position.x)/854.0f-0.5f)*1280.0f,y=(0.5f-float(position.y)/480.0f)*720.0f;
+        float best=1.0e10f;const PinTouchCell* hit=nullptr;
+        for(unsigned i=0;i<a.count;++i){
+            const auto& c=a.cells[i];if(!pinFresh(now,c.tick))continue;
+            const float dx=x-c.x,dy=y-c.y,d=dx*dx+dy*dy;
+            if(std::fabs(dx)<=c.w*0.5f+8&&std::fabs(dy)<=c.h*0.5f+8&&d<best){best=d;hit=&c;}
+        }
+        if(!hit){pinTouchResult=3;return true;}
+        a.target=hit->pane;a.tx=hit->x;a.ty=hit->y;a.start=now;a.active=true;pinTouchResult=4;
+    }
+    if(touch||!a.active)return true;
+    if(!pinFresh(now,a.start,3000)){a.active=false;pinTouchResult=8;return true;}
+    bool targetFresh=false;const PinTouchCell* focus=nullptr;float near=1.0e10f;
+    if(!pinFresh(now,a.focusTick)){pinTouchResult=5;return true;}
+    for(unsigned i=0;i<a.count;++i){
+        const auto& c=a.cells[i];if(!pinFresh(now,c.tick))continue;
+        if(c.pane==a.target&&std::fabs(c.x-a.tx)<5&&std::fabs(c.y-a.ty)<5)targetFresh=true;
+        const float dx=a.fx-c.x,dy=a.fy-c.y,d=dx*dx+dy*dy;
+        if(std::fabs(dx)<=c.w*0.5f+10&&std::fabs(dy)<=c.h*0.5f+10&&d<near){near=d;focus=&c;}
+    }
+    if(!targetFresh||!focus){pinTouchResult=5;return true;}
+    const float dx=a.tx-focus->x,dy=a.ty-focus->y,d=std::sqrt(dx*dx+dy*dy);
+    if(d<10){a.active=false;pinTouchResult=6;return true;}
+    if(a.steps){
+        const auto elapsed=now-a.command;
+        if(elapsed<uint32_t(OSMillisecondsToTicks(100)))return true;
+        if(d>=a.prior-5){
+            if(elapsed<uint32_t(OSMillisecondsToTicks(350)))return true;
+            a.active=false;pinTouchResult=8;return true;
+        }
+    }
+    if(a.steps>=10){a.active=false;pinTouchResult=8;return true;}
+    const unsigned button=std::fabs(dx)>std::fabs(dy)?(dx>0?VPAD_BUTTON_RIGHT:VPAD_BUTTON_LEFT):
+        (dy>0?VPAD_BUTTON_UP:VPAD_BUTTON_DOWN);
+    a.prior=d;a.command=now;++a.steps;a.release=button;
+    b[0].trigger|=button;
+    for(unsigned i=0;i<count;++i){b[i].hold|=button;b[i].release&=~button;}
+    return true;
+}
 static void publishInventoryFocus() {
+    if(pinTouchRoot.load()){publishPinTouchFocus();return;}
     if(inventoryCornerMask!=15)return;
     if(equipAutoPhase.load()==3){
         const auto now=uint32_t(OSGetTime()),label=equipAutoLabelTick.load();
@@ -6234,7 +6406,8 @@ static void publishInventoryFocus() {
 struct InventoryNavScope {
     bool active=false;
     InventoryNavScope(void* panePtr,void* infoPtr,uintptr_t caller) {
-        if((!inventoryNavActive.load(std::memory_order_relaxed)&&equipAutoPhase.load(std::memory_order_relaxed)!=3&&equipAutoPhase.load(std::memory_order_relaxed)!=1)||retainedMenuButton.load()!=VPAD_BUTTON_PLUS||
+        const bool pin=pinTouchRoot.load(std::memory_order_relaxed)!=0;
+        if((!pin&&((!inventoryNavActive.load(std::memory_order_relaxed)&&equipAutoPhase.load(std::memory_order_relaxed)!=3&&equipAutoPhase.load(std::memory_order_relaxed)!=1)||retainedMenuButton.load()!=VPAD_BUTTON_PLUS))||
            inventoryNavOwner.load(std::memory_order_relaxed))return;
         const auto p=reinterpret_cast<uintptr_t>(panePtr),info=reinterpret_cast<uintptr_t>(infoPtr);
         if(p<0x460u||p-0x460u+0x1c4u!=info||warpLink(caller)!=0x03c4aba4u||!named(p,"Pa_Cursor_00"))return;
@@ -6249,7 +6422,7 @@ struct InventoryNavScope {
 };
 static void observeInventoryNavUniform(unsigned offset,unsigned count,const void* data) {
     const auto owner=inventoryNavOwner.load(std::memory_order_relaxed);
-    const bool popup=equipAutoPhase.load()==3;
+    const bool popup=equipAutoPhase.load()==3||pinTouchRoot.load()!=0;
     if(!owner||(offset!=12&&(!popup||offset!=16))||count!=12||owner!=reinterpret_cast<uintptr_t>(OSGetCurrentThread()))return;
     float m[12]{};
     if(!readControlFloats(data,m,12)||std::fabs(m[11]+989.092f)>2.0f||
@@ -7145,6 +7318,8 @@ static WUPSConfigAPICallbackStatus slateConfigOpen(WUPSConfigCategoryHandle hand
             root.add(WUPSConfigItemStub::Create(std::string(row)));
             snprintf(row,sizeof row,"State %08X > %08X",liveSelectorBefore.load(),liveSelectorAfter.load());
             root.add(WUPSConfigItemStub::Create(std::string(row)));
+            snprintf(row,sizeof row,"Pin touch: cells %u / focus %u / result %u",pinTouchCells.load(),pinTouchFocus.load(),pinTouchResult.load());
+            root.add(WUPSConfigItemStub::Create(std::string(row)));
         }
         const auto editPhase=mapEditProbePhase.load();
         root.add(WUPSConfigItemStub::Create(editPhase==4?"Map edit: complete":
@@ -7325,7 +7500,7 @@ static void finish() {
     finishSlatePreferences();
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
     preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
-    liveSelectorPhase=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
+    pinTouchRoot=0;liveSelectorPhase=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
@@ -7384,7 +7559,7 @@ ON_APPLICATION_START() {
     sensorLiveHud=sensorLiveInfo=sensorLiveRoot=sensorLiveAlpha=sensorLiveMap=slateProHudRoot=0;slateProHudHidden=0;slateProMapHidden=0;slateProMapRootCache={};sensorLiveTriedCount=0;sensorLiveTick=0;sensorLiveLevel=0;fullMapCancelOwner=false;touchCancelEpoch=0;touchCancelTick=0;touchCancelRelease=false;reselectTouch=0;reselectTick=0;reselectEpoch=0;promptClosedTick=0;promptState=0;promptId=0;prepareEpoch=0;promptEpoch=0;promptCancelTick=0;promptFadeTick=0;promptDialog=0;promptRegistry=0;promptMapScreen=0;promptCursorScreen=0;promptDrawSkipped=0;promptCaptureSkipped=0;promptCursorSkipped=0;promptDrawAttempts=0;promptDrawCount=0;promptPaneAttempts=0;promptPaneCount=0;promptFocusAttempts=0;promptFocusCount=0;promptGate.clear();promptTicket={};
     busyCancelPhase=0;busyCancelEpoch=0;busyRecoveredEpoch=0;menuTouchKind=0;menuTouchCount=0;menuTouchXY=0;
     inventoryNavActive=false;inventoryNavCollect=false;inventoryNavOwner=0;inventoryNavRelease=0;inventoryNavGate.clear();inventoryNav={};menuSnapCollect=false;menuAimActive=false;menuAimDrive=0;menuAimDriveTick=0;menuAimGate.clear();menuAim={};menuTraceKind=0;menuMapSamples=0;menuTraceAttempts=0;menuTraceTick=0;menuTraceSerial=0;menuTraceDelay=0;menuFocusCount=0;menuFocusOwner=0;menuTraceCount[0]=menuTraceCount[1]=0;menuTraceGate.clear();
-    liveSelectorPhase=0;mapEditHookActive=false;mapEditHookTried=false;mapEditProbePhase=0;
+    pinTouchRoot=0;liveSelectorPhase=0;mapEditHookActive=false;mapEditHookTried=false;mapEditProbePhase=0;
     directHookActive=false;directHookTried=false;directRequestEpoch=directRequestTick=directMessage=0;directCallbackCount=directCallbackCaller=0;directTrace={};
     stockPanState=0;stockPanFrameTick=0;stockPanTarget={};stockPanReleased=false;
     stockPanPulseMs=stockPanPulseCount=stockPanMisses=stockPanNoMotion=stockPanLastPulseMs=0;
@@ -7740,10 +7915,13 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
         }
     }
     serviceWorldOpenZoom(buffers,numSamples);
-    serviceMenuAim(buffers,numSamples);
-    serviceInventoryNav(buffers,numSamples);
-    serviceEquipAuto(buffers,numSamples);
-    routeSlateTouch(buffers,numSamples);
+    const bool pinTouchOwns=servicePinTouch(buffers,numSamples);
+    if(!pinTouchOwns){
+        serviceMenuAim(buffers,numSamples);
+        serviceInventoryNav(buffers,numSamples);
+        serviceEquipAuto(buffers,numSamples);
+        routeSlateTouch(buffers,numSamples);
+    }
     // During the explicit native-action chord, consume the physical A
     // until every sample is released. This prevents a held chord or
     // releasing TV first from delivering a second A to the stock menu.
@@ -7822,6 +8000,7 @@ DECL_FUNCTION(void,PaneDraw,void* pane,void* drawInfo) {
     if(native::hideSlateProHudPane(pane,drawInfo))return;
     native::StampViewportTrial stampViewportTrial(pane,drawInfo);
     native::captureMapSnapPane(pane);
+    native::capturePinTouchPane(pane,drawInfo);
     native::captureInventoryGrid(pane,drawInfo,caller);
     native::InventoryNavScope inventoryNavScope(pane,drawInfo,caller);
     native::InventoryFocusScope inventoryFocus(pane,drawInfo,caller);
