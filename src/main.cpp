@@ -1317,7 +1317,9 @@ static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth","Cinematic Shadow Depth","Cinematic Combined Depth","Cinematic Final Depth","Cinematic Final Deep","Cinematic Final Deep II","Cinematic Final Deep II Colour","Cinematic Final Deep II Neutral","Cinematic Final Deep II Gentle","Cinematic Final Deep II Rich","Cinematic Final Deep II Highlights"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
-    std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
+    if(row==1u && (desiredFilter!=appliedFilter || recoveryFailed))
+        std::snprintf(out,n,"%c Sharpness: %.42s (%.56s)",overlayRow==row?'>':' ',name,filterStatus);
+    else std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
     const bool wasOpen=overlayOpen;
@@ -1634,8 +1636,11 @@ DEINITIALIZE_PLUGIN()
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else if(overlayRow==1u){
-         unsigned next=stepFilter(desiredFilter,direction);
-         if(applyScaler(next)) desiredFilter=pendingFilter=next;
+         const unsigned next=stepFilter(desiredFilter,direction);
+         // Match Aroma: selection is independent of hardware acceptance.
+         desiredFilter=pendingFilter=next;
+         filterPending=false;
+         applyScaler(next);
        }
        refreshOverlay();
      }
