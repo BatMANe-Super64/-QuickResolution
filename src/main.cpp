@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp6");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp7");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1122,7 +1122,8 @@ static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
-    std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
+    std::snprintf(out,n,"%c %s: %.60s%s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name,
+                  row==1u && (desiredFilter!=appliedFilter || recoveryFailed || chromaFault)?" (not applied)":"");
 }
 static void closeOverlay(){
     overlayOpen=false; overlayRequest=0;
@@ -1298,7 +1299,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 6"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 7"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1427,13 +1428,19 @@ DEINITIALIZE_PLUGIN()
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else if(overlayRow==1u){
-         unsigned next=stepFilter(desiredFilter,direction);
-         if(!chromaFault && (!chromaOwned || restoreNativeChroma())){
+         const unsigned next=stepFilter(desiredFilter,direction);
+         // Selection is independent of the hardware guard, just as in Aroma.
+         // Always advance the menu; do not claim a refused profile was applied.
+         desiredFilter=pendingFilter=next;
+         filterPending=false;
+         if(!chromaFault && !recoveryFailed && (!chromaOwned || restoreNativeChroma())){
              const unsigned wanted=chromaRequested;
-             if(applyScaler(next)){
-                 desiredFilter=pendingFilter=next;
-                 if(wanted && !applyNativeChroma(wanted) && !chromaFault)chromaRequested=0;
-             }else chromaRequested=0;
+             const bool applied=applyScaler(next);
+             // Keep the independent chroma selection even if the current
+             // raster cannot use the selected sharpness profile.
+             if(wanted && !recoveryFailed && !auxDirty && (applied || !scalerActive)){
+                 if(!applyNativeChroma(wanted) && !chromaFault)chromaRequested=0;
+             }else if(wanted)chromaRequested=0;
              chromaPending=false;
          }
        }else if(overlayRow==2u){
