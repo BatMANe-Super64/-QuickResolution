@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.87 — Alternate DVO map colour packing calibration.
+// ScalerProbe v0.9.88 — Alternate DVO map intermediate-code calibration.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -21,8 +21,8 @@
 static uint32_t save_callback(void*) { OSSavesDone_ReadyToRelease(); return 0; }
 static unsigned page=13;
 static unsigned patternPage=4; // matched full-width chroma chart
-static unsigned rgb10Packing=0; // 0=stock, 1..8=layouts, 9..16=inverted layouts, 17=sweep
-static unsigned rgb10SelectedLayout=4; // byte-swapped ABGR2101010
+static unsigned rgb10Packing=0; // 0=stock, 18..29=code calibration candidates, 30=sweep
+static unsigned rgb10SelectedLayout=18; // calibration row 1: previous sharp layout 8
 static bool rgb10Raw8=false;
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
@@ -114,6 +114,16 @@ static uint32_t pairedProbeWord(unsigned x,unsigned y,unsigned w,unsigned h){
 static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
     const unsigned yy=y-72,hh=h-72;
     const uint32_t bars[]={0xFFFFFFFFu,0xFFFF00FFu,0x00FFFFFFu,0x00FF00FFu,0xFF00FFFFu,0xFF0000FFu,0x0000FFFFu,0x000000FFu};
+    if(patternPage==8){
+        // Twelve identical reference rows: eight neutral levels plus four intermediate colours.
+        static constexpr unsigned greys[]={0,16,32,64,128,192,235,255};
+        static constexpr uint32_t mids[]={0x804020FFu,0x208040FFu,0x402080FFu,0x80C040FFu};
+        const unsigned col=x*12/w,row=yy*12/hh;
+        const unsigned x0=(col*w+11)/12,x1=((col+1)*w+11)/12;
+        const unsigned y0=(row*hh+11)/12,y1=((row+1)*hh+11)/12;
+        if(x<x0+2||x+2>=x1||yy<y0+2||yy+2>=y1)return chartGrey(0);
+        return col<8?chartGrey(greys[col]):mids[col-8];
+    }
     if(patternPage==7){
         // Sixteen rows of identical intended colours: eight layouts, then eight RGB inversions.
         // GamePad remains the stock colour reference.
@@ -178,7 +188,28 @@ static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
 }
 // 32 bits per full RGB pixel, no horizontal prepacking. Test both byte orders
 // because OSScreen API words and Latte's raw graphics format may differ.
+static uint32_t packRGB10(uint32_t rgba,unsigned layout);
+static uint32_t swapTrialWord(uint32_t p){return ((p&0xFFu)<<24)|((p&0xFF00u)<<8)|((p>>8)&0xFF00u)|(p>>24);}
+static uint32_t calibrationCode(unsigned v,unsigned variant){
+    const uint32_t q=v*1023u/255u;
+    switch(variant){
+    case 2: case 7: return v<<2; // left-aligned 8 bits
+    case 3: case 8: return v; // right-aligned 8 bits
+    case 4: case 9: {uint32_t r=0;for(unsigned i=0;i<10;i++)r=(r<<1)|((q>>i)&1u);return r;}
+    case 5: return ((q<<2)|(q>>8))&1023u;
+    case 6: return ((q>>2)|(q<<8))&1023u;
+    default: return q;
+    }
+}
+static uint32_t packCalibration(uint32_t rgba,unsigned variant){
+    if(variant==10)return rgba;
+    if(variant==11)return swapTrialWord(rgba);
+    const uint32_t r=calibrationCode((rgba>>24)&255u,variant),g=calibrationCode((rgba>>16)&255u,variant),b=calibrationCode((rgba>>8)&255u,variant);
+    const bool layout4=variant==1 || (variant>=7 && variant<=9);
+    return swapTrialWord(layout4?(0xC0000000u|(b<<20)|(g<<10)|r):((b<<22)|(g<<12)|(r<<2)|3u));
+}
 static uint32_t packRGB10(uint32_t rgba,unsigned layout){
+    if(layout>=18u && layout<=29u)return packCalibration(rgba,layout-18u);
     if(layout>8u && layout<=16u){rgba^=0xFFFFFF00u;layout-=8u;}
     const uint32_t maxCode=rgb10Raw8?255u:1023u;
     const uint32_t r=((rgba>>24)&255u)*maxCode/255u,g=((rgba>>16)&255u)*maxCode/255u,b=((rgba>>8)&255u)*maxCode/255u;
@@ -194,14 +225,14 @@ static void draw(const char* msg) {
   OSScreenClearBufferEx(screen,0x242424FFu);
   for(unsigned y=72;y<h;y++)for(unsigned x=0;x<w;x++){
     uint32_t rgba=patternPage==6 && screen==SCREEN_TV?pairedProbeWord(x,y,w,h):chartPixel(x,y,w,h);
-    if(screen==SCREEN_TV && rgb10Packing)rgba=packRGB10(rgba,rgb10Packing==17u?1u+(y-72)*16/(h-72):rgb10Packing);
+    if(screen==SCREEN_TV && rgb10Packing)rgba=packRGB10(rgba,rgb10Packing==30u?18u+(y-72)*12/(h-72):rgb10Packing==17u?1u+(y-72)*16/(h-72):rgb10Packing);
     OSScreenPutPixelEx(screen,x,y,rgba);
   }
-  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y","PAIR: K W R G B C M Y","RGB10 LAYOUTS: K W R G B C M Y GRAY DARK"};
+  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y","PAIR: K W R G B C M Y","RGB10 LAYOUTS: K W R G B C M Y GRAY DARK","CODE CAL: 0 16 32 64 128 192 235 255 | MID RGB"};
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R stable | ZR selected map | Y colour sweep | L sharp | B");
+  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R stable | ZR selected map | Y colour sweep | L sharp | B");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1656,7 +1687,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     if(digital && rd(TV_TRIAL_LUT)!=TV_LUT8){fprintf(f,"RGB10_LUT_REFUSED unexpected stock LUT\n");journal(f);return false;}
     if(!journal(f) || !avm || mode!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 ||
        port!=TVE_PORT_HDMI || old!=0 || en!=0 || dvo!=1 || cfg!=0xDu || matrix!=0 ||
-       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5 && patternPage!=6 && patternPage!=7) || (identity && !trialMatrixMatches(false)) ||
+       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5 && patternPage!=6 && patternPage!=7 && patternPage!=8) || (identity && !trialMatrixMatches(false)) ||
        (digital && (rd(TV_TRIAL_GRPH)!=TV_GRPH_STOCK || rd(0xFC206100u)!=1u))) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
@@ -1696,6 +1727,16 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
         for(unsigned layout=1;layout<=16;layout++)
             for(unsigned col=0;col<10;col++)
                 fprintf(f,"RGB10_LAYOUT row=%u col=%u word=%08lX\n",layout,col,(unsigned long)packRGB10(col<8?packingRGB[col]:chartGrey(col==8?73:29),layout));
+        if(!journal(f))return false;
+    }
+    if(patternPage==8){
+        fprintf(f,"CODE_CAL_TV rows=8_full,4_full,8_high8,8_low8,8_reverse10,8_rotate_left2,8_rotate_right2,4_high8,4_low8,4_reverse10,raw_RGBA,raw_swap\n");
+        static constexpr unsigned greys[]={0,16,32,64,128,192,235,255};
+        static constexpr uint32_t mids[]={0x804020FFu,0x208040FFu,0x402080FFu,0x80C040FFu};
+        for(unsigned row=0;row<12;row++)for(unsigned col=0;col<12;col++){
+            const uint32_t rgba=col<8?chartGrey(greys[col]):mids[col-8];
+            fprintf(f,"CODE_CAL row=%u col=%u rgba=%08lX word=%08lX\n",row+1,col+1,(unsigned long)rgba,(unsigned long)packCalibration(rgba,row));
+        }
         if(!journal(f))return false;
     }
     if(!snapshotChromaTrial(f,"BEFORE"))return false;
@@ -1767,7 +1808,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.87 DVO MAP COLOUR CALIBRATION\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.88 DVO MAP INTERMEDIATE CODE CALIBRATION\n")>0 && journal(f);
     bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
     while(running) {
@@ -1794,12 +1835,12 @@ int main() {
           break;
         }
         if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&VPAD_BUTTON_MINUS)){
-          patternPage=(patternPage+1)%8;
+          patternPage=(patternPage+1)%9;
           draw("Pattern changed - A/X to capture");
         }
         if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
-          rgb10SelectedLayout=(rgb10SelectedLayout+((pad.trigger&VPAD_BUTTON_RIGHT)?0u:14u))%16u+1u;
-          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (ZR alt map / Y sweep)",rgb10SelectedLayout);
+          rgb10SelectedLayout=18u+(rgb10SelectedLayout-18u+((pad.trigger&VPAD_BUTTON_RIGHT)?1u:11u))%12u;
+          char msg[80];snprintf(msg,sizeof(msg),"Selected calibration row %u (ZR apply / Y sweep)",rgb10SelectedLayout-17u);
           draw(msg);
         }
         if(chromaTrialActive){
@@ -1819,14 +1860,15 @@ int main() {
           const bool lut=false;
           const bool format3=false;
           rgb10Raw8=false;
-          rgb10Packing=digital?(sweep?17u:alternateMap?rgb10SelectedLayout:4u):0u;
-          if(digital)patternPage=sweep?7u:4u;
-          else if(patternPage==7)patternPage=4;
+          rgb10Packing=digital?(sweep?30u:alternateMap?rgb10SelectedLayout:4u):0u;
+          if(digital)patternPage=sweep?8u:4u;
+          else if(patternPage>=7)patternPage=4;
           const unsigned candidate=bypass?2u:digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:1u;
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
-          if(sweep)snprintf(trialMsg,sizeof(trialMsg),"ALT map: find matching row 1-16 / B restore");
-          else snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / LUT %s / chroma %u / map %s",rgb10Packing,bypass?"BYPASS":"stock",candidate,alternateMap?"ALT":"stock");
+          if(sweep)snprintf(trialMsg,sizeof(trialMsg),"ALT map: compare 12 rows / B restore");
+          else if(alternateMap)snprintf(trialMsg,sizeof(trialMsg),"ALT map calibration row %u / chroma 2",rgb10Packing-17u);
+          else snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / LUT %s / chroma %u / map stock",rgb10Packing,bypass?"BYPASS":"stock",candidate);
           const bool unchangedFrame=prePacked && bypass;
           prePacked=false;
           if(unchangedFrame){fprintf(f,"PREPACKED_APPLY_WITHOUT_DRAW\n");journal(f);}
