@@ -1069,7 +1069,14 @@ static bool applyNativeChroma(unsigned mode){
  if(recoveryFailed){chromaStatus="Chroma: scaler recovery locked";return false;}
  // Do not perform AVM IPC in the game's controller-input callback.
  if(chromaNonHDMI){chromaStatus="Chroma: HDMI required";return false;}
- if(!chromaPipeline()){chromaStatus="Chroma: digital path mismatch";return false;}
+ if(!chromaPipeline()){
+  // Show the actual four register values without changing any of them.
+  static char pathStatus[64]{};
+  std::snprintf(pathStatus,sizeof(pathStatus),"Path %08X/%08X/%08X/%08X",
+   static_cast<unsigned>(rd(0xFC206100u)),static_cast<unsigned>(rd(0xFC206104u)),
+   static_cast<unsigned>(rd(0xFC207080u)),static_cast<unsigned>(rd(0xFC207098u)));
+  chromaStatus=pathStatus;return false;
+ }
  AVMTvResolution res{};
  if(chromaGeometry(AVM_TV_RESOLUTION_1080P))res=AVM_TV_RESOLUTION_1080P;
  else if(chromaGeometry(AVM_TV_RESOLUTION_720P))res=AVM_TV_RESOLUTION_720P;
