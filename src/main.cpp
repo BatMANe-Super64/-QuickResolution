@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp17");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp18");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -704,7 +704,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
 // Native HDMI HD range experiment. Based on the TVE format/AVI locations
 // documented by Masana1/full-rgb-tv-wiiu (GPL-3.0), commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0.
 // No display-controller, DMCU, or vWii-specific register writes.
+// Requested is the menu choice; saved is the committed persistent preference.
 static uint32_t rgbRequested=0, rgbSaved=0;
+static bool rgbInspectNext=false;
 static bool rgbArmed=false, rgbOwned=false;
 static bool rgbApplyPending=false,rgbApplyAfterLaunch=false;
 static uint32_t rgbOwnedFormat=0, rgbOwnedAVI=0, rgbStatePtr=0;
@@ -824,7 +826,7 @@ static bool inspectNativeRGB(bool apply){
         const uint32_t delta=impl-0x020165FCu;
         const uint32_t format=delta+0x020166B4u, avi=delta+0x02016944u;
         uint32_t f=0,av=0;
-        bool stockHD=false, nativeMode=false;
+        bool stockHD=false, fullHD=false, nativeMode=false;
         rgbTrace("native HD format and AVI instructions",format,avi);
         if(!rgbReadTrace(format,f)||!rgbReadTrace(avi,av)){
             rgbStatus="TVE probe: instruction addresses unavailable";
@@ -851,7 +853,10 @@ static bool inspectNativeRGB(bool apply){
                         stockHD=inFmt==5u && outFmt==4u;
                         rgbTrace("HDMI input/output formats",inFmt,outFmt);
                     }
-                    if(rgbReadTrace(state+0xA4,aviWord)) rgbTrace("HDMI AVI PB1/PB2/PB3 packed",aviWord);
+                    if(rgbReadTrace(state+0xA4,aviWord)){
+                        rgbTrace("HDMI AVI PB1/PB2/PB3 packed",aviWord);
+                        fullHD=inFmt==5u && outFmt==5u && (aviWord&0x00000C00u)==0x00000800u;
+                    }
                 }
             }
         }else rgbTrace("TVE state pointer signature refused");
@@ -868,7 +873,7 @@ static bool inspectNativeRGB(bool apply){
         }else rgbTrace("TVE colour mode signature refused");
         if(apply){
             ok=false;
-            if(stockHD && nativeMode && f==0x39800004u && av==0x39000010u && rgbTrace("PATCH preflight PASS",format,avi)){
+            if((stockHD || fullHD) && nativeMode && f==0x39800004u && av==0x39000010u && rgbTrace("PATCH preflight PASS",format,avi)){
                 rgbOwned=true;rgbOwnedFormat=format;rgbOwnedAVI=avi;
                 if(rgbWriteTrace(format,0x39800004u,0x39800005u) &&
                    rgbWriteTrace(avi,0x39000010u,0x39000018u)){
@@ -887,6 +892,18 @@ static bool inspectNativeRGB(bool apply){
     rgbTrace("OSDynLoad_Release END");
     rgbTrace("PROBE COMPLETE",ok);
     return ok;
+}
+
+// Avoid unnecessary HDMI reconfiguration if the next title already has full output.
+static bool rgbLiveFull(){
+    if(!rgbStatePtr || !OSIsAddressValid(rgbStatePtr)) return false;
+    const uint32_t state=*reinterpret_cast<volatile const uint32_t*>(rgbStatePtr);
+    if(!state || state>0xFFFFFF00u || !OSIsAddressValid(state) ||
+       !OSIsAddressValid(state+0x78) || !OSIsAddressValid(state+0x7C) || !OSIsAddressValid(state+0xA6))return false;
+    return *reinterpret_cast<volatile const uint32_t*>(state)==6u &&
+           *reinterpret_cast<volatile const uint32_t*>(state+0x78)==5u &&
+           *reinterpret_cast<volatile const uint32_t*>(state+0x7C)==5u &&
+           (*reinterpret_cast<volatile const uint8_t*>(state+0xA6)&0x0Cu)==0x08u;
 }
 
 // Inspect the already-resolved live TVE state only when the menu is reopened.
@@ -1132,6 +1149,7 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
         rgbStatus="HDMI range: apply Stock at HD before switching to SD";
         return;
     }
+    if(gPendingResolution==gCurrentResolution)return; // No relaunch, no scaler teardown.
     if(chromaFault || (chromaOwned && (!foregroundOwned || !restoreNativeChroma())) || exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
@@ -1141,9 +1159,45 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 }
 
 
+// Save the preference only; never persist patch addresses or hardware state.
+static bool stageRGBPreference(){
+    if(rgbRequested==1u){
+        rgbInspectNext=true;rgbArmed=true;rgbApplyPending=false;
+        rgbStatus="HDMI range: inspection staged for next title";
+        return true;
+    }
+    const uint32_t next=rgbRequested;
+    const bool changed=next!=rgbSaved;
+    if(changed){
+        if(WUPSStorageAPI_StoreU32(nullptr,"hdmiRange",next)!=WUPS_STORAGE_ERROR_SUCCESS ||
+           WUPSStorageAPI_SaveStorage(false)!=WUPS_STORAGE_ERROR_SUCCESS){
+            rgbStatus="HDMI range: preference save failed";
+            return false;
+        }
+        rgbSaved=next;
+    }
+    rgbInspectNext=false;
+    if(next==2u){
+        rgbArmed=true;rgbApplyPending=true;
+        rgbStatus=(rgbOwned && rgbActivationAttempted && rgbLiveFull())?
+            "HDMI range: FULL VERIFIED / saved":"HDMI range: Full RGB saved - next title";
+    }else if(changed || rgbOwned){
+        rgbArmed=true;rgbApplyPending=true;
+        rgbStatus="HDMI range: Stock saved - next title";
+    }else{
+        rgbArmed=false;rgbApplyPending=false;
+        rgbStatus="HDMI range: Stock";
+    }
+    return true;
+}
+
 // Persist selections only, never hardware snapshots.
 static uint32_t savedProfiles=0xffffffffu;
 static void loadProfiles(){
+    uint32_t range=0;
+    if(WUPSStorageAPI_GetU32(nullptr,"hdmiRange",&range)==WUPS_STORAGE_ERROR_SUCCESS && range==2u){
+        rgbSaved=rgbRequested=2u;rgbStatus="HDMI range: Full RGB saved - awaiting title";
+    }
     uint32_t value=0;
     if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
        (value>>8)<=24 && (validColour(value&255u) || (value&255u)==35u)){
@@ -1233,7 +1287,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create(rgbStatus));
         root.add(WUPSConfigItemStub::Create(chromaStatus));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma / 4:4:4 research (720p / 1080p)",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI Range (apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI Range (Apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -1247,7 +1301,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
         root.add(WUPSConfigItemBoolean::Create(
             std::optional<const std::string>("apply_relaunch"),
-            "Apply Resolution & Restart Game",
+            "Apply (restart only if resolution changes)",
             false,
             false,
             OnApplyAndRelaunchToggled));
@@ -1265,6 +1319,12 @@ void ConfigMenuClosedCallback()
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;
     if(!incomingDisplayPending) colourChecks=0;
+    // Same resolution: save/arm HDMI preference without forcing a relaunch.
+    // Keep the ordinary live colour/sharpness/chroma close path unchanged.
+    if(gApplyOnMenuClose && gPendingResolution==gCurrentResolution){
+        gApplyOnMenuClose=false;gRelaunchTitleId=0;
+        stageRGBPreference();
+    }
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
@@ -1307,30 +1367,22 @@ void ConfigMenuClosedCallback()
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
-    // Preserve ordinary resolution/relaunch behavior. RGB patches remain
-    // on title-start/exit only; re-arm an owned full-range request across relaunch.
+    // Actual resolution change retains the existing AVM + relaunch path.
+    // The saved RGB preference survives the outgoing title's rollback.
     if(!nativeHD(gPendingResolution) && (rgbRequested==2u || rgbOwned)){
         rgbStatus="HDMI range: apply Stock at HD before switching to SD";
         exitRequested=false;
         return;
     }
-    const bool rgbTransition=rgbArmed || rgbRequested!=rgbSaved || rgbOwned || rgbRequested==2u;
-    if((!rgbTransition || gPendingResolution!=gCurrentResolution) &&
-       !SetResolution(static_cast<uint32_t>(gPendingResolution))){
+    if(!SetResolution(static_cast<uint32_t>(gPendingResolution))){
         exitRequested=false;
         filterStatus="Resolution apply failed (AVM)";
         return;
     }
-    if(rgbTransition){
-        rgbArmed=true;
-        rgbApplyPending=nativeHD(gCurrentResolution) && rgbRequested!=1u;
-        if(rgbRequested && !rgbTrace("APPLY AND RELAUNCH ARMED",gCurrentResolution,rgbRequested,true)){
-            rgbArmed=false;rgbApplyPending=false;rgbApplyAfterLaunch=false;rgbRequested=rgbSaved;
-            rgbStatus="HDMI range: trace unavailable";
-            exitRequested=false;
-            return;
-        }
-        rgbStatus="HDMI range: staged for restart";
+    if(!stageRGBPreference()){
+        // Resolution has already changed: allow its normal relaunch so the
+        // title uses the new raster. Do not discard the last saved preference.
+        rgbRequested=rgbSaved;
     }
     if (titleId != 0)
     {
@@ -1358,7 +1410,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 17"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 18"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1374,19 +1426,28 @@ ON_APPLICATION_START()
     if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
     if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
     else if(!chromaFault)chromaStatus="Chroma: Stock";
-    // One-shot inspection or guarded RAM instruction patch on application start.
-    if(rgbArmed){
-        rgbArmed=false;
-        rgbApplyAfterLaunch=rgbApplyPending;rgbApplyPending=false;
-        if(!rgbRequested){
-            rgbSaved=false;rgbStatus="HDMI range: Stock";
-        }else{
-            rgbTrace("APPLICATION START - inspection requested");
-            const uint32_t request=rgbRequested;
-            if(inspectNativeRGB(request==2)) rgbSaved=request;
-            else {rgbRequested=rgbSaved=0;rgbApplyAfterLaunch=false;}
-        }
-    }
+    // Every ordinary title launch, as well as an explicit resolution
+    // relaunch, consumes the saved RGB preference. Patch only at title start.
+    const bool armed=rgbArmed;
+    const bool inspect=rgbInspectNext;
+    const bool applyStock=armed && rgbApplyPending && rgbSaved==0u;
+    rgbArmed=false;rgbInspectNext=false;rgbApplyPending=false;
+    rgbApplyAfterLaunch=false;
+    rgbRequested=rgbSaved;
+    if(rgbOwned){
+        rgbStatus="HDMI range: previous patch unresolved - power off";
+    }else if(inspect){
+        rgbTrace("APPLICATION START - inspection requested",0,0,true);
+        inspectNativeRGB(false);
+    }else if(rgbSaved==2u && nativeHD(gCurrentResolution)){
+        rgbTrace("APPLICATION START - saved full range",gCurrentResolution,2u,true);
+        if(inspectNativeRGB(true))rgbApplyAfterLaunch=true;
+        // Keep saved preference if a particular title refuses the guard.
+    }else if(applyStock && nativeHD(gCurrentResolution)){
+        rgbApplyAfterLaunch=true;rgbStatus="HDMI range: Stock staged";
+    }else if(rgbSaved==2u){
+        rgbStatus="HDMI range: Full RGB saved - HD required";
+    }else rgbStatus="HDMI range: Stock";
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -1405,10 +1466,12 @@ ON_ACQUIRED_FOREGROUND()
     // Never retry, toggle intermediate modes, or call TVE from the Aroma menu.
     if(rgbApplyAfterLaunch){
         rgbApplyAfterLaunch=false;
-        if(nativeHD(gCurrentResolution) && (rgbRequested==0u || (rgbRequested==2u && rgbOwned))){
-            const bool ok=AVMSetTVScanResolution(static_cast<AVMTvResolution>(gCurrentResolution))==0;
+        if(nativeHD(gCurrentResolution) && (rgbSaved==0u || (rgbSaved==2u && rgbOwned))){
+            const bool alreadyFull=rgbOwned && rgbLiveFull();
+            const bool ok=alreadyFull || AVMSetTVScanResolution(static_cast<AVMTvResolution>(gCurrentResolution))==0;
             rgbActivationAttempted=ok && rgbOwned;
             rgbStatus=ok?(rgbOwned?"HDMI range: reapplied - reopen for verification":"HDMI range: Stock reapplied"):"HDMI range: reapply failed";
+            if(rgbActivationAttempted)updateRGBOutputStatus();
         }else rgbStatus="HDMI range: reapply refused";
     }
     if(colourFault || colourActive) recoverColourAtForeground();
@@ -1431,7 +1494,7 @@ ON_APPLICATION_REQUESTS_EXIT()
     chromaRequested=0;chromaPending=false;
     if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
     if(rgbOwned){
-        if(restoreNativeRGB() && !rgbArmed){rgbRequested=rgbSaved=0;rgbStatus="HDMI range: Stock";}
+        if(restoreNativeRGB())rgbStatus=rgbSaved==2u?"HDMI range: Full RGB saved - next title":"HDMI range: Stock";
     }
     lock.unlock();
     saveProfiles();
