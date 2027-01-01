@@ -399,8 +399,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
  static bool colourQueued=false;
  // ID 35 is reserved for migration of the former OLED Cinema profile.
  static constexpr unsigned kCinematicDetail=36;
- static constexpr unsigned kCinematicMatrix=37, kCinematicTone=38, kCinematicTonalDepth=39, kCinematicHighlightDepth=40, kCinematicShadowDepth=41, kCinematicCombinedDepth=42, kCinematicFinalDepth=43;
- static bool validColour(unsigned p) {return p<=34 || (p>=kCinematicDetail && p<=kCinematicFinalDepth);}
+ static constexpr unsigned kCinematicMatrix=37, kCinematicTone=38, kCinematicTonalDepth=39, kCinematicHighlightDepth=40, kCinematicShadowDepth=41, kCinematicCombinedDepth=42, kCinematicFinalDepth=43, kCinematicFinalDeep=44;
+ static bool validColour(unsigned p) {return p<=34 || (p>=kCinematicDetail && p<=kCinematicFinalDeep);}
  static unsigned pendingColour=0;
  static unsigned desiredColour=0;
  static std::mutex colourLifecycleMutex;
@@ -616,6 +616,16 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    const double weight=t*t*(3.0-2.0*t);
    return (1.0-weight)*cinematicCombinedDepthCurve(x)+weight*cinematicShadowDepthCurve(x);
  }
+ // Final Depth with a localized lower-mid reduction (3.5% peak at 30%).
+ // Zero value and slope at both ends preserve deep blacks and every tone
+ // at or above 52% input exactly, including the existing highlight grade.
+ static double cinematicFinalDeepCurve(double x){
+   const double base=cinematicFinalDepthCurve(x);
+   if(x<=0.08 || x>=0.52) return base;
+   const double t=(x-0.08)/0.44;
+   const double bump=4.0*t*(1.0-t);
+   return base-0.035*bump*bump;
+ }
  static bool applyColour(unsigned p) {
    if(!validColour(p)) return false;
    if(colourFault || (colourActive && !restoreColour())) {
@@ -677,6 +687,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
       if(p==kCinematicShadowDepth) y=cinematicShadowDepthCurve(x);
       if(p==kCinematicCombinedDepth) y=cinematicCombinedDepthCurve(x);
       if(p==kCinematicFinalDepth) y=cinematicFinalDepthCurve(x);
+      if(p==kCinematicFinalDeep) y=cinematicFinalDeepCurve(x);
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -708,7 +719,7 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<384;i++) colourCurrent[b][i]=target[b][i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"},{kCinematicDetail,"Cinematic Detail"},{kCinematicMatrix,"Cinematic Matrix"},{kCinematicTone,"Cinematic Tone"},{kCinematicTonalDepth,"Cinematic Tonal Depth"},{kCinematicHighlightDepth,"Cinematic Highlight Depth"},{kCinematicShadowDepth,"Cinematic Shadow Depth"},{kCinematicCombinedDepth,"Cinematic Combined Depth"},{kCinematicFinalDepth,"Cinematic Final Depth"}};
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"},{kCinematicDetail,"Cinematic Detail"},{kCinematicMatrix,"Cinematic Matrix"},{kCinematicTone,"Cinematic Tone"},{kCinematicTonalDepth,"Cinematic Tonal Depth"},{kCinematicHighlightDepth,"Cinematic Highlight Depth"},{kCinematicShadowDepth,"Cinematic Shadow Depth"},{kCinematicCombinedDepth,"Cinematic Combined Depth"},{kCinematicFinalDepth,"Cinematic Final Depth"},{kCinematicFinalDeep,"Cinematic Final Deep"}};
  void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(validColour(value)){pendingColour=value;desiredColour=value;colourPending=true;} }
 
 // Native HDMI HD range experiment. Based on the TVE format/AVI locations
@@ -1244,7 +1255,7 @@ static void overlayText(unsigned row,char* out,size_t n){
             std::snprintf(out,n,"%c Chroma: %s",overlayRow==row?'>':' ',name);
         return;
     }
-    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth","Cinematic Shadow Depth","Cinematic Combined Depth","Cinematic Final Depth"};
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth","Cinematic Shadow Depth","Cinematic Combined Depth","Cinematic Final Depth","Cinematic Final Deep"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
     if(row==1u && (desiredFilter!=appliedFilter || recoveryFailed))
