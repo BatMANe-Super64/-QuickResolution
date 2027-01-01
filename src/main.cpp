@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp4");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp5");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -880,6 +880,7 @@ static constexpr uintptr_t chromaReg=0xFC20613Cu,chromaBandReg=0xFC2065C0u;
 static constexpr uint32_t chromaBandBit=0x01000000u;
 static unsigned chromaRequested=0,chromaOwned=0;
 static bool chromaFault=false,chromaPending=false;
+static uint32_t chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0;
 static const char* chromaStatus="Chroma: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair chromaOptions[]={
  {0,"Stock"},{1,"Chroma Precision (native test)"},{2,"Chroma Precision + Band Bypass"}
@@ -894,29 +895,52 @@ static bool chromaFrameBoundary(){
  }while(OSGetTime()<until);
  return false;
 }
-static bool chromaGeometry(){
- return rd(EN)==0u && rd(0xFC206584u)==0x050002D0u &&
-        rd(0xFC206100u)==1u && rd(0xFC206104u)==0x00100002u &&
+static bool chromaPipeline(){
+ return rd(0xFC206100u)==1u && rd(0xFC206104u)==0x00100002u &&
         rd(0xFC207080u)==1u && rd(0xFC207098u)==0xDu;
+}
+static bool chromaGeometry(AVMTvResolution res){
+ if(!chromaPipeline())return false;
+ const uint32_t en=rd(EN),viewport=rd(0xFC206584u),band=rd(chromaBandReg);
+ if(res==AVM_TV_RESOLUTION_720P)
+  return en==0u && viewport==0x050002D0u && band==0u && !scalerActive;
+ if(res!=AVM_TV_RESOLUTION_1080P)return false;
+ // Native 1080p, no scaling; allow the existing band-bypass bit.
+ if(en==0u && viewport==0x07800438u)
+  return !scalerActive && (band & ~chromaBandBit)==0u;
+ // Known 720p->1080p scaler layout. Preserve nearest and custom filters.
+ if(en!=1u || viewport!=0x050002D0u ||
+    rd(0xFC2065B4u)!=0x00AAAAA0u || rd(0xFC2065C4u)!=0x00AAAAA0u ||
+    rd(0xFC2065A4u)!=0u)return false;
+ if(nearestActive)
+  return scalerActive && rd(H)==1u && band==0x01000001u && rd(TAP)==0x303u;
+ if(!geometryOK())return false;
+ if(scalerActive)
+  return rd(TAP)==0x705u && rd(HP0)==0x4D400u && rd(HP1)==0x4D400u && rd(VP0)==0x3D400u;
+ return rd(TAP)==0x303u && rd(HP0)==0x2D400u && rd(HP1)==0x2D400u && rd(VP0)==0x2D400u;
+}
+static bool chromaOwnedGeometry(){
+ return chromaPipeline() && rd(EN)==chromaOwnedEN && rd(0xFC206584u)==chromaOwnedViewport &&
+        rd(H)==chromaOwnedH && rd(TAP)==chromaOwnedTap;
 }
 static bool restoreNativeChroma(){
  if(!chromaOwned)return !chromaFault;
- const uint32_t ownedBand=chromaOwned==2u?chromaBandBit:0u;
  auto known=[&](){return (rd(chromaReg)==0u || rd(chromaReg)==2u) &&
-                         (rd(chromaBandReg)==0u || rd(chromaBandReg)==ownedBand);};
- if(rd(chromaReg)==0u && rd(chromaBandReg)==0u){
+                         (rd(chromaBandReg)==chromaSavedBand || rd(chromaBandReg)==chromaTargetBand);};
+ if(rd(chromaReg)==0u && rd(chromaBandReg)==chromaSavedBand){
   chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";return true;
  }
- if(!chromaGeometry() || !known()){
+ if(!chromaOwnedGeometry() || !known()){
   chromaFault=true;chromaStatus="Chroma: restore refused - reboot";return false;
  }
  chromaFrameBoundary();
- if(!chromaGeometry() || !known()){
+ if(!chromaOwnedGeometry() || !known()){
   chromaFault=true;chromaStatus="Chroma: changed - reboot";return false;
  }
- if(ownedBand && rd(chromaBandReg)==ownedBand)wr(chromaBandReg,0u);
+ if(chromaTargetBand!=chromaSavedBand && rd(chromaBandReg)==chromaTargetBand)
+  wr(chromaBandReg,chromaSavedBand);
  if(rd(chromaReg)==2u)wr(chromaReg,0u);
- chromaFault=rd(chromaReg)!=0u || rd(chromaBandReg)!=0u;
+ chromaFault=rd(chromaReg)!=0u || rd(chromaBandReg)!=chromaSavedBand;
  if(!chromaFault)chromaOwned=0;
  chromaStatus=chromaFault?"Chroma: restore failed - reboot":"Chroma: Stock";
  return !chromaFault;
@@ -925,23 +949,27 @@ static bool applyNativeChroma(unsigned mode){
  if(!restoreNativeChroma())return false;
  if(mode==0u)return true;
  AVMTvResolution res{}; AVMTvAspectRatio aspect{}; TVEPort port{};
- if(mode>2u || !foregroundOwned || exitRequested || recoveryFailed || scalerActive ||
+ if(mode>2u || !foregroundOwned || exitRequested || recoveryFailed ||
     !AVMGetTVScanMode(&res) || !AVMGetTVAspectRatio(&aspect) || !AVMGetCurrentPort(&port) ||
-    res!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 || port!=TVE_PORT_HDMI ||
-    !chromaGeometry() || rd(chromaReg)!=0u || rd(chromaBandReg)!=0u){
-  chromaStatus="Chroma: requires native 720p HDMI / stock scaler";return false;
+    aspect!=AVM_TV_ASPECT_RATIO_16_9 || port!=TVE_PORT_HDMI ||
+    !chromaGeometry(res) || rd(chromaReg)!=0u){
+  chromaStatus="Chroma: requires known 720p / 1080p HDMI layout";return false;
  }
- if(!chromaFrameBoundary() || !chromaGeometry() || rd(chromaReg)!=0u || rd(chromaBandReg)!=0u){
+ const uint32_t savedBand=rd(chromaBandReg);
+ if(!chromaFrameBoundary() || !chromaGeometry(res) || rd(chromaReg)!=0u || rd(chromaBandReg)!=savedBand){
   chromaStatus="Chroma: frame/stock guard refused";return false;
  }
+ chromaOwnedEN=rd(EN);chromaOwnedViewport=rd(0xFC206584u);chromaOwnedH=rd(H);chromaOwnedTap=rd(TAP);
+ chromaSavedBand=savedBand;
+ chromaTargetBand=mode==2u?savedBand|chromaBandBit:savedBand;
  chromaOwned=mode;
  wr(chromaReg,2u);
- if(mode==2u)wr(chromaBandReg,chromaBandBit);
- if(rd(chromaReg)!=2u || rd(chromaBandReg)!=(mode==2u?chromaBandBit:0u)){
+ if(chromaTargetBand!=chromaSavedBand)wr(chromaBandReg,chromaTargetBand);
+ if(rd(chromaReg)!=2u || rd(chromaBandReg)!=chromaTargetBand){
   if(restoreNativeChroma())chromaStatus="Chroma: rejected - stock restored";
   return false;
  }
- chromaStatus=mode==2u?"Chroma: Precision + Band verified (test)":"Chroma: Precision verified (test)";
+ chromaStatus=mode==2u?(savedBand&chromaBandBit?"Chroma: Precision (band already bypassed)":"Chroma: Precision + Band verified (test)"):"Chroma: Precision verified (test)";
  return true;
 }
 static void OnChromaChanged(ConfigItemMultipleValues*,uint32_t value){
@@ -1137,7 +1165,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         updateRGBOutputStatus();
         root.add(WUPSConfigItemStub::Create(rgbStatus));
         root.add(WUPSConfigItemStub::Create(chromaStatus));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma / 4:4:4 research (720p)",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma / 4:4:4 research (720p / 1080p)",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI Range (apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
@@ -1181,7 +1209,13 @@ void ConfigMenuClosedCallback()
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending && chromaOwned && !restoreNativeChroma()){filterPending=false;chromaPending=false;return;}
-        if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; if(!chromaPending)chromaRequested=0; }
+        if(filterPending) {
+            filterPending=false; desiredFilter=pendingFilter;
+            if(foregroundOwned && !exitRequested && applyScaler(desiredFilter)){
+                if(chromaRequested)chromaPending=true;
+            }else if(!chromaPending)chromaRequested=0;
+            pendingFilter=desiredFilter;
+        }
         if(chromaPending){
             chromaPending=false;
             if(!foregroundOwned || exitRequested){chromaRequested=0;chromaStatus="Chroma: select during gameplay";}
@@ -1261,7 +1295,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 4"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 5"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1391,7 +1425,14 @@ DEINITIALIZE_PLUGIN()
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else if(overlayRow==1u){
          unsigned next=stepFilter(desiredFilter,direction);
-         if(!chromaFault && (!chromaOwned || restoreNativeChroma()) && applyScaler(next)){desiredFilter=pendingFilter=next;chromaRequested=0;chromaPending=false;}
+         if(!chromaFault && (!chromaOwned || restoreNativeChroma())){
+             const unsigned wanted=chromaRequested;
+             if(applyScaler(next)){
+                 desiredFilter=pendingFilter=next;
+                 if(wanted && !applyNativeChroma(wanted) && !chromaFault)chromaRequested=0;
+             }else chromaRequested=0;
+             chromaPending=false;
+         }
        }else if(overlayRow==2u){
          // Native format experiment, same guarded operation as Aroma settings.
          const unsigned next=(chromaOwned+3+direction)%3;
