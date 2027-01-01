@@ -977,6 +977,11 @@ static constexpr uint32_t chromaBandBit=0x01000000u,chromaNoSubsampling=0u;
 static unsigned chromaRequested=0,chromaOwned=0;
 static bool chromaFault=false,chromaPending=false;
 static bool chromaResumePending=false;
+static bool chromaNonHDMI=false;
+static void refreshChromaPort(){
+ TVEPort port{};
+ chromaNonHDMI=AVMGetCurrentPort(&port) && port!=TVE_PORT_HDMI;
+}
 static OSTime chromaResumeDeadline=0;
 // Only fields actually modified by this plugin require recovery.
 static bool chromaModeDirty=false,chromaBandDirty=false;
@@ -1003,20 +1008,20 @@ static bool chromaGeometry(AVMTvResolution res){
  if(!chromaPipeline())return false;
  const uint32_t en=rd(EN),viewport=rd(0xFC206584u),band=rd(chromaBandReg);
  if(res==AVM_TV_RESOLUTION_720P)
-  return en==0u && viewport==0x050002D0u && band==0u && !scalerActive;
+  return en==0u && viewport==0x050002D0u && (band & ~chromaBandBit)==0u;
  if(res!=AVM_TV_RESOLUTION_1080P)return false;
  // Native 1080p, no scaling; allow the existing band-bypass bit.
  if(en==0u && viewport==0x07800438u)
-  return !scalerActive && (band & ~chromaBandBit)==0u;
+  return (band & ~chromaBandBit)==0u;
  // Known 720p->1080p scaler layout. Preserve nearest and custom filters.
  if(en!=1u || viewport!=0x050002D0u ||
     rd(0xFC2065B4u)!=0x00AAAAA0u || rd(0xFC2065C4u)!=0x00AAAAA0u ||
     rd(0xFC2065A4u)!=0u)return false;
- if(nearestActive)
-  return scalerActive && rd(H)==1u && band==0x01000001u && rd(TAP)==0x303u;
+ // Validate the actual register layout independent of cached scaler UI state.
+ if(rd(H)==1u && band==0x01000001u && rd(TAP)==0x303u)return true;
  if(!geometryOK())return false;
- if(scalerActive)
-  return rd(TAP)==0x705u && rd(HP0)==0x4D400u && rd(HP1)==0x4D400u && rd(VP0)==0x3D400u;
+ if(rd(TAP)==0x705u)
+  return rd(HP0)==0x4D400u && rd(HP1)==0x4D400u && rd(VP0)==0x3D400u;
  return rd(TAP)==0x303u && rd(HP0)==0x2D400u && rd(HP1)==0x2D400u && rd(VP0)==0x2D400u;
 }
 static bool chromaOwnedGeometry(){
@@ -1062,10 +1067,9 @@ static bool applyNativeChroma(unsigned mode){
  // Use the same exact MMIO-layout validation in both menu entry points.
  if(mode>2u || !foregroundOwned || exitRequested){chromaStatus="Chroma: foreground unavailable";return false;}
  if(recoveryFailed){chromaStatus="Chroma: scaler recovery locked";return false;}
- TVEPort port{};
- // The shared register layout is independently checked below. An unavailable
- // AVM query in a game thread is not a reason to reject an otherwise valid raster.
- if(AVMGetCurrentPort(&port) && port!=TVE_PORT_HDMI){chromaStatus="Chroma: HDMI required";return false;}
+ // Do not perform AVM IPC in the game's controller-input callback.
+ if(chromaNonHDMI){chromaStatus="Chroma: HDMI required";return false;}
+ if(!chromaPipeline()){chromaStatus="Chroma: digital path mismatch";return false;}
  AVMTvResolution res{};
  if(chromaGeometry(AVM_TV_RESOLUTION_1080P))res=AVM_TV_RESOLUTION_1080P;
  else if(chromaGeometry(AVM_TV_RESOLUTION_720P))res=AVM_TV_RESOLUTION_720P;
@@ -1316,7 +1320,10 @@ static void overlayText(unsigned row,char* out,size_t n){
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
+    const bool wasOpen=overlayOpen;
     overlayOpen=false; overlayRequest=0;
+    // Persist the selection on menu close, not on a live D-pad press.
+    if(wasOpen && chromaRequested!=savedChroma)saveProfiles();
     float delay=0;
     for(int i=int(overlayRows)-1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
@@ -1350,6 +1357,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     closeOverlay();
     colourMenuOpen=true;
+    refreshChromaPort();
     WUPSConfigCategory root(rootHandle);
     try
     {
@@ -1529,6 +1537,7 @@ ON_ACQUIRED_FOREGROUND()
     armColourChecks();
     foregroundOwned=true;
     exitRequested=false;
+    refreshChromaPort();
     // One-shot HDMI reconfiguration after the new title owns foreground.
     // Never retry, toggle intermediate modes, or call TVE from the Aroma menu.
     if(rgbApplyAfterLaunch){
@@ -1697,7 +1706,6 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
             chromaRequested=(chromaRequested+3u+direction)%3u;
             chromaPending=true;
             applyPendingChroma();
-            saveProfiles();
         }else chromaStatus="Chroma: foreground unavailable";
         refreshOverlay();
     }
