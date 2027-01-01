@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.89 — Correct-colour RGB10 phase alignment A/B.
+// ScalerProbe v0.9.90 — Automatic DCP pixel-pair independence fingerprint.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -25,6 +25,7 @@ static unsigned rgb10Packing=0; // 0=stock, 18..29=code calibration candidates, 
 static unsigned rgb10SelectedLayout=18; // calibration row 1: previous sharp layout 8
 static bool rgb10Raw8=false;
 static int tvGridShift=0; // source raster translation, both axes; no timing/stride writes
+static unsigned crcPairPattern=0;
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
@@ -115,6 +116,11 @@ static uint32_t pairedProbeWord(unsigned x,unsigned y,unsigned w,unsigned h){
 static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
     const unsigned yy=y-72,hh=h-72;
     const uint32_t bars[]={0xFFFFFFFFu,0xFFFF00FFu,0x00FFFFFFu,0x00FF00FFu,0xFF00FFFFu,0xFF0000FFu,0x0000FFFFu,0x000000FFu};
+    if(patternPage==9){
+        // Fixed G; vary only R/B of one absolute horizontal phase.
+        const bool changed=(crcPairPattern==1u && !(x&1u)) || (crcPairPattern==2u && (x&1u));
+        return changed?0xC080C0FFu:0x408040FFu;
+    }
     if(patternPage==8){
         // Twelve identical reference rows: eight neutral levels plus four intermediate colours.
         static constexpr unsigned greys[]={0,16,32,64,128,192,235,255};
@@ -232,11 +238,11 @@ static void draw(const char* msg) {
     if(screen==SCREEN_TV && rgb10Packing)rgba=packRGB10(rgba,rgb10Packing==30u?18u+(y-72)*12/(h-72):rgb10Packing==17u?1u+(y-72)*16/(h-72):rgb10Packing);
     OSScreenPutPixelEx(screen,x,y,rgba);
   }
-  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y","PAIR: K W R G B C M Y","RGB10 LAYOUTS: K W R G B C M Y GRAY DARK","CODE CAL: 0 16 32 64 128 192 235 255 | MID RGB"};
+  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y","PAIR: K W R G B C M Y","RGB10 LAYOUTS: K W R G B C M Y GRAY DARK","CODE CAL: 0 16 32 64 128 192 235 255 | MID RGB","DCP PAIR FINGERPRINT"};
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R stable | ZR grid -1/-1 | ZL +1/+1 | Y L phase | L sharp | B");
+  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R stable | ZR grid -1/-1 | ZL +1/+1 | Y auto pair CRC | L sharp | B");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1692,7 +1698,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     if(digital && rd(TV_TRIAL_LUT)!=TV_LUT8){fprintf(f,"RGB10_LUT_REFUSED unexpected stock LUT\n");journal(f);return false;}
     if(!journal(f) || !avm || mode!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 ||
        port!=TVE_PORT_HDMI || old!=0 || en!=0 || dvo!=1 || cfg!=0xDu || matrix!=0 ||
-       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5 && patternPage!=6 && patternPage!=7 && patternPage!=8) || (identity && !trialMatrixMatches(false)) ||
+       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5 && patternPage!=6 && patternPage!=7 && patternPage!=8 && patternPage!=9) || (identity && !trialMatrixMatches(false)) ||
        (digital && (rd(TV_TRIAL_GRPH)!=TV_GRPH_STOCK || rd(0xFC206100u)!=1u))) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
@@ -1796,6 +1802,41 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     }
     return true;
 }
+// M56 DCP CRC: source 0 DCP->LB, 1/2 graphics input halves.
+// Related controller diagnostic; guard idle ownership and restore original mask.
+static constexpr uintptr_t PAIR_CRC_CONTROL=0xFC206C80u,PAIR_CRC_MASK=0xFC206C84u,PAIR_CRC_LAST=0xFC206C90u;
+static void pairCrcWrite(uintptr_t addr,uint32_t value){
+    *reinterpret_cast<volatile uint32_t*>(addr)=value;
+    asm volatile("eieio; sync" ::: "memory");
+}
+static bool capturePairCrc(FILE* f,unsigned mode,unsigned sample){
+    if(rd(PAIR_CRC_CONTROL)!=0u){fprintf(f,"PAIR_CRC_REFUSED busy control=%08lX\n",(unsigned long)rd(PAIR_CRC_CONTROL));journal(f);return false;}
+    const uint32_t saved=rd(PAIR_CRC_MASK);
+    bool ok=true;
+    for(unsigned src=0;src<3 && ok;src++){
+        if(rd(PAIR_CRC_CONTROL)!=0u){ok=false;break;}
+        const uint32_t ctrl=1u|(src<<2);
+        if(fprintf(f,"PAIR_CRC_BEGIN mode=%u sample=%u source=%u mask_stock=%08lX\n",mode,sample,src,(unsigned long)saved)<0 || !journal(f)){ok=false;break;}
+        pairCrcWrite(PAIR_CRC_MASK,0xFFFFFFFFu);
+        if(rd(PAIR_CRC_MASK)!=0xFFFFFFFFu){ok=false;break;}
+        pairCrcWrite(PAIR_CRC_CONTROL,ctrl);
+        if(rd(PAIR_CRC_CONTROL)!=ctrl){ok=false;break;}
+        OSSleepTicks(OSMillisecondsToTicks(100));
+        const uint32_t a=rd(PAIR_CRC_LAST);
+        OSSleepTicks(OSMillisecondsToTicks(35));
+        const uint32_t b=rd(PAIR_CRC_LAST);
+        const bool owned=rd(PAIR_CRC_CONTROL)==ctrl;
+        if(owned)pairCrcWrite(PAIR_CRC_CONTROL,0u);
+        ok=owned && rd(PAIR_CRC_CONTROL)==0u;
+        fprintf(f,"PAIR_CRC_RESULT mode=%u sample=%u source=%u a=%08lX b=%08lX stable=%u restored=%u\n",mode,sample,src,(unsigned long)a,(unsigned long)b,unsigned(a==b),unsigned(ok));
+        ok=journal(f) && ok;
+    }
+    if(rd(PAIR_CRC_CONTROL)==0u && rd(PAIR_CRC_MASK)==0xFFFFFFFFu)pairCrcWrite(PAIR_CRC_MASK,saved);
+    const bool restored=rd(PAIR_CRC_CONTROL)==0u && rd(PAIR_CRC_MASK)==saved;
+    fprintf(f,"PAIR_CRC_RESTORE ok=%u\n",unsigned(restored));journal(f);
+    if(!restored)chromaTrialFault=true;
+    return ok && restored;
+}
 int main() {
     ProcUIInitEx(save_callback,nullptr);
     OSScreenInit();
@@ -1813,14 +1854,38 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.89 RGB10 ALIGNMENT\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.90 DCP PAIR INDEPENDENCE\n")>0 && journal(f);
     bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
+    unsigned crcStep=0;bool crcRun=false;
     while(running) {
       switch(ProcUIProcessMessages(TRUE)){
       case PROCUI_STATUS_IN_FOREGROUND:{
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
+        if(crcRun){
+          if(input && (pad.trigger&VPAD_BUTTON_B)){crcRun=false;crcStep=0;stopChromaTrial(f,"CRC_cancel",true);patternPage=4;draw("Pair CRC cancelled");break;}
+          const unsigned mode=crcStep<4u?0u:2u,sample=crcStep%4u;
+          patternPage=9;crcPairPattern=sample;tvGridShift=0;rgb10Packing=4;rgb10Raw8=false;
+          draw("Automatic pair fingerprint - B cancel");
+          bool ok=startChromaTrial(f,mode,true,false,false,false,true,false);
+          if(ok)ok=capturePairCrc(f,mode,sample);
+          const bool crcFault=chromaTrialFault;
+          const bool restored=stopChromaTrial(f,"CRC_step",true);
+          if(crcFault)chromaTrialFault=true;
+          rgb10Packing=0;
+          if(!ok || !restored || ++crcStep>=8u){
+            crcRun=false;crcStep=0;patternPage=4;
+            fprintf(f,"PAIR_CRC_END ok=%u\n",unsigned(ok&&restored));journal(f);
+            draw(ok&&restored?"Pair CRC saved - send scaler-probe.txt":"Pair CRC stopped - send log");
+          }
+          break;
+        }
+        if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&VPAD_BUTTON_Y)){
+          if(ready && !chromaTrialFault){crcRun=true;crcStep=0;fprintf(f,"PAIR_CRC_START samples=base,even_RB,odd_RB,base_repeat modes=0,2\n");journal(f);}
+          else draw("Pair CRC refused - see log");
+          break;
+        }
         if(prePacked && !chromaTrialActive){
           if(input && (pad.trigger&VPAD_BUTTON_B)){
               prePacked=false;rgb10Packing=0;rgb10Raw8=false;
@@ -1890,8 +1955,8 @@ int main() {
         }
         break;
       }
-      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");prePacked=false;rgb10Packing=0;foreground=false;break;
-      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");prePacked=false;rgb10Packing=0;foreground=false;ProcUIDrawDoneRelease();break;
+      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");crcRun=false;crcStep=0;prePacked=false;rgb10Packing=0;foreground=false;break;
+      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");crcRun=false;crcStep=0;prePacked=false;rgb10Packing=0;foreground=false;ProcUIDrawDoneRelease();break;
       case PROCUI_STATUS_EXITING: stopChromaTrial(f,"exit");running=false;break;
       }
     }
