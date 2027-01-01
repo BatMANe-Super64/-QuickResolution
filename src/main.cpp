@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp3");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp4");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1073,7 +1073,7 @@ static void saveProfiles(){
 static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
-static constexpr unsigned overlayRows=4;
+static constexpr unsigned overlayRows=3;
 static NotificationModuleHandle overlayHandles[overlayRows]{};
 static int overlayRequest=0;
 static bool overlayChordHeld=false;
@@ -1086,11 +1086,6 @@ static void overlayText(unsigned row,char* out,size_t n){
         const char* name=chromaOwned==2u?"Precision + Band Bypass":chromaOwned==1u?"Precision":"Stock";
         if(chromaFault || (!chromaOwned && std::strcmp(chromaStatus,"Chroma: Stock")!=0))name=chromaStatus;
         std::snprintf(out,n,"%c Chroma: %.78s",overlayRow==row?'>':' ',name);
-        return;
-    }
-    if(row==3u){
-        const char* name=rgbArmed?(rgbRequested==2u?"Full RGB armed - launch title":"Stock armed - launch title"):rgbStatus;
-        std::snprintf(out,n,"%c HDMI: %.78s",overlayRow==row?'>':' ',name);
         return;
     }
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
@@ -1266,7 +1261,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 3"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 4"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1403,18 +1398,6 @@ DEINITIALIZE_PLUGIN()
          if(applyNativeChroma(next))chromaRequested=next;
          else if(!chromaFault)chromaRequested=0;
          chromaPending=false;
-       }else if(overlayRow==3u){
-         // Only stage the existing RGB activation flow. No live TVE patch.
-         if(!nativeHD(gCurrentResolution))rgbStatus="HDMI range: requires active HD output";
-         else{
-           rgbRequested=rgbRequested==2u?0u:2u;
-           rgbArmed=rgbRequested!=rgbSaved;
-           if(rgbArmed && rgbRequested && !rgbTrace("QUICK MENU ARMED",gCurrentResolution,0,true)){
-             rgbArmed=false;rgbRequested=rgbSaved;rgbStatus="HDMI range: trace unavailable";
-           }else if(rgbArmed)rgbStatus="HDMI range: armed - launch another Wii U title";
-           else if(rgbSaved==0u)rgbStatus="HDMI range: Stock";
-           else if(rgbOwned)rgbStatus="HDMI range: both instruction patches verified";
-         }
        }
        refreshOverlay();
      }
