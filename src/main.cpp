@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp7");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp8");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -950,7 +950,7 @@ static bool restoreNativeChroma(){
 }
 static bool applyNativeChroma(unsigned mode){
  if(!restoreNativeChroma())return false;
- if(mode==0u)return true;
+ if(mode==0u){chromaStatus="Chroma: Stock";return true;}
  AVMTvResolution res{}; AVMTvAspectRatio aspect{}; TVEPort port{};
  if(mode>2u || !foregroundOwned || exitRequested || recoveryFailed ||
     !AVMGetTVScanMode(&res) || !AVMGetTVAspectRatio(&aspect) || !AVMGetCurrentPort(&port) ||
@@ -1114,9 +1114,9 @@ static bool compactOverlay(){
 }
 static void overlayText(unsigned row,char* out,size_t n){
     if(row==2u){
-        const char* name=chromaOwned==2u?"Precision + Band Bypass":chromaOwned==1u?"Precision (no subsampling)":"Stock";
-        if(chromaFault || (!chromaOwned && std::strcmp(chromaStatus,"Chroma: Stock")!=0))name=chromaStatus;
-        std::snprintf(out,n,"%c Chroma: %.78s",overlayRow==row?'>':' ',name);
+        const char* name=chromaRequested==2u?"Precision + Band Bypass":chromaRequested==1u?"Precision (no subsampling)":"Stock";
+        std::snprintf(out,n,"%c Chroma: %s%s",overlayRow==row?'>':' ',name,
+                      chromaFault || chromaRequested!=chromaOwned?" (not applied)":"");
         return;
     }
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
@@ -1217,13 +1217,13 @@ void ConfigMenuClosedCallback()
             filterPending=false; desiredFilter=pendingFilter;
             if(foregroundOwned && !exitRequested && applyScaler(desiredFilter)){
                 if(chromaRequested)chromaPending=true;
-            }else if(!chromaPending)chromaRequested=0;
+            }
             pendingFilter=desiredFilter;
         }
         if(chromaPending){
             chromaPending=false;
-            if(!foregroundOwned || exitRequested){chromaRequested=0;chromaStatus="Chroma: select during gameplay";}
-            else if(!applyNativeChroma(chromaRequested) && !chromaFault)chromaRequested=0;
+            if(!foregroundOwned || exitRequested){chromaStatus="Chroma: select during gameplay";}
+            else applyNativeChroma(chromaRequested);
         }
         return;
     }
@@ -1299,7 +1299,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 7"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 8"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1439,16 +1439,16 @@ DEINITIALIZE_PLUGIN()
              // Keep the independent chroma selection even if the current
              // raster cannot use the selected sharpness profile.
              if(wanted && !recoveryFailed && !auxDirty && (applied || !scalerActive)){
-                 if(!applyNativeChroma(wanted) && !chromaFault)chromaRequested=0;
-             }else if(wanted)chromaRequested=0;
+                 applyNativeChroma(wanted);
+             }
              chromaPending=false;
          }
        }else if(overlayRow==2u){
-         // Native format experiment, same guarded operation as Aroma settings.
-         const unsigned next=(chromaOwned+3+direction)%3;
-         if(applyNativeChroma(next))chromaRequested=next;
-         else if(!chromaFault)chromaRequested=0;
+         // Advance the requested preset even when its hardware guard refuses it.
+         // The applied/owned state remains separate and is shown in the menu.
+         chromaRequested=(chromaRequested+3+direction)%3;
          chromaPending=false;
+         applyNativeChroma(chromaRequested);
        }
        refreshOverlay();
      }
