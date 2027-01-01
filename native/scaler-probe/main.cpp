@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.88 — Alternate DVO map intermediate-code calibration.
+// ScalerProbe v0.9.89 — Correct-colour RGB10 phase alignment A/B.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -24,6 +24,7 @@ static unsigned patternPage=4; // matched full-width chroma chart
 static unsigned rgb10Packing=0; // 0=stock, 18..29=code calibration candidates, 30=sweep
 static unsigned rgb10SelectedLayout=18; // calibration row 1: previous sharp layout 8
 static bool rgb10Raw8=false;
+static int tvGridShift=0; // source raster translation, both axes; no timing/stride writes
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
@@ -224,7 +225,10 @@ static void draw(const char* msg) {
   const unsigned w=screen==SCREEN_TV?1280:854,h=screen==SCREEN_TV?720:480;
   OSScreenClearBufferEx(screen,0x242424FFu);
   for(unsigned y=72;y<h;y++)for(unsigned x=0;x<w;x++){
-    uint32_t rgba=patternPage==6 && screen==SCREEN_TV?pairedProbeWord(x,y,w,h):chartPixel(x,y,w,h);
+    const int shift=screen==SCREEN_TV?tvGridShift:0;
+    const int sx=int(x)-shift,sy=int(y)-shift;
+    const bool inside=sx>=0 && sx<int(w) && sy>=72 && sy<int(h);
+    uint32_t rgba=!inside?chartGrey(29):patternPage==6 && screen==SCREEN_TV?pairedProbeWord(unsigned(sx),unsigned(sy),w,h):chartPixel(unsigned(sx),unsigned(sy),w,h);
     if(screen==SCREEN_TV && rgb10Packing)rgba=packRGB10(rgba,rgb10Packing==30u?18u+(y-72)*12/(h-72):rgb10Packing==17u?1u+(y-72)*16/(h-72):rgb10Packing);
     OSScreenPutPixelEx(screen,x,y,rgba);
   }
@@ -232,7 +236,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R stable | ZR selected map | Y colour sweep | L sharp | B");
+  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R stable | ZR grid -1/-1 | ZL +1/+1 | Y L phase | L sharp | B");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1653,6 +1657,7 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
     chromaTrialDvoMapOwned=false;
     rgb10Packing=0;
     rgb10Raw8=false;
+    tvGridShift=0;
     chromaTrialFault=after!=0u || !matrixOK || !digitalOK || !gapOK || !lutOK || !bypassOK || !mapOK;
     if(f){fprintf(f,"RGB10_DVO_MAP_RESTORE verified=%u raw=%08lX\n",unsigned(mapOK),(unsigned long)rd(TV_TRIAL_DVO_MAP));journal(f);}
     if(f){fprintf(f,"RGB10_BYPASS_RESTORE verified=%u raw=%08lX\n",unsigned(bypassOK),(unsigned long)rd(TV_TRIAL_LUT_SEL));journal(f);}
@@ -1808,7 +1813,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.88 DVO MAP INTERMEDIATE CODE CALIBRATION\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.89 RGB10 ALIGNMENT\n")>0 && journal(f);
     bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
     while(running) {
@@ -1839,9 +1844,7 @@ int main() {
           draw("Pattern changed - A/X to capture");
         }
         if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
-          rgb10SelectedLayout=18u+(rgb10SelectedLayout-18u+((pad.trigger&VPAD_BUTTON_RIGHT)?1u:11u))%12u;
-          char msg[80];snprintf(msg,sizeof(msg),"Selected calibration row %u (ZR apply / Y sweep)",rgb10SelectedLayout-17u);
-          draw(msg);
+          draw("R reference / ZR left-up / ZL right-down / Y L phase");
         }
         if(chromaTrialActive){
           const bool cancel=input && (pad.trigger&VPAD_BUTTON_B);
@@ -1852,28 +1855,27 @@ int main() {
           break;
         }
         if(foreground && input && (pad.trigger&(VPAD_BUTTON_Y|VPAD_BUTTON_ZL|VPAD_BUTTON_ZR|VPAD_BUTTON_L|VPAD_BUTTON_R))){
-          const bool bypass=(pad.trigger&(VPAD_BUTTON_R|VPAD_BUTTON_ZR|VPAD_BUTTON_Y))!=0;
-          const bool digital=bypass || (pad.trigger&VPAD_BUTTON_L)!=0;
-          const bool alternateMap=(pad.trigger&(VPAD_BUTTON_ZR|VPAD_BUTTON_Y))!=0;
-          const bool sweep=(pad.trigger&VPAD_BUTTON_Y)!=0;
+          const bool bypass=(pad.trigger&(VPAD_BUTTON_R|VPAD_BUTTON_ZR|VPAD_BUTTON_ZL|VPAD_BUTTON_Y))!=0;
+          const bool digital=true;
+          const bool alternateMap=false;
+          const bool lPhase=(pad.trigger&VPAD_BUTTON_Y)!=0;
+          tvGridShift=(pad.trigger&VPAD_BUTTON_ZR)?-1:(pad.trigger&VPAD_BUTTON_ZL)?1:0;
           const bool gap=false;
           const bool lut=false;
           const bool format3=false;
           rgb10Raw8=false;
-          rgb10Packing=digital?(sweep?30u:alternateMap?rgb10SelectedLayout:4u):0u;
-          if(digital)patternPage=sweep?8u:4u;
-          else if(patternPage>=7)patternPage=4;
-          const unsigned candidate=bypass?2u:digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:1u;
+          rgb10Packing=4u;
+          patternPage=4;
+          const unsigned candidate=bypass && !lPhase?2u:0u;
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
-          if(sweep)snprintf(trialMsg,sizeof(trialMsg),"ALT map: compare 12 rows / B restore");
-          else if(alternateMap)snprintf(trialMsg,sizeof(trialMsg),"ALT map calibration row %u / chroma 2",rgb10Packing-17u);
-          else snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / LUT %s / chroma %u / map stock",rgb10Packing,bypass?"BYPASS":"stock",candidate);
-          const bool unchangedFrame=prePacked && bypass;
+          snprintf(trialMsg,sizeof(trialMsg),"RGB10 %s / chroma %u / grid shift %d,%d",bypass?"BYPASS":"stock LUT",candidate,tvGridShift,tvGridShift);
+          if(f){fprintf(f,"ALIGNMENT_TRIAL phase=%u source_dx=%d source_dy=%d bypass=%u\n",candidate,tvGridShift,tvGridShift,unsigned(bypass));journal(f);}
+          const bool unchangedFrame=prePacked && bypass && tvGridShift==0;
           prePacked=false;
           if(unchangedFrame){fprintf(f,"PREPACKED_APPLY_WITHOUT_DRAW\n");journal(f);}
           else draw(trialMsg);
-          if(!(ready && startChromaTrial(f,candidate,digital,gap,lut,format3,bypass,alternateMap))){rgb10Packing=0;rgb10Raw8=false;draw("Chroma trial refused - see log");}
+          if(!(ready && startChromaTrial(f,candidate,digital,gap,lut,format3,bypass,alternateMap))){rgb10Packing=0;rgb10Raw8=false;tvGridShift=0;draw("Chroma trial refused - see log");}
           break;
         }
         const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
