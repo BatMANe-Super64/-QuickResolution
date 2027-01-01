@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.90 — Automatic DCP pixel-pair independence fingerprint.
+// ScalerProbe v0.9.91 — DCP and downstream scaler CRC comparison.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -1809,6 +1809,45 @@ static void pairCrcWrite(uintptr_t addr,uint32_t value){
     *reinterpret_cast<volatile uint32_t*>(addr)=value;
     asm volatile("eieio; sync" ::: "memory");
 }
+// Related Xenos/AVIVO register table: SCL CRC words 0x19BA, 0x19BC-0x19BF.
+// Latte compatibility and selector semantics are experimental. Only selectors
+// zero and one are probed; output timing, memory geometry and scaler enable stay unchanged.
+static constexpr uintptr_t SCL_CRC_EN=0xFC2066E8u,SCL_CRC_SEL=0xFC2066F0u,SCL_CRC_MASK=0xFC2066F4u,SCL_CRC_LAST=0xFC2066FCu;
+static bool captureDownstreamCrc(FILE* f,unsigned mode,unsigned sample){
+    const uint32_t en=rd(SCL_CRC_EN),sel=rd(SCL_CRC_SEL),mask=rd(SCL_CRC_MASK);
+    fprintf(f,"SCL_CRC_PREFLIGHT mode=%u sample=%u en=%08lX sel=%08lX mask=%08lX\n",mode,sample,(unsigned long)en,(unsigned long)sel,(unsigned long)mask);
+    if(!journal(f))return false;
+    if(en!=0u || sel>1u){fprintf(f,"SCL_CRC_SKIPPED unknown or occupied state\n");return journal(f);}
+    bool restored=true;
+    for(unsigned src=0;src<2;src++){
+        if(rd(SCL_CRC_EN)!=0u || rd(SCL_CRC_SEL)!=sel || rd(SCL_CRC_MASK)!=mask){restored=false;break;}
+        fprintf(f,"SCL_CRC_BEGIN mode=%u sample=%u source=%u\n",mode,sample,src);
+        if(!journal(f))return false;
+        pairCrcWrite(SCL_CRC_SEL,src);
+        pairCrcWrite(SCL_CRC_MASK,0xFFFFFFFFu);
+        const bool prepared=rd(SCL_CRC_SEL)==src && rd(SCL_CRC_MASK)==0xFFFFFFFFu;
+        bool enabled=false;
+        if(prepared){
+            pairCrcWrite(SCL_CRC_EN,1u);
+            enabled=rd(SCL_CRC_EN)==1u;
+        }
+        uint32_t a=0,b=0,d=0;
+        if(enabled){
+            OSSleepTicks(OSMillisecondsToTicks(100));a=rd(SCL_CRC_LAST);
+            OSSleepTicks(OSMillisecondsToTicks(34));b=rd(SCL_CRC_LAST);
+            OSSleepTicks(OSMillisecondsToTicks(34));d=rd(SCL_CRC_LAST);
+        }
+        if(rd(SCL_CRC_EN)==1u)pairCrcWrite(SCL_CRC_EN,0u);
+        if(rd(SCL_CRC_EN)==0u && rd(SCL_CRC_SEL)==src)pairCrcWrite(SCL_CRC_SEL,sel);
+        if(rd(SCL_CRC_EN)==0u && rd(SCL_CRC_MASK)==0xFFFFFFFFu)pairCrcWrite(SCL_CRC_MASK,mask);
+        restored=rd(SCL_CRC_EN)==0u && rd(SCL_CRC_SEL)==sel && rd(SCL_CRC_MASK)==mask;
+        fprintf(f,"SCL_CRC_RESULT mode=%u sample=%u source=%u accepted=%u a=%08lX b=%08lX c=%08lX stable=%u restored=%u\n",mode,sample,src,unsigned(enabled),(unsigned long)a,(unsigned long)b,(unsigned long)d,unsigned(enabled && a==b && b==d),unsigned(restored));
+        if(!journal(f))return false;
+        if(!restored)break;
+    }
+    if(!restored)chromaTrialFault=true;
+    return restored;
+}
 static bool capturePairCrc(FILE* f,unsigned mode,unsigned sample){
     if(rd(PAIR_CRC_CONTROL)!=0u){fprintf(f,"PAIR_CRC_REFUSED busy control=%08lX\n",(unsigned long)rd(PAIR_CRC_CONTROL));journal(f);return false;}
     const uint32_t saved=rd(PAIR_CRC_MASK);
@@ -1854,7 +1893,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.90 DCP PAIR INDEPENDENCE\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.91 DCP SCL CRC COMPARISON\n")>0 && journal(f);
     bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
     unsigned crcStep=0;bool crcRun=false;
@@ -1870,6 +1909,7 @@ int main() {
           draw("Automatic pair fingerprint - B cancel");
           bool ok=startChromaTrial(f,mode,true,false,false,false,true,false);
           if(ok)ok=capturePairCrc(f,mode,sample);
+          if(ok)ok=captureDownstreamCrc(f,mode,sample);
           const bool crcFault=chromaTrialFault;
           const bool restored=stopChromaTrial(f,"CRC_step",true);
           if(crcFault)chromaTrialFault=true;
@@ -1882,7 +1922,7 @@ int main() {
           break;
         }
         if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&VPAD_BUTTON_Y)){
-          if(ready && !chromaTrialFault){crcRun=true;crcStep=0;fprintf(f,"PAIR_CRC_START samples=base,even_RB,odd_RB,base_repeat modes=0,2\n");journal(f);}
+          if(ready && !chromaTrialFault){crcRun=true;crcStep=0;fprintf(f,"PAIR_CRC_START samples=base,even_RB,odd_RB,base_repeat modes=0,2 checkpoints=DCP,SCL\n");journal(f);}
           else draw("Pair CRC refused - see log");
           break;
         }
