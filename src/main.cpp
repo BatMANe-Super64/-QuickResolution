@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp1");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp2");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1074,7 +1074,8 @@ static void saveProfiles(){
 static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
-static NotificationModuleHandle overlayHandles[2]{};
+static constexpr unsigned overlayRows=4;
+static NotificationModuleHandle overlayHandles[overlayRows]{};
 static int overlayRequest=0;
 static bool overlayChordHeld=false;
 static bool compactOverlay(){
@@ -1082,6 +1083,17 @@ static bool compactOverlay(){
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
 }
 static void overlayText(unsigned row,char* out,size_t n){
+    if(row==2u){
+        const char* name=chromaOwned==2u?"Precision + Band Bypass":chromaOwned==1u?"Precision":"Stock";
+        if(chromaFault || (!chromaOwned && std::strcmp(chromaStatus,"Chroma: Stock")!=0))name=chromaStatus;
+        std::snprintf(out,n,"%c Chroma: %.78s",overlayRow==row?'>':' ',name);
+        return;
+    }
+    if(row==3u){
+        const char* name=rgbArmed?(rgbRequested==2u?"Full RGB armed - launch title":"Stock armed - launch title"):rgbStatus;
+        std::snprintf(out,n,"%c HDMI: %.78s",overlayRow==row?'>':' ',name);
+        return;
+    }
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
@@ -1090,7 +1102,7 @@ static void overlayText(unsigned row,char* out,size_t n){
 static void closeOverlay(){
     overlayOpen=false; overlayRequest=0;
     float delay=0;
-    for(int i=1;i>=0;--i) if(overlayHandles[i]){
+    for(int i=int(overlayRows)-1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
         overlayHandles[i]=0; delay+=0.04f;
     }
@@ -1100,7 +1112,7 @@ static void refreshOverlay(){
     if(compactOverlay()){
         overlayText(overlayRow,line,sizeof(line));
         if(overlayHandles[0]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[0],line);
-    }else for(unsigned i=0;i<2;i++){
+    }else for(unsigned i=0;i<overlayRows;i++){
         overlayText(i,line,sizeof(line));
         if(overlayHandles[i]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[i],line);
     }
@@ -1110,7 +1122,7 @@ static void toggleOverlay(){
     if(overlayOpen){closeOverlay();return;}
     overlayRow=0;overlayHeld=0;
     char line[128]{};
-    for(int i=compactOverlay()?0:1;i>=0;--i){
+    for(int i=compactOverlay()?0:int(overlayRows)-1;i>=0;--i){
         overlayText(i,line,sizeof(line));
         if(NotificationModule_AddDynamicNotification(line,&overlayHandles[i])!=NOTIFICATION_MODULE_RESULT_SUCCESS){closeOverlay();return;}
     }
@@ -1265,7 +1277,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 1"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 2"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1382,9 +1394,27 @@ DEINITIALIZE_PLUGIN()
          const unsigned nextIndex=(index+38+direction)%38;
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
-       }else{
+       }else if(overlayRow==1u){
          unsigned next=stepFilter(desiredFilter,direction);
          if(!chromaFault && (!chromaOwned || restoreNativeChroma()) && applyScaler(next)){desiredFilter=pendingFilter=next;chromaRequested=0;chromaPending=false;}
+       }else if(overlayRow==2u){
+         // Native format experiment, same guarded operation as Aroma settings.
+         const unsigned next=(chromaOwned+3+direction)%3;
+         if(applyNativeChroma(next))chromaRequested=next;
+         else if(!chromaFault)chromaRequested=0;
+         chromaPending=false;
+       }else if(overlayRow==3u){
+         // Only stage the existing RGB activation flow. No live TVE patch.
+         if(!nativeHD(gCurrentResolution))rgbStatus="HDMI range: requires active HD output";
+         else{
+           rgbRequested=rgbRequested==2u?0u:2u;
+           rgbArmed=rgbRequested!=rgbSaved;
+           if(rgbArmed && rgbRequested && !rgbTrace("QUICK MENU ARMED",gCurrentResolution,0,true)){
+             rgbArmed=false;rgbRequested=rgbSaved;rgbStatus="HDMI range: trace unavailable";
+           }else if(rgbArmed)rgbStatus="HDMI range: armed - launch another Wii U title";
+           else if(rgbSaved==0u)rgbStatus="HDMI range: Stock";
+           else if(rgbOwned)rgbStatus="HDMI range: both instruction patches verified";
+         }
        }
        refreshOverlay();
      }
@@ -1429,7 +1459,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
         if(wasOpen||overlayOpen){
             if(overlayOpen){
                 if(pressed&VPAD_BUTTON_B)closeOverlay();
-                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
+                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow=(overlayRow+overlayRows+((pressed&VPAD_BUTTON_UP)?-1:1))%overlayRows;overlayRequest=0;refreshOverlay();}
                 else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
                 else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
             }
