@@ -985,7 +985,7 @@ static void refreshChromaPort(){
 static OSTime chromaResumeDeadline=0;
 // Only fields actually modified by this plugin require recovery.
 static bool chromaModeDirty=false,chromaBandDirty=false;
-static uint32_t chromaSavedMode=0,chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0;
+static uint32_t chromaSavedMode=0,chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0,chromaOwnedLayout=0;
 static const char* chromaStatus="Chroma: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair chromaOptions[]={
  {0,"Stock"},{1,"Chroma Precision (no subsampling)"},{2,"Chroma Precision + Band Bypass"}
@@ -1001,7 +1001,9 @@ static bool chromaFrameBoundary(){
  return false;
 }
 static bool chromaPipeline(){
- return rd(0xFC206100u)==1u && rd(0xFC206104u)==0x00100002u &&
+ const uint32_t layout=rd(0xFC206104u);
+ // Both digital layouts observed on hardware; retain all other path checks.
+ return rd(0xFC206100u)==1u && (layout==0x00100002u || layout==0x00400002u) &&
         rd(0xFC207080u)==1u && rd(0xFC207098u)==0xDu;
 }
 static bool chromaGeometry(AVMTvResolution res){
@@ -1025,7 +1027,7 @@ static bool chromaGeometry(AVMTvResolution res){
  return rd(TAP)==0x303u && rd(HP0)==0x2D400u && rd(HP1)==0x2D400u && rd(VP0)==0x2D400u;
 }
 static bool chromaOwnedGeometry(){
- return chromaPipeline() && rd(EN)==chromaOwnedEN && rd(0xFC206584u)==chromaOwnedViewport &&
+ return chromaPipeline() && rd(0xFC206104u)==chromaOwnedLayout && rd(EN)==chromaOwnedEN && rd(0xFC206584u)==chromaOwnedViewport &&
         rd(H)==chromaOwnedH && rd(TAP)==chromaOwnedTap;
 }
 static bool restoreNativeChroma(){
@@ -1082,7 +1084,7 @@ static bool applyNativeChroma(unsigned mode){
  else if(chromaGeometry(AVM_TV_RESOLUTION_720P))res=AVM_TV_RESOLUTION_720P;
  else{chromaStatus="Chroma: live raster mismatch";return false;}
  if(rd(chromaReg)>3u){chromaStatus="Chroma: unknown register mode";return false;}
- const uint32_t savedBand=rd(chromaBandReg),savedMode=rd(chromaReg);
+ const uint32_t savedBand=rd(chromaBandReg),savedMode=rd(chromaReg),savedLayout=rd(0xFC206104u);
  const uint32_t targetBand=mode==2u?savedBand|chromaBandBit:savedBand;
  const bool needsWrite=savedMode!=chromaNoSubsampling || targetBand!=savedBand;
  // This register is shared with the vertical scaler. Do not force its
@@ -1090,11 +1092,11 @@ static bool applyNativeChroma(unsigned mode){
  if(rd(EN)==0u && targetBand!=savedBand){
   chromaStatus="Chroma: band bypass unavailable on native raster";return false;
  }
- if(savedMode>3u || (needsWrite && !chromaFrameBoundary()) || !chromaGeometry(res) || rd(chromaReg)!=savedMode || rd(chromaBandReg)!=savedBand){
+ if(savedMode>3u || (needsWrite && !chromaFrameBoundary()) || !chromaGeometry(res) || rd(0xFC206104u)!=savedLayout || rd(chromaReg)!=savedMode || rd(chromaBandReg)!=savedBand){
   chromaStatus="Chroma: frame/stock guard refused";return false;
  }
  chromaOwnedEN=rd(EN);chromaOwnedViewport=rd(0xFC206584u);chromaOwnedH=rd(H);chromaOwnedTap=rd(TAP);
- chromaSavedMode=savedMode;chromaSavedBand=savedBand;
+ chromaSavedMode=savedMode;chromaSavedBand=savedBand;chromaOwnedLayout=savedLayout;
  chromaTargetBand=targetBand;
  chromaOwned=mode;
  chromaModeDirty=savedMode!=chromaNoSubsampling;
