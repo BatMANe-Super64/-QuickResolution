@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.81 — RGB10 native geometry / stock LUT matched 8-bit codes.
+// ScalerProbe v0.9.82 — 8-bit ARGB2101010 graphics-format path.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -200,7 +200,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R RGB10 8-bit codes | L sharp control | Y LUT10 | B restore");
+  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R format3 | L sharp control | Y LUT10 | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1490,14 +1490,18 @@ static bool restoreTrialGap(){
 // Preserve depth, tiling, address and pitch. Native behavior remains unverified.
 static constexpr uintptr_t TV_TRIAL_GRPH=0xFC206104u;
 static constexpr uint32_t TV_GRPH_STOCK=0x00100002u, TV_GRPH_RGB10=TV_GRPH_STOCK|0x100u;
+// M56 32bpp format 3 is described as 8-bit ARGB2101010.
+// Test native interpretation with stock LUT and unchanged 32-bit geometry.
+static constexpr uint32_t TV_GRPH_RGB10_8=TV_GRPH_STOCK|0x300u;
+static uint32_t chromaTrialOwnedGraphics=TV_GRPH_STOCK;
 static void writeTrialGraphics(uint32_t value){
-    if(value!=TV_GRPH_STOCK && value!=TV_GRPH_RGB10)return;
+    if(value!=TV_GRPH_STOCK && value!=TV_GRPH_RGB10 && value!=TV_GRPH_RGB10_8)return;
     *reinterpret_cast<volatile uint32_t*>(TV_TRIAL_GRPH)=value;
     asm volatile("eieio; sync" ::: "memory");
 }
 static bool restoreTrialGraphics(){
     const uint32_t before=rd(TV_TRIAL_GRPH);
-    if(before==TV_GRPH_RGB10)writeTrialGraphics(TV_GRPH_STOCK);
+    if(before==chromaTrialOwnedGraphics && before!=TV_GRPH_STOCK)writeTrialGraphics(TV_GRPH_STOCK);
     return rd(TV_TRIAL_GRPH)==TV_GRPH_STOCK;
 }
 // Existing QuickResolution TV matrix path uses 0x6380 + 12 coefficient words
@@ -1577,6 +1581,7 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
     chromaTrialOwnedMode=0;
     chromaTrialMatrixOwned=false;
     chromaTrialDigitalOwned=false;
+    chromaTrialOwnedGraphics=TV_GRPH_STOCK;
     chromaTrialGapOwned=false;
     chromaTrialLutOwned=false;
     rgb10Packing=0;
@@ -1590,9 +1595,10 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
         reason,(unsigned long)before,(unsigned long)after,unsigned(!chromaTrialFault),unsigned(synced),(unsigned long)pos);journal(f);}
     return !chromaTrialFault;
 }
-static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool gap=false,bool lut=false) {
+static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool gap=false,bool lut=false,bool format3=false) {
     const bool identity=false; // prior experiment retained but not selected
-    if(!f || chromaTrialActive || chromaTrialFault || candidate>3u || (!digital && candidate==0u) || gap || (digital && !rgb10Packing) || (lut && (!digital || candidate!=0u)))return false;
+    if(!f || chromaTrialActive || chromaTrialFault || candidate>3u || (!digital && candidate==0u) || gap || (digital && !rgb10Packing) || (lut && (!digital || candidate!=0u)) || (format3 && (!digital || lut || candidate!=0u)))return false;
+    const uint32_t targetGraphics=format3?TV_GRPH_RGB10_8:TV_GRPH_RGB10;
     AVMTvResolution mode{};
     AVMTvAspectRatio aspect{};
     TVEPort port{};
@@ -1613,7 +1619,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
        (digital && (rd(TV_TRIAL_GRPH)!=TV_GRPH_STOCK || rd(0xFC206100u)!=1u))) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
-    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_GRAPHICS baseline=0 candidate=%u rgb10=%u packing=%u raw8=%u lut10=%u timeout_ms=10000\n",unsigned(candidate),unsigned(digital),rgb10Packing,unsigned(rgb10Raw8),unsigned(lut))<0 || !journal(f))return false;
+    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_GRAPHICS baseline=0 candidate=%u rgb10=%u packing=%u format3=%u lut10=%u timeout_ms=10000\n",unsigned(candidate),unsigned(digital),rgb10Packing,unsigned(format3),unsigned(lut))<0 || !journal(f))return false;
     if(patternPage==4){
         for(unsigned row=0;row<4;row++)for(unsigned col=0;col<3;col++){
             constexpr unsigned w=1280,hh=720-72;
@@ -1663,6 +1669,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     chromaTrialOwnedMode=candidate;
     chromaTrialMatrixOwned=identity;
     chromaTrialDigitalOwned=digital;
+    chromaTrialOwnedGraphics=digital?targetGraphics:TV_GRPH_STOCK;
     chromaTrialGapOwned=gap;
     chromaTrialLutOwned=lut;
     chromaTrialActive=true;
@@ -1672,14 +1679,14 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
         writeTrialGap(DCP_GAP_DIGITAL);
         if(rd(DCP_TRIAL_GAP)!=DCP_GAP_DIGITAL){stopChromaTrial(f,"gap_write_failed",true);return false;}
     }
-    if(digital)writeTrialGraphics(TV_GRPH_RGB10);
+    if(digital)writeTrialGraphics(targetGraphics);
     if(lut)writeTrialLut(TV_LUT10);
     if(candidate)writeTvChromaTrial(candidate);
     const uint32_t observed=rd(TV_CHROMA);
     fprintf(f,"CHROMA_TRIAL_READBACK %08lX boundary_pos=%08lX\n",(unsigned long)observed,(unsigned long)pos);
     const bool identityOK=!identity || trialMatrixMatches(true);
     fprintf(f,"CHROMA_MATRIX_READBACK enabled=%u verified=%u\n",unsigned(identity),unsigned(identityOK));
-    const bool graphicsOK=!digital || rd(TV_TRIAL_GRPH)==TV_GRPH_RGB10;
+    const bool graphicsOK=!digital || rd(TV_TRIAL_GRPH)==targetGraphics;
     fprintf(f,"CHROMA_GRAPHICS_READBACK rgb10=%u raw=%08lX verified=%u\n",unsigned(digital),(unsigned long)rd(TV_TRIAL_GRPH),unsigned(graphicsOK));
     const bool gapOK=!gap || rd(DCP_TRIAL_GAP)==DCP_GAP_DIGITAL;
     fprintf(f,"CHROMA_GAP_READBACK requested=%u raw=%08lX verified=%u\n",unsigned(gap),(unsigned long)rd(DCP_TRIAL_GAP),unsigned(gapOK));
@@ -1688,7 +1695,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     if(!journal(f) || observed!=candidate || !identityOK || !graphicsOK || !gapOK || !lutOK){stopChromaTrial(f,"write_or_log_failed");return false;}
     OSSleepTicks(OSMillisecondsToTicks(50));
     if(!snapshotChromaTrial(f,"ACTIVE_STATIC") || rd(TV_CHROMA)!=candidate || (identity && !trialMatrixMatches(true)) ||
-       (digital && rd(TV_TRIAL_GRPH)!=TV_GRPH_RGB10) || (gap && rd(DCP_TRIAL_GAP)!=DCP_GAP_DIGITAL) || (digital && rd(TV_TRIAL_LUT)!=(lut?TV_LUT10:TV_LUT8))){
+       (digital && rd(TV_TRIAL_GRPH)!=targetGraphics) || (gap && rd(DCP_TRIAL_GAP)!=DCP_GAP_DIGITAL) || (digital && rd(TV_TRIAL_LUT)!=(lut?TV_LUT10:TV_LUT8))){
         stopChromaTrial(f,"active_readback_failed",true);return false;
     }
     return true;
@@ -1710,7 +1717,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.81 RGB10 STOCK LUT MATCHED CODES\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.82 RGB10 FORMAT3\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1724,7 +1731,7 @@ int main() {
         }
         if(foreground && !chromaTrialActive && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
           rgb10SelectedLayout=(rgb10SelectedLayout+((pad.trigger&VPAD_BUTTON_RIGHT)?0u:6u))%8u+1u;
-          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R raw8 / L sharp control)",rgb10SelectedLayout);
+          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R format3 / L sharp control)",rgb10SelectedLayout);
           draw(msg);
         }
         if(chromaTrialActive){
@@ -1739,16 +1746,17 @@ int main() {
           const bool digital=(pad.trigger&(VPAD_BUTTON_L|VPAD_BUTTON_R|VPAD_BUTTON_Y))!=0;
           const bool gap=false;
           const bool lut=digital && (pad.trigger&VPAD_BUTTON_Y)!=0;
-          rgb10Raw8=digital && !lut && (pad.trigger&VPAD_BUTTON_R)!=0;
+          const bool format3=digital && !lut && (pad.trigger&VPAD_BUTTON_R)!=0;
+          rgb10Raw8=false;
           rgb10Packing=digital?rgb10SelectedLayout:0u;
           if(digital)patternPage=4;
           else if(patternPage==7)patternPage=4;
           const unsigned candidate=digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:(pad.trigger&VPAD_BUTTON_ZR)?3u:1u;
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
-          snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / codes %s / LUT %s",rgb10Packing,rgb10Raw8?"8-bit":"10-bit",lut?"10-bit":"stock");
+          snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / format %u / LUT %s",rgb10Packing,format3?3u:(digital?1u:0u),lut?"10-bit":"stock");
           draw(trialMsg);
-          if(!(ready && startChromaTrial(f,candidate,digital,gap,lut))){rgb10Packing=0;rgb10Raw8=false;draw("Chroma trial refused - see log");}
+          if(!(ready && startChromaTrial(f,candidate,digital,gap,lut,format3))){rgb10Packing=0;rgb10Raw8=false;draw("Chroma trial refused - see log");}
           break;
         }
         const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
