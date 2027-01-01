@@ -23,6 +23,13 @@ jobs:
       - name: Build toolchain image
         run: docker build --pull -t quickresolution-builder .
 
+      - name: Stamp exact build version
+        run: |
+          version="v2.2-build-${GITHUB_RUN_NUMBER}"
+          sed -i -E "s/WUPS_PLUGIN_VERSION\(\"[^\"]*\"\)/WUPS_PLUGIN_VERSION(\"$version\")/; s/\.name = \"Quick Resolution [^\"]*\"/.name = \"Quick Resolution $version\"/" src/main.cpp
+          grep -F "WUPS_PLUGIN_VERSION(\"$version\")" src/main.cpp
+          grep -F ".name = \"Quick Resolution $version\"" src/main.cpp
+
       - name: Compile plugin
         run: |
           docker run --rm -v "$PWD:/project" quickresolution-builder sh -lc '
@@ -30,17 +37,13 @@ jobs:
             make
             test -s QuickResolution.wps
           '
+          mv QuickResolution.wps "QuickResolution-v2.2-build-${GITHUB_RUN_NUMBER}.wps"
 
       - name: Upload WPS artifact
         id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: QuickResolution-Plugin-${{ (github.ref_name == 'experiment/repaint-rc2' || github.ref_name == 'experiment/combined-sharpness' || github.ref_name == 'experiment/hardware-scaler' || github.ref_name == 'experiment/v-ultra-colour') && 'experimental' || 'standard' }}
-          path: QuickResolution.wps
+          name: QuickResolution-v2.2-build-${{ github.run_number }}
+          path: QuickResolution-v2.2-build-${{ github.run_number }}.wps
           if-no-files-found: error
           compression-level: 0
-      - name: Provide verified experimental build if artifact upload fails
-        if: failure() && steps.upload.outcome == 'failure' && github.ref_name == 'experiment/combined-sharpness'
-        run: |
-          sha256sum QuickResolution.wps
-          gzip -cn QuickResolution.wps | base64 -w 2048 | sed 's/^/QREXP1 /'
