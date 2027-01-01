@@ -976,6 +976,8 @@ static constexpr uintptr_t chromaReg=0xFC20613Cu,chromaBandReg=0xFC2065C0u;
 static constexpr uint32_t chromaBandBit=0x01000000u,chromaNoSubsampling=0u;
 static unsigned chromaRequested=0,chromaOwned=0;
 static bool chromaFault=false,chromaPending=false;
+static bool chromaResumePending=false;
+static OSTime chromaResumeDeadline=0;
 // Only fields actually modified by this plugin require recovery.
 static bool chromaModeDirty=false,chromaBandDirty=false;
 static uint32_t chromaSavedMode=0,chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0;
@@ -1061,8 +1063,9 @@ static bool applyNativeChroma(unsigned mode){
  if(mode>2u || !foregroundOwned || exitRequested){chromaStatus="Chroma: foreground unavailable";return false;}
  if(recoveryFailed){chromaStatus="Chroma: scaler recovery locked";return false;}
  TVEPort port{};
- if(!AVMGetCurrentPort(&port)){chromaStatus="Chroma: HDMI port query failed";return false;}
- if(port!=TVE_PORT_HDMI){chromaStatus="Chroma: HDMI required";return false;}
+ // The shared register layout is independently checked below. An unavailable
+ // AVM query in a game thread is not a reason to reject an otherwise valid raster.
+ if(AVMGetCurrentPort(&port) && port!=TVE_PORT_HDMI){chromaStatus="Chroma: HDMI required";return false;}
  AVMTvResolution res{};
  if(chromaGeometry(AVM_TV_RESOLUTION_1080P))res=AVM_TV_RESOLUTION_1080P;
  else if(chromaGeometry(AVM_TV_RESOLUTION_720P))res=AVM_TV_RESOLUTION_720P;
@@ -1097,7 +1100,7 @@ static bool applyNativeChroma(unsigned mode){
 // Both menu entry points use the same guarded, one-shot application.
 static void applyPendingChroma(){
  if(!chromaPending)return;
- chromaPending=false;
+ chromaPending=false;chromaResumePending=false;
  if(!foregroundOwned || exitRequested){chromaStatus="Chroma: select during gameplay";return;}
  applyNativeChroma(chromaRequested);
 }
@@ -1356,7 +1359,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         updateRGBOutputStatus();
         root.add(WUPSConfigItemStub::Create(rgbStatus));
         root.add(WUPSConfigItemStub::Create(chromaStatus));
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma / 4:4:4 research (720p / 1080p)",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI Range (Apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
@@ -1411,7 +1414,7 @@ void ConfigMenuClosedCallback()
         return;
     }
     colourQueued=false; colourPending=false;
-    chromaPending=chromaRequested!=0;
+    chromaPending=chromaRequested!=0;chromaResumePending=false;
     if(filterPending) desiredFilter=pendingFilter;
     filterPending=false;
     // Resolution switching does not require scaler foreground ownership
@@ -1487,7 +1490,7 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
-    chromaPending=chromaRequested!=0;
+    chromaPending=chromaRequested!=0;chromaResumePending=false;
     if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
     if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
     else if(!chromaFault)chromaStatus="Chroma: Stock";
@@ -1544,7 +1547,11 @@ ON_ACQUIRED_FOREGROUND()
         colourQueued=false; applyColour(pendingColour);
     }
     if(!gApplyOnMenuClose && !exitRequested && !chromaOwned && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
-    if(!gApplyOnMenuClose && !exitRequested && chromaPending) applyPendingChroma();
+    if(!gApplyOnMenuClose && !exitRequested && chromaPending){
+        // Wait for the incoming game's actual raster before applying once.
+        chromaResumePending=true;
+        chromaResumeDeadline=OSGetTime()+OSMillisecondsToTicks(1000);
+    }
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
@@ -1557,7 +1564,7 @@ ON_APPLICATION_REQUESTS_EXIT()
     exitRequested=true;
     filterPending=false;
     if(chromaOwned && foregroundOwned)restoreNativeChroma();
-    chromaPending=chromaRequested!=0;
+    chromaPending=chromaRequested!=0;chromaResumePending=false;
     if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
     if(rgbOwned){
         if(restoreNativeRGB())rgbStatus=rgbSaved==2u?"HDMI range: Full RGB saved - next title":"HDMI range: Stock";
@@ -1574,7 +1581,7 @@ ON_RELEASE_FOREGROUND()
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
     if(chromaOwned && foregroundOwned)restoreNativeChroma();
-    chromaPending=chromaRequested!=0;
+    chromaPending=chromaRequested!=0;chromaResumePending=false;
     if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
@@ -1592,7 +1599,7 @@ ON_APPLICATION_ENDS()
     if(scalerActive) recoveryFailed=true;
     if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
     if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
-    chromaPending=chromaRequested!=0;
+    chromaPending=chromaRequested!=0;chromaResumePending=false;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
 }
 DEINITIALIZE_PLUGIN()
@@ -1651,6 +1658,16 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
     const int32_t result=real_VPADRead(chan,buffers,count,error);
     std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
     if(!lock.owns_lock()||colourMenuOpen||result<=0||!buffers)return result;
+    // Run automatic Chroma restore in the same context as live menu selection,
+    // once the game has established its display. No repeated hardware writes.
+    if(chromaResumePending && chromaPending && !incomingDisplayPending &&
+       !exitRequested && !gApplyOnMenuClose && foregroundOwned &&
+       ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown() &&
+       (chromaGeometry(AVM_TV_RESOLUTION_1080P) || chromaGeometry(AVM_TV_RESOLUTION_720P) ||
+        OSGetTime()>=chromaResumeDeadline)){
+        applyPendingChroma();
+        if(overlayOpen)refreshOverlay();
+    }
     const bool wasOpen=overlayOpen;
     constexpr uint32_t mask=VPAD_BUTTON_UP|VPAD_BUTTON_DOWN|VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT|VPAD_BUTTON_B;
     for(int32_t i=0;i<result;i++){
@@ -1681,6 +1698,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
             chromaRequested=(chromaRequested+3u+direction)%3u;
             chromaPending=true;
             applyPendingChroma();
+            saveProfiles();
         }else chromaStatus="Chroma: foreground unavailable";
         refreshOverlay();
     }
