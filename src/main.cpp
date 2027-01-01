@@ -1222,12 +1222,7 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
-    // Full RGB is HD-only. Do not send an owned HD patch through an SD switch.
-    if(!nativeHD(gPendingResolution) && (rgbRequested==2u || rgbOwned)){
-        gApplyOnMenuClose=false;gRelaunchTitleId=0;
-        rgbStatus="HDMI range: apply Stock at HD before switching to SD";
-        return;
-    }
+    // HD-only RGB is suspended automatically by the resolution-change path.
     if(gPendingResolution==gCurrentResolution)return; // No relaunch, no scaler teardown.
     if(chromaFault || (chromaOwned && (!foregroundOwned || !restoreNativeChroma())) || exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
@@ -1452,10 +1447,14 @@ void ConfigMenuClosedCallback()
 
     // Actual resolution change retains the existing AVM + relaunch path.
     // The saved RGB preference survives the outgoing title's rollback.
-    if(!nativeHD(gPendingResolution) && (rgbRequested==2u || rgbOwned)){
-        rgbStatus="HDMI range: apply Stock at HD before switching to SD";
-        exitRequested=false;
-        return;
+    // Roll back the owned HD instructions before switching to SD, without
+    // discarding the user's saved Full RGB preference for the next HD title.
+    if(!nativeHD(gPendingResolution) && rgbOwned){
+        if(!restoreNativeRGB()){
+            exitRequested=false;
+            return;
+        }
+        rgbStatus="HDMI range: restored for SD";
     }
     if(!SetResolution(static_cast<uint32_t>(gPendingResolution))){
         exitRequested=false;
