@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.70 — Frame-boundary chroma trial and static scanout.
+// ScalerProbe v0.9.71 — Independent chroma sampling phase trials.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -75,7 +75,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,"MINUS page | X capture | Y 10s chroma trial | B restore");
+  OSScreenPutFontEx(screen,1,2,"MINUS page | X log | Y mode1 | ZL mode2 | ZR mode3 | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1322,11 +1322,12 @@ static bool dualCapture(FILE* f,const char* stage,bool extended,unsigned seq) {
 }
 // Controlled fingerprint of the M56 colour subsample field, 0x613C.
 // The existing log shows zero readback on both native pipes. Test only TV,
-// only stock 720p geometry, and only 0 -> 1 (two-tap average candidate).
+// only stock 720p geometry, and one candidate field value (1/2/3) at a time.
 // Native Latte field semantics are not assumed verified until visual A/B.
 static constexpr uintptr_t TV_CHROMA=0xFC20613Cu;
 static bool chromaTrialActive=false,chromaTrialFault=false;
 static OSTime chromaTrialDeadline=0;
+static uint32_t chromaTrialOwnedMode=0;
 // OpenDMCUFirm D1CRTC_STATUS_POSITION index 0x1828, low 13 bits
 // vertical count. Its native DVO enable routine synchronizes at count 2.
 // Wait for a witnessed counter wrap, never assume a constant zero is vblank.
@@ -1357,7 +1358,7 @@ static bool snapshotChromaTrial(FILE* f,const char* stage) {
         (unsigned long)tvScl,(unsigned long)drcScl,(unsigned long)tvMatrix,(unsigned long)drcMatrix)>0 && journal(f);
 }
 static void writeTvChromaTrial(uint32_t value) {
-    if(value>1u)return;
+    if(value>3u)return;
     *reinterpret_cast<volatile uint32_t*>(TV_CHROMA)=value;
     asm volatile("eieio; sync" ::: "memory");
 }
@@ -1367,20 +1368,21 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
     // Do not clobber an unexpected value owned by another display client.
     uint32_t pos=0;
     bool synced=false;
-    if(before==1u){
+    if(chromaTrialOwnedMode && before==chromaTrialOwnedMode){
         if(frameSync)synced=waitTvFrameBoundary(pos);
         // Restore even if boundary polling fails; never leave trial active.
-        if(rd(TV_CHROMA)==1u)writeTvChromaTrial(0u);
+        if(rd(TV_CHROMA)==chromaTrialOwnedMode)writeTvChromaTrial(0u);
     }
     const uint32_t after=rd(TV_CHROMA);
     chromaTrialActive=false;
+    chromaTrialOwnedMode=0;
     chromaTrialFault=after!=0u;
     if(f){fprintf(f,"CHROMA_TRIAL_RESTORE reason=%s before=%08lX after=%08lX verified=%u synced=%u pos=%08lX\n",
         reason,(unsigned long)before,(unsigned long)after,unsigned(!chromaTrialFault),unsigned(synced),(unsigned long)pos);journal(f);}
     return !chromaTrialFault;
 }
-static bool startChromaTrial(FILE* f) {
-    if(!f || chromaTrialActive || chromaTrialFault)return false;
+static bool startChromaTrial(FILE* f,uint32_t candidate) {
+    if(!f || chromaTrialActive || chromaTrialFault || candidate<1u || candidate>3u)return false;
     AVMTvResolution mode{};
     AVMTvAspectRatio aspect{};
     TVEPort port{};
@@ -1394,7 +1396,7 @@ static bool startChromaTrial(FILE* f) {
        (patternPage!=1 && patternPage!=3)) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
-    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_ONLY baseline=0 candidate=1 timeout_ms=10000\n")<0 || !journal(f))return false;
+    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_ONLY baseline=0 candidate=%u timeout_ms=10000\n",unsigned(candidate))<0 || !journal(f))return false;
     if(!snapshotChromaTrial(f,"BEFORE"))return false;
     uint32_t pos=0;
     if(!waitTvFrameBoundary(pos)){
@@ -1402,14 +1404,15 @@ static bool startChromaTrial(FILE* f) {
     }
     // No draw or storage operation between the boundary observation and write.
     if(rd(TV_CHROMA)!=0u)return false;
+    chromaTrialOwnedMode=candidate;
     chromaTrialActive=true;
     chromaTrialDeadline=OSGetTime()+OSMillisecondsToTicks(10000);
-    writeTvChromaTrial(1u);
+    writeTvChromaTrial(candidate);
     const uint32_t observed=rd(TV_CHROMA);
     fprintf(f,"CHROMA_TRIAL_READBACK %08lX boundary_pos=%08lX\n",(unsigned long)observed,(unsigned long)pos);
-    if(!journal(f) || observed!=1u){stopChromaTrial(f,"write_or_log_failed");return false;}
+    if(!journal(f) || observed!=candidate){stopChromaTrial(f,"write_or_log_failed");return false;}
     OSSleepTicks(OSMillisecondsToTicks(50));
-    if(!snapshotChromaTrial(f,"ACTIVE_STATIC") || rd(TV_CHROMA)!=1u){
+    if(!snapshotChromaTrial(f,"ACTIVE_STATIC") || rd(TV_CHROMA)!=candidate){
         stopChromaTrial(f,"active_readback_failed",true);return false;
     }
     return true;
@@ -1431,7 +1434,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.70 FRAME-BOUNDARY CHROMA TRIAL\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.71 CHROMA PHASE TRIALS\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1451,11 +1454,13 @@ int main() {
           }
           break;
         }
-        if(foreground && input && (pad.trigger&VPAD_BUTTON_Y)){
-          // Keep the already-rendered pattern and both scanout buffers static
-          // throughout the trial; no OSScreenClear/PutPixel/Flip while active.
-          draw("Static chroma trial - B restore / 10s");
-          if(!(ready && startChromaTrial(f)))draw("Chroma trial refused - see log");
+        if(foreground && input && (pad.trigger&(VPAD_BUTTON_Y|VPAD_BUTTON_ZL|VPAD_BUTTON_ZR))){
+          const unsigned candidate=(pad.trigger&VPAD_BUTTON_ZL)?2u:(pad.trigger&VPAD_BUTTON_ZR)?3u:1u;
+          // Keep both scanout buffers static throughout the trial.
+          char trialMsg[80];
+          snprintf(trialMsg,sizeof(trialMsg),"Chroma mode %u - B restore / 10s",candidate);
+          draw(trialMsg);
+          if(!(ready && startChromaTrial(f,candidate)))draw("Chroma trial refused - see log");
           break;
         }
         const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
