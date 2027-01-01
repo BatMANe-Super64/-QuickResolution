@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp11");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp12");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1139,7 +1139,19 @@ static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
 static constexpr unsigned overlayRows=3;
 static NotificationModuleHandle overlayHandles[overlayRows]{};
-static int overlayRequest=0;
+// Preserve the row and direction at input time. Process on the established
+// GX2 frame path; changing rows or closing the overlay must not lose a press.
+struct OverlayChange { unsigned row; int direction; };
+static constexpr unsigned overlayQueueSize=16;
+static OverlayChange overlayQueue[overlayQueueSize]{};
+static unsigned overlayRead=0,overlayWrite=0;
+static bool overlayColourRefused=false;
+static void queueOverlayChange(int direction){
+    const unsigned next=(overlayWrite+1)%overlayQueueSize;
+    if(next==overlayRead)return;
+    overlayQueue[overlayWrite]={overlayRow,direction};
+    overlayWrite=next;
+}
 static bool overlayChordHeld=false;
 static bool compactOverlay(){
     const auto id=OSGetTitleID();
@@ -1156,10 +1168,11 @@ static void overlayText(unsigned row,char* out,size_t n){
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s%s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name,
-                  row==1u && (desiredFilter!=appliedFilter || recoveryFailed || chromaFault)?" (not applied)":"");
+                  row==0u && overlayColourRefused?" (change refused)":row==1u && (desiredFilter!=appliedFilter || recoveryFailed || chromaFault)?" (not applied)":"");
 }
-static void closeOverlay(){
-    overlayOpen=false; overlayRequest=0;
+static void closeOverlay(bool discardPending=true){
+    overlayOpen=false;
+    if(discardPending){overlayRead=overlayWrite=0;overlayColourRefused=false;}
     float delay=0;
     for(int i=int(overlayRows)-1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
@@ -1178,7 +1191,7 @@ static void refreshOverlay(){
 }
 static void toggleOverlay(){
     if(!overlayReady||colourMenuOpen||exitRequested||gApplyOnMenuClose) return;
-    if(overlayOpen){closeOverlay();return;}
+    if(overlayOpen){closeOverlay(false);return;}
     overlayRow=0;overlayHeld=0;
     char line[128]{};
     for(int i=compactOverlay()?0:int(overlayRows)-1;i>=0;--i){
@@ -1332,7 +1345,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 11"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 12"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1452,24 +1465,27 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(lock.owns_lock() && overlayRequest){
-     int direction=overlayRequest;overlayRequest=0;
-     if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+   if(lock.owns_lock() && overlayRead!=overlayWrite){
+     if(!exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+       const auto change=overlayQueue[overlayRead];
+       overlayRead=(overlayRead+1)%overlayQueueSize;
+       const int direction=change.direction;
        foregroundOwned=true;
        colourChecks=0;
-       if(overlayRow==0){
+       if(change.row==0){
          const unsigned index=desiredColour>=kCinematicDetail?desiredColour-1:desiredColour;
          constexpr unsigned count=sizeof(colourOptions)/sizeof(colourOptions[0]);
           const unsigned nextIndex=(index+count+direction)%count;
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
-         if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
-       }else if(overlayRow==1u){
+         overlayColourRefused=!applyColour(next);
+         if(!overlayColourRefused){desiredColour=pendingColour=next;colourQueued=false;}
+       }else if(change.row==1u){
          const unsigned next=stepFilter(desiredFilter,direction);
          // Selection is independent of the hardware guard, just as in Aroma.
          // Always advance the menu; do not claim a refused profile was applied.
          desiredFilter=pendingFilter=next;
          filterPending=false;
-         if(!chromaFault && !recoveryFailed && (!chromaOwned || restoreNativeChroma())){
+         if(!recoveryFailed && (!chromaOwned || restoreNativeChroma()) && !chromaFault){
              const unsigned wanted=chromaRequested;
              const bool applied=applyScaler(next);
              // Keep the independent chroma selection even if the current
@@ -1479,7 +1495,7 @@ DEINITIALIZE_PLUGIN()
              }
              chromaPending=false;
          }
-       }else if(overlayRow==2u){
+       }else if(change.row==2u){
          // Advance the requested preset even when its hardware guard refuses it.
          // The applied/owned state remains separate and is shown in the menu.
          chromaRequested=(chromaRequested+3+direction)%3;
@@ -1528,10 +1544,10 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
         overlayHeld=held;
         if(wasOpen||overlayOpen){
             if(overlayOpen){
-                if(pressed&VPAD_BUTTON_B)closeOverlay();
-                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow=(overlayRow+overlayRows+((pressed&VPAD_BUTTON_UP)?-1:1))%overlayRows;overlayRequest=0;refreshOverlay();}
-                else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
-                else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
+                if(pressed&VPAD_BUTTON_B)closeOverlay(false);
+                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow=(overlayRow+overlayRows+((pressed&VPAD_BUTTON_UP)?-1:1))%overlayRows;refreshOverlay();}
+                else if(pressed&VPAD_BUTTON_LEFT)queueOverlayChange(-1);
+                else if(pressed&VPAD_BUTTON_RIGHT)queueOverlayChange(1);
             }
             v.hold&=~mask;v.trigger&=~mask;v.release&=~mask;
         }
