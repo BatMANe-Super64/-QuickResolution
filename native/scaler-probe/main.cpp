@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.84 — Hardware RGB10 graphics LUT bypass.
+// ScalerProbe v0.9.85 — Correct-colour RGB10 bypass with chroma phase controls.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -200,7 +200,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R RGB10 LUT bypass | L sharp control | Y LUT10 | B restore");
+  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R bypass+2 | ZR bypass+3 | Y bypass0 | L sharp | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1617,7 +1617,7 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
 }
 static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool gap=false,bool lut=false,bool format3=false,bool bypass=false) {
     const bool identity=false; // prior experiment retained but not selected
-    if(!f || chromaTrialActive || chromaTrialFault || candidate>3u || (!digital && candidate==0u) || gap || (digital && !rgb10Packing) || (lut && (!digital || candidate!=0u)) || (format3 && (!digital || lut || candidate!=0u)) || (bypass && (!digital || lut || format3 || candidate!=0u)))return false;
+    if(!f || chromaTrialActive || chromaTrialFault || candidate>3u || (!digital && candidate==0u) || gap || (digital && !rgb10Packing) || (lut && (!digital || candidate!=0u)) || (format3 && (!digital || lut || candidate!=0u)) || (bypass && (!digital || lut || format3 || candidate==1u)))return false;
     const uint32_t targetGraphics=format3?TV_GRPH_RGB10_8:TV_GRPH_RGB10;
     AVMTvResolution mode{};
     AVMTvAspectRatio aspect{};
@@ -1745,7 +1745,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.84 RGB10 HARDWARE LUT BYPASS\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.85 RGB10 BYPASS CHROMA PHASE\n")>0 && journal(f);
     bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
     while(running) {
@@ -1777,7 +1777,7 @@ int main() {
         }
         if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
           rgb10SelectedLayout=(rgb10SelectedLayout+((pad.trigger&VPAD_BUTTON_RIGHT)?0u:6u))%8u+1u;
-          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R bypass / L sharp control)",rgb10SelectedLayout);
+          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R bypass+2 / Y bypass0)",rgb10SelectedLayout);
           draw(msg);
         }
         if(chromaTrialActive){
@@ -1789,19 +1789,19 @@ int main() {
           break;
         }
         if(foreground && input && (pad.trigger&(VPAD_BUTTON_Y|VPAD_BUTTON_ZL|VPAD_BUTTON_ZR|VPAD_BUTTON_L|VPAD_BUTTON_R))){
-          const bool digital=(pad.trigger&(VPAD_BUTTON_L|VPAD_BUTTON_R|VPAD_BUTTON_Y))!=0;
+          const bool bypass=(pad.trigger&(VPAD_BUTTON_R|VPAD_BUTTON_ZR|VPAD_BUTTON_Y))!=0;
+          const bool digital=bypass || (pad.trigger&VPAD_BUTTON_L)!=0;
           const bool gap=false;
-          const bool lut=digital && (pad.trigger&VPAD_BUTTON_Y)!=0;
+          const bool lut=false;
           const bool format3=false;
-          const bool bypass=digital && !lut && (pad.trigger&VPAD_BUTTON_R)!=0;
           rgb10Raw8=false;
           rgb10Packing=digital?rgb10SelectedLayout:0u;
           if(digital)patternPage=4;
           else if(patternPage==7)patternPage=4;
-          const unsigned candidate=digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:(pad.trigger&VPAD_BUTTON_ZR)?3u:1u;
+          const unsigned candidate=bypass?((pad.trigger&VPAD_BUTTON_R)?2u:(pad.trigger&VPAD_BUTTON_ZR)?3u:0u):digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:1u;
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
-          snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / LUT %s",rgb10Packing,bypass?"BYPASS":lut?"10-bit":"stock");
+          snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / LUT %s / chroma %u",rgb10Packing,bypass?"BYPASS":"stock",candidate);
           const bool unchangedFrame=prePacked && bypass;
           prePacked=false;
           if(unchangedFrame){fprintf(f,"PREPACKED_APPLY_WITHOUT_DRAW\n");journal(f);}
