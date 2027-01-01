@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.82 — 8-bit ARGB2101010 graphics-format path.
+// ScalerProbe v0.9.83 — Hold the pre-switch framebuffer and apply format separately.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -200,7 +200,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R format3 | L sharp control | Y LUT10 | B restore");
+  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"A hold flash | R format3 | L sharp control | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1717,19 +1717,37 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.82 RGB10 FORMAT3\n")>0 && journal(f);
-    bool running=true,foreground=false;
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.83 STATIC PRE-SWITCH FRAME\n")>0 && journal(f);
+    bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
     while(running) {
       switch(ProcUIProcessMessages(TRUE)){
       case PROCUI_STATUS_IN_FOREGROUND:{
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
-        if(foreground && !chromaTrialActive && input && (pad.trigger&VPAD_BUTTON_MINUS)){
+        if(prePacked && !chromaTrialActive){
+          if(input && (pad.trigger&VPAD_BUTTON_B)){
+              prePacked=false;rgb10Packing=0;rgb10Raw8=false;
+              draw("Stock frame restored");
+              break;
+          }
+          // Do not redraw or change the source frame before R's write.
+          if(!(input && (pad.trigger&VPAD_BUTTON_R)))break;
+        }
+        if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&VPAD_BUTTON_A)){
+          if(ready && rd(TV_TRIAL_GRPH)==TV_GRPH_STOCK && rd(TV_TRIAL_LUT)==TV_LUT8 && rd(TV_CHROMA)==0u){
+              rgb10Packing=rgb10SelectedLayout;rgb10Raw8=false;patternPage=4;
+              draw("A: pre-switch frame held / R apply / B restore");
+              prePacked=true;
+              snapshotChromaTrial(f,"PREPACKED_STOCK_HELD");
+          } else draw("Pre-switch hold refused");
+          break;
+        }
+        if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&VPAD_BUTTON_MINUS)){
           patternPage=(patternPage+1)%8;
           draw("Pattern changed - A/X to capture");
         }
-        if(foreground && !chromaTrialActive && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
+        if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
           rgb10SelectedLayout=(rgb10SelectedLayout+((pad.trigger&VPAD_BUTTON_RIGHT)?0u:6u))%8u+1u;
           char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R format3 / L sharp control)",rgb10SelectedLayout);
           draw(msg);
@@ -1755,7 +1773,10 @@ int main() {
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
           snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / format %u / LUT %s",rgb10Packing,format3?3u:(digital?1u:0u),lut?"10-bit":"stock");
-          draw(trialMsg);
+          const bool unchangedFrame=prePacked && format3;
+          prePacked=false;
+          if(unchangedFrame){fprintf(f,"PREPACKED_APPLY_WITHOUT_DRAW\n");journal(f);}
+          else draw(trialMsg);
           if(!(ready && startChromaTrial(f,candidate,digital,gap,lut,format3))){rgb10Packing=0;rgb10Raw8=false;draw("Chroma trial refused - see log");}
           break;
         }
@@ -1771,8 +1792,8 @@ int main() {
         }
         break;
       }
-      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");foreground=false;break;
-      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");foreground=false;ProcUIDrawDoneRelease();break;
+      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");prePacked=false;rgb10Packing=0;foreground=false;break;
+      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");prePacked=false;rgb10Packing=0;foreground=false;ProcUIDrawDoneRelease();break;
       case PROCUI_STATUS_EXITING: stopChromaTrial(f,"exit");running=false;break;
       }
     }
