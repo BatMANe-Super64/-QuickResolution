@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.71 — Independent chroma sampling phase trials.
+// ScalerProbe v0.9.72 — Phase-balanced chroma fidelity chart.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -20,7 +20,7 @@
 
 static uint32_t save_callback(void*) { OSSavesDone_ReadyToRelease(); return 0; }
 static unsigned page=13;
-static unsigned patternPage=1; // new read-only chroma validation pages
+static unsigned patternPage=4; // phase-balanced chart on startup
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
@@ -53,6 +53,23 @@ static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
         const unsigned row=yy*3/hh;
         return chartGrey(row<2?levels[row][x*16/w]:x*255/(w-1));
     }
+    if(patternPage==4){
+        // Columns 1/2/4 px; rows V magenta, V green, H magenta, H green.
+        // Each cell contains two isolated impulses with explicitly forced
+        // absolute raster parity, on the same matched-luma gray background.
+        const unsigned col=x*3/w,row=yy*4/hh,step=1u<<col;
+        const unsigned x0=(col*w+2)/3,x1=((col+1)*w+2)/3;
+        const unsigned y0=72+(row*hh+3)/4,y1=72+((row+1)*hh+3)/4;
+        const unsigned cw=x1-x0,ch=y1-y0;
+        if(x<x0+3||x+3>=x1||y<y0+3||y+3>=y1)return chartGrey(29);
+        const bool horizontal=row>=2;
+        const unsigned base=horizontal?y0:x0,extent=horizontal?ch:cw,along=horizontal?y:x;
+        const unsigned even=(base+extent/4)&~1u;
+        const unsigned odd=((base+3*extent/4)&~1u)|1u;
+        if((along>=even && along<even+step)||(along>=odd && along<odd+step))
+            return (row&1u)?chartGreen:chartMagenta;
+        return chartGrey(73);
+    }
     // Single-pixel colour impulses on near-matched Rec.709 luma gray.
     const unsigned col=x*2/w,row=yy*2/hh;
     const unsigned x0=(col*w+1)/2,y0=(row*hh+1)/2;
@@ -71,7 +88,7 @@ static void draw(const char* msg) {
   const unsigned w=screen==SCREEN_TV?1280:854,h=screen==SCREEN_TV?720:480;
   OSScreenClearBufferEx(screen,0x242424FFu);
   for(unsigned y=72;y<h;y++)for(unsigned x=0;x<w;x++)OSScreenPutPixelEx(screen,x,y,chartPixel(x,y,w,h));
-  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX"};
+  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G"};
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
@@ -1393,10 +1410,22 @@ static bool startChromaTrial(FILE* f,uint32_t candidate) {
         (unsigned long)dvo,(unsigned long)cfg,(unsigned long)matrix,patternPage);
     if(!journal(f) || !avm || mode!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 ||
        port!=TVE_PORT_HDMI || old!=0 || en!=0 || dvo!=1 || cfg!=0xDu || matrix!=0 ||
-       (patternPage!=1 && patternPage!=3)) {
+       (patternPage!=1 && patternPage!=3 && patternPage!=4)) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
     if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_ONLY baseline=0 candidate=%u timeout_ms=10000\n",unsigned(candidate))<0 || !journal(f))return false;
+    if(patternPage==4){
+        for(unsigned row=0;row<4;row++)for(unsigned col=0;col<3;col++){
+            constexpr unsigned w=1280,hh=720-72;
+            const unsigned x0=(col*w+2)/3,x1=((col+1)*w+2)/3;
+            const unsigned y0=72+(row*hh+3)/4,y1=72+((row+1)*hh+3)/4;
+            const bool horizontal=row>=2;
+            const unsigned base=horizontal?y0:x0,extent=horizontal?(y1-y0):(x1-x0);
+            const unsigned even=(base+extent/4)&~1u,odd=((base+3*extent/4)&~1u)|1u;
+            fprintf(f,"PHASE_TV %s %s width=%u even=%u odd=%u\n",horizontal?"H":"V",(row&1u)?"GREEN":"MAGENTA",1u<<col,even,odd);
+        }
+        if(!journal(f))return false;
+    }
     if(!snapshotChromaTrial(f,"BEFORE"))return false;
     uint32_t pos=0;
     if(!waitTvFrameBoundary(pos)){
@@ -1434,7 +1463,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.71 CHROMA PHASE TRIALS\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.72 PHASE-BALANCED CHROMA TRIALS\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1443,7 +1472,7 @@ int main() {
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
         if(foreground && !chromaTrialActive && input && (pad.trigger&VPAD_BUTTON_MINUS)){
-          patternPage=(patternPage+1)%4;
+          patternPage=(patternPage+1)%5;
           draw("Pattern changed - A/X to capture");
         }
         if(chromaTrialActive){
