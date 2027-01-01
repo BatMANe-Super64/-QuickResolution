@@ -1183,7 +1183,13 @@ bool SetResolution(uint32_t value)
     };
     AVMTvResolution savedRes{};
     AVMTvAspectRatio savedAspect{};
-    if (!setLive(resolution, aspect)) {
+    // Leaving SD in widescreen does not need another aspect-ratio command.
+    // Retain the original ordering for 4:3 and all other transitions.
+    const bool liveApplied=(oldRes==AVM_TV_RESOLUTION_480P &&
+                            nativeHD(resolution) && oldAspect==aspect)
+        ? AVMSetTVScanResolution(resolution)==0
+        : setLive(resolution, aspect);
+    if (!liveApplied) {
         setLive(oldRes, oldAspect);
         return false;
     }
@@ -1222,14 +1228,9 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
-    // HD-only RGB is suspended automatically by the resolution-change path.
-    if(gPendingResolution==gCurrentResolution)return; // No relaunch, no scaler teardown.
-    if(chromaFault || (chromaOwned && (!foregroundOwned || !restoreNativeChroma())) || exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
-       (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
-        gApplyOnMenuClose=false;
-        gRelaunchTitleId=0;
-        filterStatus="Resolution blocked: unsafe scaler state - reboot";
-    }
+    // Stage only while Aroma is open. Restore and validate once on close,
+    // when foreground ownership can be checked against the actual title.
+
 }
 
 
@@ -1403,6 +1404,9 @@ void ConfigMenuClosedCallback()
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;
     if(!incomingDisplayPending) colourChecks=0;
+    if(gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+        foregroundOwned=true;exitRequested=false;
+    }
     // Same resolution: save/arm HDMI preference without forcing a relaunch.
     // Keep the ordinary live colour/sharpness/chroma close path unchanged.
     if(gApplyOnMenuClose && gPendingResolution==gCurrentResolution){
