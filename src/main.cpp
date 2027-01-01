@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp13");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp14");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1008,6 +1008,13 @@ static bool applyNativeChroma(unsigned mode){
  chromaStatus=mode==2u?"Chroma: subsampling off / band bypass verified": "Chroma: subsampling off (register verified)";
  return true;
 }
+// Both menu entry points use the same guarded, one-shot application.
+static void applyPendingChroma(){
+ if(!chromaPending)return;
+ chromaPending=false;
+ if(!foregroundOwned || exitRequested){chromaStatus="Chroma: select during gameplay";return;}
+ applyNativeChroma(chromaRequested);
+}
 static void OnChromaChanged(ConfigItemMultipleValues*,uint32_t value){
  std::lock_guard<std::mutex> lock(colourLifecycleMutex);
  if(value<=2u){chromaRequested=value;chromaPending=true;}
@@ -1148,8 +1155,10 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     if(row==2u){
         const char* name=chromaRequested==2u?"Precision + Band Bypass":chromaRequested==1u?"Precision (no subsampling)":"Stock";
-        std::snprintf(out,n,"%c Chroma: %s%s",overlayRow==row?'>':' ',name,
-                      chromaFault || chromaRequested!=chromaOwned?" (not applied)":"");
+        if(chromaFault || chromaRequested!=chromaOwned)
+            std::snprintf(out,n,"%c Chroma: %s (not applied: %.64s)",overlayRow==row?'>':' ',name,chromaStatus+8);
+        else
+            std::snprintf(out,n,"%c Chroma: %s",overlayRow==row?'>':' ',name);
         return;
     }
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth"};
@@ -1253,11 +1262,7 @@ void ConfigMenuClosedCallback()
             }
             pendingFilter=desiredFilter;
         }
-        if(chromaPending){
-            chromaPending=false;
-            if(!foregroundOwned || exitRequested){chromaStatus="Chroma: select during gameplay";}
-            else applyNativeChroma(chromaRequested);
-        }
+        applyPendingChroma();
         return;
     }
     colourQueued=false; colourPending=false;
@@ -1332,7 +1337,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 13"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 14"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1473,12 +1478,6 @@ DEINITIALIZE_PLUGIN()
              if(previouslyAppliedChroma && !recoveryFailed && !auxDirty)
                  applyNativeChroma(previouslyAppliedChroma);
          }
-       }else if(overlayRow==2u){
-         // Advance the requested preset even when its hardware guard refuses it.
-         // The applied/owned state remains separate and is shown in the menu.
-         chromaRequested=(chromaRequested+3+direction)%3;
-         chromaPending=false;
-         applyNativeChroma(chromaRequested);
        }
        refreshOverlay();
      }
@@ -1524,8 +1523,23 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
             if(overlayOpen){
                 if(pressed&VPAD_BUTTON_B)closeOverlay();
                 else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow=(overlayRow+overlayRows+((pressed&VPAD_BUTTON_UP)?-1:1))%overlayRows;overlayRequest=0;refreshOverlay();}
-                else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
-                else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
+                else if(pressed&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT)){
+                    const int direction=(pressed&VPAD_BUTTON_LEFT)?-1:1;
+                    if(overlayRow==2u){
+                        // Use the input dispatch path rather than the GX2
+                        // swap callback for chroma only. Same apply routine
+                        // as Aroma close, with the same foreground guard.
+                        chromaRequested=(chromaRequested+3+direction)%3;
+                        chromaPending=true;
+                        if(!exitRequested && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+                            foregroundOwned=true;
+                            applyPendingChroma();
+                        }else{
+                            chromaPending=false;chromaStatus="Chroma: select during gameplay";
+                        }
+                        refreshOverlay();
+                    }else overlayRequest=direction;
+                }
             }
             v.hold&=~mask;v.trigger&=~mask;v.release&=~mask;
         }
