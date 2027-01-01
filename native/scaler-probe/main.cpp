@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.80 — RGB10 LUT input precision correction.
+// ScalerProbe v0.9.81 — RGB10 native geometry / stock LUT matched 8-bit codes.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -23,6 +23,7 @@ static unsigned page=13;
 static unsigned patternPage=4; // matched full-width chroma chart
 static unsigned rgb10Packing=0; // 0=stock, 1..8=single layout, 9=all rows
 static unsigned rgb10SelectedLayout=4; // byte-swapped ABGR2101010
+static bool rgb10Raw8=false;
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
@@ -178,7 +179,8 @@ static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
 // 32 bits per full RGB pixel, no horizontal prepacking. Test both byte orders
 // because OSScreen API words and Latte's raw graphics format may differ.
 static uint32_t packRGB10(uint32_t rgba,unsigned layout){
-    const uint32_t r=((rgba>>24)&255u)*1023u/255u,g=((rgba>>16)&255u)*1023u/255u,b=((rgba>>8)&255u)*1023u/255u;
+    const uint32_t maxCode=rgb10Raw8?255u:1023u;
+    const uint32_t r=((rgba>>24)&255u)*maxCode/255u,g=((rgba>>16)&255u)*maxCode/255u,b=((rgba>>8)&255u)*maxCode/255u;
     const unsigned group=(layout-1u)/2u;
     const uint32_t hi=(group&1u)?b:r,lo=(group&1u)?r:b;
     const uint32_t p=group<2u?(0xC0000000u|(hi<<20)|(g<<10)|lo):((hi<<22)|(g<<12)|(lo<<2)|3u);
@@ -198,7 +200,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R RGB10 + LUT10 | L RGB10 stock LUT | B restore");
+  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R RGB10 8-bit codes | L sharp control | Y LUT10 | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1578,6 +1580,7 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
     chromaTrialGapOwned=false;
     chromaTrialLutOwned=false;
     rgb10Packing=0;
+    rgb10Raw8=false;
     chromaTrialFault=after!=0u || !matrixOK || !digitalOK || !gapOK || !lutOK;
     if(f){fprintf(f,"RGB10_LUT_RESTORE verified=%u raw=%08lX\n",unsigned(lutOK),(unsigned long)rd(TV_TRIAL_LUT));journal(f);}
     if(f){fprintf(f,"CHROMA_GAP_RESTORE verified=%u raw=%08lX\n",unsigned(gapOK),(unsigned long)rd(DCP_TRIAL_GAP));journal(f);}
@@ -1610,7 +1613,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
        (digital && (rd(TV_TRIAL_GRPH)!=TV_GRPH_STOCK || rd(0xFC206100u)!=1u))) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
-    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_GRAPHICS baseline=0 candidate=%u rgb10=%u packing=%u lut10=%u timeout_ms=10000\n",unsigned(candidate),unsigned(digital),rgb10Packing,unsigned(lut))<0 || !journal(f))return false;
+    if(fprintf(f,"CHROMA_TRIAL_BEGIN TV_GRAPHICS baseline=0 candidate=%u rgb10=%u packing=%u raw8=%u lut10=%u timeout_ms=10000\n",unsigned(candidate),unsigned(digital),rgb10Packing,unsigned(rgb10Raw8),unsigned(lut))<0 || !journal(f))return false;
     if(patternPage==4){
         for(unsigned row=0;row<4;row++)for(unsigned col=0;col<3;col++){
             constexpr unsigned w=1280,hh=720-72;
@@ -1707,7 +1710,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.80 RGB10 LUT INPUT PRECISION\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.81 RGB10 STOCK LUT MATCHED CODES\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1721,7 +1724,7 @@ int main() {
         }
         if(foreground && !chromaTrialActive && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
           rgb10SelectedLayout=(rgb10SelectedLayout+((pad.trigger&VPAD_BUTTON_RIGHT)?0u:6u))%8u+1u;
-          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R LUT10 / L stock LUT)",rgb10SelectedLayout);
+          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (R raw8 / L sharp control)",rgb10SelectedLayout);
           draw(msg);
         }
         if(chromaTrialActive){
@@ -1733,18 +1736,19 @@ int main() {
           break;
         }
         if(foreground && input && (pad.trigger&(VPAD_BUTTON_Y|VPAD_BUTTON_ZL|VPAD_BUTTON_ZR|VPAD_BUTTON_L|VPAD_BUTTON_R))){
-          const bool digital=(pad.trigger&(VPAD_BUTTON_L|VPAD_BUTTON_R))!=0;
+          const bool digital=(pad.trigger&(VPAD_BUTTON_L|VPAD_BUTTON_R|VPAD_BUTTON_Y))!=0;
           const bool gap=false;
-          const bool lut=digital && (pad.trigger&VPAD_BUTTON_R)!=0;
+          const bool lut=digital && (pad.trigger&VPAD_BUTTON_Y)!=0;
+          rgb10Raw8=digital && !lut && (pad.trigger&VPAD_BUTTON_R)!=0;
           rgb10Packing=digital?rgb10SelectedLayout:0u;
           if(digital)patternPage=4;
           else if(patternPage==7)patternPage=4;
           const unsigned candidate=digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:(pad.trigger&VPAD_BUTTON_ZR)?3u:1u;
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
-          snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / LUT %s / chroma %u",rgb10Packing,lut?"10-bit":"stock",candidate);
+          snprintf(trialMsg,sizeof(trialMsg),"RGB10 layout %u / codes %s / LUT %s",rgb10Packing,rgb10Raw8?"8-bit":"10-bit",lut?"10-bit":"stock");
           draw(trialMsg);
-          if(!(ready && startChromaTrial(f,candidate,digital,gap,lut))){rgb10Packing=0;draw("Chroma trial refused - see log");}
+          if(!(ready && startChromaTrial(f,candidate,digital,gap,lut))){rgb10Packing=0;rgb10Raw8=false;draw("Chroma trial refused - see log");}
           break;
         }
         const bool extended=foreground && input && (pad.trigger&VPAD_BUTTON_X);
