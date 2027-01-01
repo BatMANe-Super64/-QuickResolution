@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rc2");
+WUPS_PLUGIN_VERSION("v2.2-rc3");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1056,13 +1056,18 @@ static bool restoreNativeChroma(){
 static bool applyNativeChroma(unsigned mode){
  if(!restoreNativeChroma())return false;
  if(mode==0u){chromaStatus="Chroma: Stock";return true;}
- AVMTvResolution res{}; AVMTvAspectRatio aspect{}; TVEPort port{};
- if(mode>2u || !foregroundOwned || exitRequested || recoveryFailed ||
-    !AVMGetTVScanMode(&res) || !AVMGetTVAspectRatio(&aspect) || !AVMGetCurrentPort(&port) ||
-    aspect!=AVM_TV_ASPECT_RATIO_16_9 || port!=TVE_PORT_HDMI ||
-    !chromaGeometry(res) || rd(chromaReg)>3u){
-  chromaStatus="Chroma: requires known 720p / 1080p HDMI layout";return false;
- }
+ // The title's reported scan mode need not describe the live scaler raster.
+ // Use the same exact MMIO-layout validation in both menu entry points.
+ if(mode>2u || !foregroundOwned || exitRequested){chromaStatus="Chroma: foreground unavailable";return false;}
+ if(recoveryFailed){chromaStatus="Chroma: scaler recovery locked";return false;}
+ TVEPort port{};
+ if(!AVMGetCurrentPort(&port)){chromaStatus="Chroma: HDMI port query failed";return false;}
+ if(port!=TVE_PORT_HDMI){chromaStatus="Chroma: HDMI required";return false;}
+ AVMTvResolution res{};
+ if(chromaGeometry(AVM_TV_RESOLUTION_1080P))res=AVM_TV_RESOLUTION_1080P;
+ else if(chromaGeometry(AVM_TV_RESOLUTION_720P))res=AVM_TV_RESOLUTION_720P;
+ else{chromaStatus="Chroma: live raster mismatch";return false;}
+ if(rd(chromaReg)>3u){chromaStatus="Chroma: unknown register mode";return false;}
  const uint32_t savedBand=rd(chromaBandReg),savedMode=rd(chromaReg);
  const uint32_t targetBand=mode==2u?savedBand|chromaBandBit:savedBand;
  const bool needsWrite=savedMode!=chromaNoSubsampling || targetBand!=savedBand;
@@ -1456,7 +1461,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC2"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC3"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1587,7 +1592,7 @@ DEINITIALIZE_PLUGIN()
  DECL_FUNCTION(void, GX2SwapScanBuffers) {
    real_GX2SwapScanBuffers();
    std::unique_lock<std::mutex> lock(colourLifecycleMutex,std::try_to_lock);
-   if(lock.owns_lock() && overlayRequest){
+   if(lock.owns_lock() && overlayRequest && overlayRow!=2u){
      int direction=overlayRequest;overlayRequest=0;
      if(overlayOpen && !exitRequested && !colourMenuOpen && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
        foregroundOwned=true;
@@ -1601,10 +1606,6 @@ DEINITIALIZE_PLUGIN()
        }else if(overlayRow==1u){
          unsigned next=stepFilter(desiredFilter,direction);
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
-       }else{
-         const unsigned next=(chromaRequested+3u+direction)%3u;
-         chromaRequested=next;chromaPending=true;
-         applyPendingChroma();
        }
        refreshOverlay();
      }
@@ -1655,6 +1656,18 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
             }
             v.hold&=~mask;v.trigger&=~mask;v.release&=~mask;
         }
+    }
+    // Chroma is applied outside GX2's swap callback, using the very same
+    // guarded routine as the Aroma configuration close callback.
+    if(overlayOpen && overlayRow==2u && overlayRequest){
+        const int direction=overlayRequest;overlayRequest=0;
+        if(!exitRequested && !gApplyOnMenuClose && ProcUIIsRunning() && ProcUIInForeground() && !ProcUIInShutdown()){
+            foregroundOwned=true;
+            chromaRequested=(chromaRequested+3u+direction)%3u;
+            chromaPending=true;
+            applyPendingChroma();
+        }else chromaStatus="Chroma: foreground unavailable";
+        refreshOverlay();
     }
     return result;
 }
