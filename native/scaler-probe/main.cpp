@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.75 — Digital graphics format / line-buffer timing A/B.
+// ScalerProbe v0.9.76 — Digital graphics pixel packing diagnostic.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -20,7 +20,7 @@
 
 static uint32_t save_callback(void*) { OSSavesDone_ReadyToRelease(); return 0; }
 static unsigned page=13;
-static unsigned patternPage=4; // phase-balanced chart on startup
+static unsigned patternPage=5; // digital packing chart on startup
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
@@ -29,9 +29,46 @@ static void drawMathReference(decltype(SCREEN_TV) screen,unsigned w,unsigned h);
 // TV pixel tests therefore require 720p output (not an upscaled 1080p signal).
 static constexpr uint32_t chartGrey(unsigned v){return v*0x01010100u|255u;}
 static constexpr uint32_t chartMagenta=0xFF00FFFFu,chartGreen=0x006600FFu;
+// OSScreen API colour words (RGBA), not an assumption about digital wire packing.
+static constexpr uint32_t packingRGB[]={0x000000FFu,0xFFFFFFFFu,0xFF0000FFu,0x00FF00FFu,
+    0x0000FFFFu,0x00FFFFFFu,0xFF00FFFFu,0xFFFF00FFu};
+static uint32_t packingPixel(unsigned x,unsigned y,unsigned w,unsigned h){
+    const unsigned yy=y-72,hh=h-72;
+    const unsigned col=x*8/w,row=yy*6/hh;
+    const unsigned x0=(col*w+7)/8,x1=((col+1)*w+7)/8;
+    const unsigned y0=(row*hh+5)/6,y1=((row+1)*hh+5)/6;
+    const unsigned cw=x1-x0,ch=y1-y0,lx=x-x0,ly=yy-y0;
+    const uint32_t colour=packingRGB[col];
+    // Neutral dividers preserve geometry and help identify column boundaries.
+    if(lx<2 || lx+2>=cw || ly<2 || ly+2>=ch)return chartGrey(41);
+    if(row==0)return colour; // Solid, opaque
+    if(row==1)return colour&0xFFFFFF00u; // Same colour, alpha zero
+    if(row==2 || row==3){
+        // Three widely spaced 1px impulses, each with the same absolute parity.
+        // Row 3 even phase, row 4 odd phase. Reference block in each cell.
+        if(ly<ch/5)return colour;
+        const unsigned parity=row-2;
+        for(unsigned i=1;i<=3;i++){
+            const unsigned p=((x0+cw*i/4)&~1u)|parity;
+            if(x==p)return colour;
+        }
+        return chartGrey(73);
+    }
+    if(row==4){
+        // Upper half even pixels coloured, lower half odd pixels coloured.
+        const unsigned phase=ly<ch/2?0u:1u;
+        return (x&1u)==phase?colour:chartGrey(0);
+    }
+    // Component amplitude ramp. Alpha stays FF, RGB channels ramp independently.
+    const unsigned v=lx*255/(cw-1);
+    return (((colour>>24)&255u)*v/255u<<24) |
+           (((colour>>16)&255u)*v/255u<<16) |
+           (((colour>>8)&255u)*v/255u<<8) | 255u;
+}
 static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
     const unsigned yy=y-72,hh=h-72;
     const uint32_t bars[]={0xFFFFFFFFu,0xFFFF00FFu,0x00FFFFFFu,0x00FF00FFu,0xFF00FFFFu,0xFF0000FFu,0x0000FFFFu,0x000000FFu};
+    if(patternPage==5)return packingPixel(x,y,w,h);
     if(patternPage==0){
         unsigned band=yy*6/hh,v=x*255/(w-1);
         return band==0?bars[x*8/w]:band==1?chartGrey(v):band==2?(v<<24|255u):band==3?(v<<16|255u):band==4?(v<<8|255u):chartGrey((x*16/w)*17);
@@ -88,11 +125,11 @@ static void draw(const char* msg) {
   const unsigned w=screen==SCREEN_TV?1280:854,h=screen==SCREEN_TV?720:480;
   OSScreenClearBufferEx(screen,0x242424FFu);
   for(unsigned y=72;y<h;y++)for(unsigned x=0;x<w;x++)OSScreenPutPixelEx(screen,x,y,chartPixel(x,y,w,h));
-  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G"};
+  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y"};
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,"ZL mode2 | ZR mode3 | L digital | R digital+gap | B restore");
+  OSScreenPutFontEx(screen,1,2,patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"ZL mode2 | ZR mode3 | L digital | R digital+gap | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1479,7 +1516,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     }
     if(!journal(f) || !avm || mode!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 ||
        port!=TVE_PORT_HDMI || old!=0 || en!=0 || dvo!=1 || cfg!=0xDu || matrix!=0 ||
-       (patternPage!=1 && patternPage!=3 && patternPage!=4) || (identity && !trialMatrixMatches(false)) ||
+       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5) || (identity && !trialMatrixMatches(false)) ||
        (digital && (rd(TV_TRIAL_GRPH)!=TV_GRPH_STOCK || rd(0xFC206100u)!=1u))) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
@@ -1493,6 +1530,15 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
             const unsigned base=horizontal?y0:x0,extent=horizontal?(y1-y0):(x1-x0);
             const unsigned even=(base+extent/4)&~1u,odd=((base+3*extent/4)&~1u)|1u;
             fprintf(f,"PHASE_TV %s %s width=%u even=%u odd=%u\n",horizontal?"H":"V",(row&1u)?"GREEN":"MAGENTA",1u<<col,even,odd);
+        }
+        if(!journal(f))return false;
+    }
+    if(patternPage==5){
+        for(unsigned col=0;col<8;col++){
+            const unsigned x0=col*160,cw=160;
+            fprintf(f,"PACK_TV col=%u RGBA_FF=%08lX RGBA_00=%08lX impulses_even=%u,%u,%u impulses_odd=%u,%u,%u\n",
+                col,(unsigned long)packingRGB[col],(unsigned long)(packingRGB[col]&0xFFFFFF00u),
+                x0+cw/4,x0+cw/2,x0+cw*3/4,x0+cw/4+1,x0+cw/2+1,x0+cw*3/4+1);
         }
         if(!journal(f))return false;
     }
@@ -1551,7 +1597,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.75 DIGITAL GRAPHICS FORMAT / LINE BUFFER GAP\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.76 DIGITAL GRAPHICS PIXEL PACKING\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1560,7 +1606,7 @@ int main() {
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
         if(foreground && !chromaTrialActive && input && (pad.trigger&VPAD_BUTTON_MINUS)){
-          patternPage=(patternPage+1)%5;
+          patternPage=(patternPage+1)%6;
           draw("Pattern changed - A/X to capture");
         }
         if(chromaTrialActive){
