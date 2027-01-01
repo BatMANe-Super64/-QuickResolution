@@ -6,6 +6,7 @@
 #include <notifications/notifications.h>
 #include <vpad/input.h>
 #include <cstdio>
+#include <cstring>
 #include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -13,6 +14,10 @@
 #include <wups/config_api.h>
 #include <sysapp/launch.h>
 #include <coreinit/title.h>
+#include <coreinit/cache.h>
+#include <coreinit/dynload.h>
+#include <coreinit/memorymap.h>
+#include <coreinit/memory.h>
 #include <proc_ui/procui.h>
 
 #include <cmath>
@@ -25,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rc1");
+WUPS_PLUGIN_VERSION("v2.2-rc2");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -294,7 +299,7 @@ static bool restoreScaler() {
  filterStatus=ok?"Stock verified":"Restore failed - reboot console";
  return ok;
 }
-static bool applyScaler(unsigned filter) {
+static bool applyScalerBaseline(unsigned filter) {
  if(!restoreScaler()) return false;
  if(auxDirty) { recoveryFailed=true; return false; }
  if(!filter) return true;
@@ -394,8 +399,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
  static bool colourQueued=false;
  // ID 35 is reserved for migration of the former OLED Cinema profile.
  static constexpr unsigned kCinematicDetail=36;
- static constexpr unsigned kCinematicMatrix=37, kCinematicTone=38;
- static bool validColour(unsigned p) {return p<=34 || (p>=kCinematicDetail && p<=kCinematicTone);}
+ static constexpr unsigned kCinematicMatrix=37, kCinematicTone=38, kCinematicTonalDepth=39, kCinematicHighlightDepth=40, kCinematicShadowDepth=41, kCinematicCombinedDepth=42, kCinematicFinalDepth=43, kCinematicFinalDeep=44, kCinematicFinalDeepII=45, kCinematicFinalDeepColour=46, kCinematicFinalDeepNeutral=47, kCinematicFinalDeepGentle=48, kCinematicFinalDeepRich=49, kCinematicFinalDeepHighlight=50;
+ static bool validColour(unsigned p) {return p<=34 || (p>=kCinematicDetail && p<=kCinematicFinalDeepHighlight);}
  static unsigned pendingColour=0;
  static unsigned desiredColour=0;
  static std::mutex colourLifecycleMutex;
@@ -446,14 +451,15 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    colourStatus=ok?"Colour: both matrices stock verified":"Matrix recovery failed - reboot";
    return ok;
  }
+ static bool neutralFinalMatrix(unsigned p){return p==kCinematicFinalDeepNeutral||p==kCinematicFinalDeepGentle||p==kCinematicFinalDeepRich;}
  static bool applyMatrix(unsigned p){
    if(rd(lut(0x1850))!=0||rd(lut(0x1A50))!=1||!matrixMatch(matrixStock)||!matrixMatch(matrixStock)){
      colourStatus="Matrix: stock guard refused";return false;
    }
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<13;i++) matrixCurrent[b][i]=matrixMono[b][i];
    // Experimental signed fixed-point hypothesis: sign flag plus complemented fraction.
-   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23||p==kCinematicDetail||p==kCinematicMatrix){
-     const double sat=(p==kCinematicDetail||p==kCinematicMatrix)?1.10:p==18?0.65:p==19?1.15:p==20?1.30:0.18;
+   if((p>=18 && p<=20)||p==16||p==17||p==22||p==23||p==kCinematicDetail||p==kCinematicMatrix||neutralFinalMatrix(p)){
+     const double sat=p==kCinematicFinalDeepGentle?1.05:p==kCinematicFinalDeepRich?1.15:(p==kCinematicDetail||p==kCinematicMatrix||p==kCinematicFinalDeepNeutral)?1.10:p==18?0.65:p==19?1.15:p==20?1.30:0.18;
      static constexpr double rec709Luma[3]={0.2126,0.7152,0.0722};
      // Preserve original GamePad luminance for saturation profiles.
      for(unsigned i=5;i<=7;i++) matrixCurrent[1][i]=matrixStock[1][i];
@@ -461,7 +467,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
        unsigned i=1+4*row+c;
        // Rec.709 luma-preserving saturation in the RGB-coded TV path;
        // keep all legacy matrix profiles on their original coefficients.
-       const double luma=(p==kCinematicDetail||p==kCinematicMatrix)?rec709Luma[c]:double(matrixMono[0][1+c])/65536.0;
+       // Neutral comparison: exactly symmetric RGB colour-difference gain.
+       // Equal channel weights, no preferential red/green/blue coefficient.
+       const double luma=neutralFinalMatrix(p)?1.0/3.0:(p==kCinematicDetail||p==kCinematicMatrix)?rec709Luma[c]:double(matrixMono[0][1+c])/65536.0;
        double v=sat*(row==c?1.0:0.0)+(1.0-sat)*luma;
        int q=int(std::round(v*2048.0))*32;
        matrixCurrent[0][i]=q<0?(0x80000000u|uint32_t(65536+q)):uint32_t(q);
@@ -574,6 +582,71 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
  static double cinematicDetailCurve(double x){
    return x+0.12*x*(1.0-x)*(2.0*x-1.0);
  }
+ // Full-range-oriented, neutral RGB grade: gentle shadow lift, stronger
+ // upper-mid separation and a continuous highlight shoulder. Identical
+ // channel curves preserve neutral greys; the existing stock matrix stays.
+ static double cinematicTonalDepthCurve(double x){
+   return x+x*(1.0-x)*(0.08+x*(-0.60+x*(1.70-0.90*x)));
+ }
+ // Lower bright midtones and lower highlights without clipping the endpoints.
+ // Keep stock matrix and neutral RGB channel curves, just as Tonal Depth.
+ static double cinematicHighlightDepthCurve(double x){
+   return x+x*(1.0-x)*(0.10+x*(-0.32+x*(-1.00+1.15*x)));
+ }
+ // Lower-mid contrast grade, concentrated around 25% input; fades
+ // smoothly into the highlights and preserves black/white endpoints.
+ static double cinematicShadowDepthCurve(double x){
+   const double t=1.0-x;
+   return x-2.20*x*x*t*t*t*t*t;
+ }
+ // Keep the Highlight Depth grade exactly from 60% input upward.
+ // Smoothly add the lower-mid Shadow Depth correction below that point.
+ static double cinematicCombinedDepthCurve(double x){
+   double weight=1.0;
+   if(x>=0.60) weight=0.0;
+   else if(x>0.35){
+     const double t=(x-0.35)/0.25;
+     weight=1.0-t*t*(3.0-2.0*t);
+   }
+   return cinematicHighlightDepthCurve(x)+weight*(cinematicShadowDepthCurve(x)-x);
+ }
+ // BOTW final grade: exact Combined Depth in the shadows/lower mids,
+ // exact Shadow Depth in the highlights; smoothstep across the midtones.
+ static double cinematicFinalDepthCurve(double x){
+   if(x<=0.35) return cinematicCombinedDepthCurve(x);
+   if(x>=0.65) return cinematicShadowDepthCurve(x);
+   const double t=(x-0.35)/0.30;
+   const double weight=t*t*(3.0-2.0*t);
+   return (1.0-weight)*cinematicCombinedDepthCurve(x)+weight*cinematicShadowDepthCurve(x);
+ }
+ // Final Depth with a localized lower-mid reduction (3.5% peak at 30%).
+ // Zero value and slope at both ends preserve deep blacks and every tone
+ // at or above 52% input exactly, including the existing highlight grade.
+ static double cinematicFinalDeepCurve(double x){
+   const double base=cinematicFinalDepthCurve(x);
+   if(x<=0.08 || x>=0.52) return base;
+   const double t=(x-0.08)/0.44;
+   const double bump=4.0*t*(1.0-t);
+   return base-0.035*bump*bump;
+ }
+ // Version II: stronger lower-mid separation with the exact same highlight
+ // and black endpoint behaviour. No matrix or output-path changes.
+ static double cinematicFinalDeepIICurve(double x){
+   const double base=cinematicFinalDepthCurve(x);
+   if(x<=0.08 || x>=0.52) return base;
+   const double t=(x-0.08)/0.44;
+   const double bump=4.0*t*(1.0-t);
+   return base-0.055*bump*bump;
+ }
+ // Preserve the Final Deep II grade below 58%. A smooth lower-highlight
+ // dip peaks at 72%, then returns to exact white with zero added slope.
+ // This expands upper-highlight tonal separation, not spatial sharpening.
+ static double cinematicFinalDeepHighlightCurve(double x){
+   const double base=cinematicFinalDeepIICurve(x);
+   if(x<=0.58 || x>=1.0) return base;
+   const double t=x<=0.72?(x-0.58)/0.14:(1.0-x)/0.28;
+   return base-0.035*t*t*(3.0-2.0*t);
+ }
  static bool applyColour(unsigned p) {
    if(!validColour(p)) return false;
    if(colourFault || (colourActive && !restoreColour())) {
@@ -630,6 +703,14 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
        y=g[0]+(g[1]-g[0])*(t+t*(1-t)*(g[3+c]*(1-t)+g[6+c]*t));
      }
      if(p==kCinematicDetail||p==kCinematicTone) y=cinematicDetailCurve(x);
+      if(p==kCinematicTonalDepth) y=cinematicTonalDepthCurve(x);
+      if(p==kCinematicHighlightDepth) y=cinematicHighlightDepthCurve(x);
+      if(p==kCinematicShadowDepth) y=cinematicShadowDepthCurve(x);
+      if(p==kCinematicCombinedDepth) y=cinematicCombinedDepthCurve(x);
+      if(p==kCinematicFinalDepth) y=cinematicFinalDepthCurve(x);
+      if(p==kCinematicFinalDeep) y=cinematicFinalDeepCurve(x);
+      if(p==kCinematicFinalDeepII||p==kCinematicFinalDeepColour||neutralFinalMatrix(p)) y=cinematicFinalDeepIICurve(x);
+      if(p==kCinematicFinalDeepHighlight) y=cinematicFinalDeepHighlightCurve(x);
      if(!(y>=0.0 && y<=1.0)) { colourStatus="Colour: curve range rejected"; return false; }
      q[c][i]=unsigned(std::round(y*1023.0))*64u;
      if(i&&(q[c][i]<q[c][i-1] || q[c][i]-q[c][i-1]>65535u)) { colourStatus="Colour: curve slope rejected"; return false; }
@@ -643,7 +724,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    // OLED Cinema and Acid Trip keep their original matrix. Cinematic Detail
    // uses Rec.709 TV luma weights with a modest 1.10x chroma gain.
    if((p==21||p==25)&&!applyMatrix(19)) return false;
-   if(p==kCinematicDetail&&!applyMatrix(kCinematicDetail)) return false;
+   if((p==kCinematicDetail||p==kCinematicFinalDeepColour)&&!applyMatrix(kCinematicDetail)) return false;
+   if(neutralFinalMatrix(p)&&!applyMatrix(p)) return false;
    if(p>=26 && p<=34) {
      static constexpr unsigned matrixProfile[9]={18,18,19,18,0,19,15,19,20};
      const unsigned m=matrixProfile[p-26];
@@ -661,9 +743,376 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    for(unsigned b=0;b<2;b++) for(unsigned i=0;i<384;i++) colourCurrent[b][i]=target[b][i];
    colourActive=true; colourStatus="Colour: both LUTs verified"; return true;
  }
- constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"},{kCinematicDetail,"Cinematic Detail"},{kCinematicMatrix,"Cinematic Matrix"},{kCinematicTone,"Cinematic Tone"}};
+ constexpr WUPSConfigItemMultipleValues::ValuePair colourOptions[]={{0,"Stock"},{1,"Shadow Detail"},{2,"Deep Tone"},{3,"Balanced Contrast"},{4,"HDR (SDR)"},{5,"HDR Ultra (SDR)"},{6,"High Contrast"},{7,"Invert All Colours"},{8,"Golden Hour"},{9,"Arctic"},{10,"Velvet"},{11,"Cinema 35"},{12,"Channel 0 Suppression"},{13,"Channel 1 Suppression"},{14,"Channel 2 Suppression"},{15,"Silver Screen (Monochrome)"},{16,"Sepia Gold"},{17,"Classic Photographic"},{18,"Muted Colour"},{19,"Vivid Natural"},{20,"Technicolor"},{21,"OLED Cinema"},{22,"1920s Cinema"},{23,"Old West"},{24,"Flavour Country"},{25,"Acid Trip"},{26,"Technicolor Noir"},{27,"Bleach Bypass"},{28,"Kodachrome"},{29,"Pastel Cinema"},{30,"Midnight Blue"},{31,"Emerald Cinema"},{32,"Silver Gelatin"},{33,"Cinematic Teal & Orange"},{34,"Velvia"},{kCinematicDetail,"Cinematic Detail"},{kCinematicMatrix,"Cinematic Matrix"},{kCinematicTone,"Cinematic Tone"},{kCinematicTonalDepth,"Cinematic Tonal Depth"},{kCinematicHighlightDepth,"Cinematic Highlight Depth"},{kCinematicShadowDepth,"Cinematic Shadow Depth"},{kCinematicCombinedDepth,"Cinematic Combined Depth"},{kCinematicFinalDepth,"Cinematic Final Depth"},{kCinematicFinalDeep,"Cinematic Final Deep"},{kCinematicFinalDeepII,"Cinematic Final Deep II"},{kCinematicFinalDeepColour,"Cinematic Final Deep II Colour"},{kCinematicFinalDeepNeutral,"Cinematic Final Deep II Neutral"},{kCinematicFinalDeepGentle,"Cinematic Final Deep II Gentle"},{kCinematicFinalDeepRich,"Cinematic Final Deep II Rich"},{kCinematicFinalDeepHighlight,"Cinematic Final Deep II Highlights"}};
  void OnColourChanged(ConfigItemMultipleValues*,uint32_t value) { std::lock_guard<std::mutex> lock(colourLifecycleMutex); if(validColour(value)){pendingColour=value;desiredColour=value;colourPending=true;} }
 
+// Native HDMI HD range experiment. Based on the TVE format/AVI locations
+// documented by Masana1/full-rgb-tv-wiiu (GPL-3.0), commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0.
+// No display-controller, DMCU, or vWii-specific register writes.
+// Requested is the menu choice; saved is the committed persistent preference.
+static uint32_t rgbRequested=0, rgbSaved=0;
+static bool rgbInspectNext=false;
+static bool rgbArmed=false, rgbOwned=false;
+static bool rgbApplyPending=false,rgbApplyAfterLaunch=false;
+static uint32_t rgbOwnedFormat=0, rgbOwnedAVI=0, rgbStatePtr=0;
+static bool rgbActivationAttempted=false;
+static char rgbOutputStatus[128]{};
+static const char* rgbStatus="HDMI range: Stock";
+static constexpr WUPSConfigItemMultipleValues::ValuePair rgbOptions[]={
+    {0,"Stock"},{1,"Inspect TVE (read-only)"},{2,"Full RGB 0-255 (HD)"}
+};
+static bool nativeHD(uint32_t res){
+    return res==AVM_TV_RESOLUTION_720P || res==AVM_TV_RESOLUTION_1080P || res==AVM_TV_RESOLUTION_1080I;
+}
+static void OnRGBChanged(ConfigItemMultipleValues*,uint32_t value){
+    std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+    if(value<=2) rgbRequested=value;
+}
+// RAM-only checkpoints in this probe. Do not rewrite Aroma config for tracing.
+static char rgbTraceBuffer[8192]{};
+static bool rgbTrace(const char* stage,uint32_t a=0,uint32_t b=0,bool reset=false){
+    if(reset) rgbTraceBuffer[0]='\0';
+    const size_t used=std::strlen(rgbTraceBuffer);
+    if(used>=sizeof(rgbTraceBuffer)-1) return false;
+    const int n=std::snprintf(rgbTraceBuffer+used,sizeof(rgbTraceBuffer)-used,
+        "%s  a=%08lX b=%08lX\n",stage,static_cast<unsigned long>(a),static_cast<unsigned long>(b));
+    return n>=0 && static_cast<size_t>(n)<sizeof(rgbTraceBuffer)-used;
+}
+static bool rgbReadTrace(uint32_t address,uint32_t& value){
+    if(!rgbTrace("address validation begin",address)) return false;
+    const bool valid=address && OSIsAddressValid(address) && !(address&3u);
+    if(!rgbTrace("address validation result",address,valid) || !valid) return false;
+    if(!rgbTrace("word read begin",address)) return false;
+    value=*reinterpret_cast<volatile const uint32_t*>(address);
+    return rgbTrace("word read result",address,value);
+}
+static uint32_t rgbImpl(OSDynLoad_Module module,const char* name){
+    void* p=nullptr;
+    if(!rgbTrace(name)) return 0;
+    const int32_t rc=OSDynLoad_FindExport(module,OS_DYNLOAD_EXPORT_FUNC,name,&p);
+    uint32_t a=reinterpret_cast<uint32_t>(p);
+    if(!rgbTrace("export result",static_cast<uint32_t>(rc),a) || rc!=0 || !a) return 0;
+    uint32_t op=0;
+    if(!rgbReadTrace(a,op)) return 0;
+    if((op&0xFC000002u)==0x48000000u){
+        a+=static_cast<int32_t>((op&0x03FFFFFCu)<<6)>>6;
+        if(!rgbTrace("relative branch target",a)) return 0;
+    }
+    if(!rgbTrace("impl validation begin",a)) return 0;
+    const bool valid=OSIsAddressValid(a);
+    if(!rgbTrace("impl validation result",a,valid)) return 0;
+    return valid?a:0;
+}
+// Kernel copy and cache maintenance sequence from Masana1/full-rgb-tv-wiiu
+// (GPL-3.0, commit 0bf1471864c49fca1e0faaf3d1c154a8524fb2e0).
+extern "C" void QRKernelCopy(uint32_t dst,uint32_t src,uint32_t size);
+asm(".globl QRKernelCopy\nQRKernelCopy:\nli 0, 0x2500\nsc\nblr\n");
+static bool rgbWriteTrace(uint32_t address,uint32_t expected,uint32_t value,bool rollback=false){
+    uint32_t observed=0;
+    if(!address || !OSIsAddressValid(address) || (address&3u)) return false;
+    observed=*reinterpret_cast<volatile const uint32_t*>(address);
+    if(observed==value) return true;
+    if(observed!=expected) return false;
+    if(!rgbTrace("PATCH effective address and expected word",address,expected) && !rollback) return false;
+    if(!rgbTrace("PATCH OSEffectiveToPhysical destination BEGIN",address) && !rollback) return false;
+    const uint32_t dst=OSEffectiveToPhysical(address);
+    if(!rgbTrace("PATCH OSEffectiveToPhysical destination END",dst) && !rollback) return false;
+    if(!dst) return false;
+    alignas(32) uint32_t srcBuf[8]={value};
+    if(!rgbTrace("PATCH source DCFlushRange BEGIN",reinterpret_cast<uint32_t>(srcBuf),value) && !rollback) return false;
+    DCFlushRange(srcBuf,sizeof(srcBuf));
+    if(!rgbTrace("PATCH source DCFlushRange END") && !rollback) return false;
+    const uint32_t src=OSEffectiveToPhysical(reinterpret_cast<uint32_t>(srcBuf));
+    if(!src) return false;
+    if(!rgbTrace("PATCH KernelCopyData BEGIN",dst,src) && !rollback) return false;
+    QRKernelCopy(dst,src,sizeof(uint32_t));
+    rgbTrace("PATCH KernelCopyData END",address,value);
+    void* aligned=reinterpret_cast<void*>(address&~31u);
+    rgbTrace("PATCH destination DCFlushRange BEGIN",reinterpret_cast<uint32_t>(aligned));
+    DCFlushRange(aligned,32);
+    asm volatile("sync; isync" ::: "memory");
+    rgbTrace("PATCH ICInvalidateRange BEGIN",reinterpret_cast<uint32_t>(aligned));
+    ICInvalidateRange(aligned,32);
+    asm volatile("sync; isync" ::: "memory");
+    rgbTrace("PATCH instruction readback BEGIN",address);
+    observed=*reinterpret_cast<volatile const uint32_t*>(address);
+    rgbTrace("PATCH instruction readback END",address,observed);
+    return observed==value;
+}
+static bool restoreNativeRGB(){
+    if(!rgbOwned) return true;
+    rgbTrace("PATCH rollback BEGIN");
+    const bool avi=rgbWriteTrace(rgbOwnedAVI,0x39000018u,0x39000010u,true);
+    const bool format=rgbWriteTrace(rgbOwnedFormat,0x39800005u,0x39800004u,true);
+    rgbTrace("PATCH rollback END",format,avi);
+    if(avi && format){rgbOwned=false;rgbOwnedAVI=rgbOwnedFormat=rgbStatePtr=0;rgbActivationAttempted=false;return true;}
+    rgbStatus="HDMI range: rollback failed - power off";return false;
+}
+static bool inspectNativeRGB(bool apply){
+    OSDynLoad_Module module{};
+    if(!rgbTrace("OSDynLoad_Acquire tve.rpl BEGIN")){
+        rgbStatus="TVE probe: Aroma trace storage unavailable";return false;
+    }
+    const int32_t rc=OSDynLoad_Acquire("tve.rpl",&module);
+    if(!rgbTrace("OSDynLoad_Acquire tve.rpl END",static_cast<uint32_t>(rc),reinterpret_cast<uint32_t>(module)) || rc!=0 || !module){
+        rgbStatus="TVE probe: module or trace unavailable";
+        if(rc==0 && module) OSDynLoad_Release(module);
+        return false;
+    }
+    const uint32_t impl=rgbImpl(module,"TVESetForceRGBMode");
+    uint32_t first=0,second=0;
+    bool ok=false;
+    if(!impl || !rgbReadTrace(impl,first) || !rgbReadTrace(impl+4,second)){
+        rgbStatus="TVE probe: export unavailable";
+    }else if((first&0xFFFF0000u)!=0x3D800000u ||
+       ((second&0xFFFF0000u)!=0x906C0000u && (second&0xFFFF0000u)!=0x918C0000u)){
+        rgbStatus="TVE probe: unexpected export signature";
+    }else{
+        const uint32_t delta=impl-0x020165FCu;
+        const uint32_t format=delta+0x020166B4u, avi=delta+0x02016944u;
+        uint32_t f=0,av=0;
+        bool stockHD=false, fullHD=false, nativeMode=false;
+        rgbTrace("native HD format and AVI instructions",format,avi);
+        if(!rgbReadTrace(format,f)||!rgbReadTrace(avi,av)){
+            rgbStatus="TVE probe: instruction addresses unavailable";
+        }else{
+            rgbTrace("native HD observed words",f,av);
+            if(f==0x39800004u && av==0x39000010u){
+                rgbStatus="TVE probe: both stock instructions verified";ok=true;
+            }else if(f==0x39800005u && av==0x39000018u){
+                rgbStatus="TVE probe: both full instructions already present";ok=true;
+            }else rgbStatus="TVE probe: unexpected or mixed instruction words";
+        }
+        // Known instruction signature only; never scan or blindly dereference RAM.
+        uint32_t hi=0,lo=0;
+        if(rgbReadTrace(delta+0x02000F58u,hi) && rgbReadTrace(delta+0x02000F60u,lo) &&
+           (hi&0xFFFF0000u)==0x3C800000u && (lo&0xFFFF0000u)==0x80840000u){
+            const uint32_t ptr=((hi&0xFFFFu)<<16)+static_cast<int16_t>(lo&0xFFFFu);
+            uint32_t state=0;
+            if(rgbReadTrace(ptr,state) && state && state<=0xFFFFFF00u){
+                rgbStatePtr=ptr;
+                rgbTrace("TVE state base",state);
+                uint32_t status=0,inFmt=0,outFmt=0,aviWord=0;
+                if(rgbReadTrace(state,status) && status==6u){
+                    if(rgbReadTrace(state+0x78,inFmt) && rgbReadTrace(state+0x7C,outFmt)){
+                        stockHD=inFmt==5u && outFmt==4u;
+                        rgbTrace("HDMI input/output formats",inFmt,outFmt);
+                    }
+                    if(rgbReadTrace(state+0xA4,aviWord)){
+                        rgbTrace("HDMI AVI PB1/PB2/PB3 packed",aviWord);
+                        fullHD=inFmt==5u && outFmt==5u && (aviWord&0x00000C00u)==0x00000800u;
+                    }
+                }
+            }
+        }else rgbTrace("TVE state pointer signature refused");
+        const uint32_t setAll=rgbImpl(module,"TVESetAll");
+        uint32_t modeHi=0,modeLo=0;
+        if(setAll && rgbReadTrace(setAll+0x28,modeHi) && rgbReadTrace(setAll+0x2C,modeLo) &&
+           (modeHi&0xFFFF0000u)==0x3F600000u && (modeLo&0xFFFF0000u)==0x841B0000u){
+            const uint32_t mode=((modeHi&0xFFFFu)<<16)+static_cast<int16_t>(modeLo&0xFFFFu)+8;
+            uint32_t value=0;
+            if(rgbReadTrace(mode,value)){
+                nativeMode=value==2u;
+                rgbTrace("TVE cached colour mode",mode,value);
+            }
+        }else rgbTrace("TVE colour mode signature refused");
+        if(apply){
+            ok=false;
+            if((stockHD || fullHD) && nativeMode && f==0x39800004u && av==0x39000010u && rgbTrace("PATCH preflight PASS",format,avi)){
+                rgbOwned=true;rgbOwnedFormat=format;rgbOwnedAVI=avi;
+                if(rgbWriteTrace(format,0x39800004u,0x39800005u) &&
+                   rgbWriteTrace(avi,0x39000010u,0x39000018u)){
+                    ok=true;rgbActivationAttempted=false;rgbStatus="HDMI range: both instruction patches verified";
+                }else if(restoreNativeRGB()) rgbStatus="HDMI range: patch failed - stock restored";
+            }else rgbStatus="HDMI range: patch preflight refused";
+        }
+    }
+    void* query=nullptr;
+    if(rgbTrace("TVEIsForceRGBEnable lookup begin")){
+        const int32_t q=OSDynLoad_FindExport(module,OS_DYNLOAD_EXPORT_FUNC,"TVEIsForceRGBEnable",&query);
+        rgbTrace("TVEIsForceRGBEnable lookup result",static_cast<uint32_t>(q),reinterpret_cast<uint32_t>(query));
+    }
+    rgbTrace("OSDynLoad_Release BEGIN");
+    OSDynLoad_Release(module);
+    rgbTrace("OSDynLoad_Release END");
+    rgbTrace("PROBE COMPLETE",ok);
+    return ok;
+}
+
+// Avoid unnecessary HDMI reconfiguration if the next title already has full output.
+static bool rgbLiveFull(){
+    if(!rgbStatePtr || !OSIsAddressValid(rgbStatePtr)) return false;
+    const uint32_t state=*reinterpret_cast<volatile const uint32_t*>(rgbStatePtr);
+    if(!state || state>0xFFFFFF00u || !OSIsAddressValid(state) ||
+       !OSIsAddressValid(state+0x78) || !OSIsAddressValid(state+0x7C) || !OSIsAddressValid(state+0xA6))return false;
+    return *reinterpret_cast<volatile const uint32_t*>(state)==6u &&
+           *reinterpret_cast<volatile const uint32_t*>(state+0x78)==5u &&
+           *reinterpret_cast<volatile const uint32_t*>(state+0x7C)==5u &&
+           (*reinterpret_cast<volatile const uint8_t*>(state+0xA6)&0x0Cu)==0x08u;
+}
+
+// Inspect the already-resolved live TVE state only when the menu is reopened.
+static void updateRGBOutputStatus(){
+    if(!rgbOwned || !rgbActivationAttempted || !rgbStatePtr || !OSIsAddressValid(rgbStatePtr)) return;
+    uint32_t state=*reinterpret_cast<volatile const uint32_t*>(rgbStatePtr);
+    if(!state || state>0xFFFFFF00u || !OSIsAddressValid(state) ||
+       !OSIsAddressValid(state+0x78) || !OSIsAddressValid(state+0x7C) || !OSIsAddressValid(state+0xA6)){
+        rgbStatus="HDMI range: live state unavailable";return;
+    }
+    const uint32_t status=*reinterpret_cast<volatile const uint32_t*>(state);
+    const uint32_t in=*reinterpret_cast<volatile const uint32_t*>(state+0x78);
+    const uint32_t out=*reinterpret_cast<volatile const uint32_t*>(state+0x7C);
+    const uint8_t avi=*reinterpret_cast<volatile const uint8_t*>(state+0xA6);
+    const bool full=status==6u && in==5u && out==5u && (avi&0x0Cu)==0x08u;
+    std::snprintf(rgbOutputStatus,sizeof(rgbOutputStatus),"HDMI range: %s (in=%lu out=%lu AVI=%02X)",
+        full?"FULL VERIFIED":"not full yet",static_cast<unsigned long>(in),static_cast<unsigned long>(out),static_cast<unsigned>(avi));
+    rgbStatus=rgbOutputStatus;
+}
+
+// Native RGB scanout research. AMD RV630 D1COLOR_SPACE_CONVERT[1:0]:
+// 0=no subsampling, 1=two-tap average, 2=even-pixel tap, 3=odd-pixel tap.
+// Only select mode 0. This does not prove upstream pixel preservation.
+static constexpr uintptr_t chromaReg=0xFC20613Cu,chromaBandReg=0xFC2065C0u;
+static constexpr uint32_t chromaBandBit=0x01000000u,chromaNoSubsampling=0u;
+static unsigned chromaRequested=0,chromaOwned=0;
+static bool chromaFault=false,chromaPending=false;
+// Only fields actually modified by this plugin require recovery.
+static bool chromaModeDirty=false,chromaBandDirty=false;
+static uint32_t chromaSavedMode=0,chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0;
+static const char* chromaStatus="Chroma: Stock";
+static constexpr WUPSConfigItemMultipleValues::ValuePair chromaOptions[]={
+ {0,"Stock"},{1,"Chroma Precision (no subsampling)"},{2,"Chroma Precision + Band Bypass"}
+};
+static bool chromaFrameBoundary(){
+ const auto until=OSGetTime()+OSMillisecondsToTicks(50);
+ bool sawActive=false;
+ do{
+  const uint32_t line=rd(0xFC2060A0u)&0x1FFFu;
+  if(line>3u && line<8191u)sawActive=true;
+  else if(sawActive && line<=3u)return true;
+ }while(OSGetTime()<until);
+ return false;
+}
+static bool chromaPipeline(){
+ return rd(0xFC206100u)==1u && rd(0xFC206104u)==0x00100002u &&
+        rd(0xFC207080u)==1u && rd(0xFC207098u)==0xDu;
+}
+static bool chromaGeometry(AVMTvResolution res){
+ if(!chromaPipeline())return false;
+ const uint32_t en=rd(EN),viewport=rd(0xFC206584u),band=rd(chromaBandReg);
+ if(res==AVM_TV_RESOLUTION_720P)
+  return en==0u && viewport==0x050002D0u && band==0u && !scalerActive;
+ if(res!=AVM_TV_RESOLUTION_1080P)return false;
+ // Native 1080p, no scaling; allow the existing band-bypass bit.
+ if(en==0u && viewport==0x07800438u)
+  return !scalerActive && (band & ~chromaBandBit)==0u;
+ // Known 720p->1080p scaler layout. Preserve nearest and custom filters.
+ if(en!=1u || viewport!=0x050002D0u ||
+    rd(0xFC2065B4u)!=0x00AAAAA0u || rd(0xFC2065C4u)!=0x00AAAAA0u ||
+    rd(0xFC2065A4u)!=0u)return false;
+ if(nearestActive)
+  return scalerActive && rd(H)==1u && band==0x01000001u && rd(TAP)==0x303u;
+ if(!geometryOK())return false;
+ if(scalerActive)
+  return rd(TAP)==0x705u && rd(HP0)==0x4D400u && rd(HP1)==0x4D400u && rd(VP0)==0x3D400u;
+ return rd(TAP)==0x303u && rd(HP0)==0x2D400u && rd(HP1)==0x2D400u && rd(VP0)==0x2D400u;
+}
+static bool chromaOwnedGeometry(){
+ return chromaPipeline() && rd(EN)==chromaOwnedEN && rd(0xFC206584u)==chromaOwnedViewport &&
+        rd(H)==chromaOwnedH && rd(TAP)==chromaOwnedTap;
+}
+static bool restoreNativeChroma(){
+ if(!chromaOwned)return !chromaFault;
+ auto release=[&](){
+  chromaOwned=0;chromaModeDirty=false;chromaBandDirty=false;
+  chromaFault=false;chromaStatus="Chroma: Stock";return true;
+ };
+ // An already-correct preset has no hardware ownership to hand back.
+ if(!chromaModeDirty && !chromaBandDirty)return release();
+ auto restored=[&](){return (!chromaModeDirty || rd(chromaReg)==chromaSavedMode) &&
+                             (!chromaBandDirty || rd(chromaBandReg)==chromaSavedBand);};
+ auto known=[&](){return (!chromaModeDirty || rd(chromaReg)==chromaNoSubsampling || rd(chromaReg)==chromaSavedMode) &&
+                          (!chromaBandDirty || rd(chromaBandReg)==chromaSavedBand || rd(chromaBandReg)==chromaTargetBand);};
+ if(restored())return release();
+ if(!chromaOwnedGeometry() || !known()){
+  chromaFault=true;chromaStatus="Chroma: restore refused - reboot";return false;
+ }
+ // Never write on a failed synchronization attempt.
+ if(!chromaFrameBoundary()){
+  chromaFault=true;chromaStatus="Chroma: restore sync timeout - reboot";return false;
+ }
+ if(restored())return release();
+ if(!chromaOwnedGeometry() || !known()){
+  chromaFault=true;chromaStatus="Chroma: changed - reboot";return false;
+ }
+ if(chromaBandDirty && rd(chromaBandReg)==chromaTargetBand)
+  wr(chromaBandReg,chromaSavedBand);
+ if(chromaModeDirty && rd(chromaReg)==chromaNoSubsampling)
+  wr(chromaReg,chromaSavedMode);
+ if(restored())return release();
+ chromaFault=true;chromaStatus="Chroma: restore failed - reboot";
+ return false;
+}
+static bool applyNativeChroma(unsigned mode){
+ if(!restoreNativeChroma())return false;
+ if(mode==0u){chromaStatus="Chroma: Stock";return true;}
+ AVMTvResolution res{}; AVMTvAspectRatio aspect{}; TVEPort port{};
+ if(mode>2u || !foregroundOwned || exitRequested || recoveryFailed ||
+    !AVMGetTVScanMode(&res) || !AVMGetTVAspectRatio(&aspect) || !AVMGetCurrentPort(&port) ||
+    aspect!=AVM_TV_ASPECT_RATIO_16_9 || port!=TVE_PORT_HDMI ||
+    !chromaGeometry(res) || rd(chromaReg)>3u){
+  chromaStatus="Chroma: requires known 720p / 1080p HDMI layout";return false;
+ }
+ const uint32_t savedBand=rd(chromaBandReg),savedMode=rd(chromaReg);
+ const uint32_t targetBand=mode==2u?savedBand|chromaBandBit:savedBand;
+ const bool needsWrite=savedMode!=chromaNoSubsampling || targetBand!=savedBand;
+ // This register is shared with the vertical scaler. Do not force its
+ // bypass bit on a native raster with the scaler disabled.
+ if(rd(EN)==0u && targetBand!=savedBand){
+  chromaStatus="Chroma: band bypass unavailable on native raster";return false;
+ }
+ if(savedMode>3u || (needsWrite && !chromaFrameBoundary()) || !chromaGeometry(res) || rd(chromaReg)!=savedMode || rd(chromaBandReg)!=savedBand){
+  chromaStatus="Chroma: frame/stock guard refused";return false;
+ }
+ chromaOwnedEN=rd(EN);chromaOwnedViewport=rd(0xFC206584u);chromaOwnedH=rd(H);chromaOwnedTap=rd(TAP);
+ chromaSavedMode=savedMode;chromaSavedBand=savedBand;
+ chromaTargetBand=targetBand;
+ chromaOwned=mode;
+ chromaModeDirty=savedMode!=chromaNoSubsampling;
+ chromaBandDirty=targetBand!=savedBand;
+ if(chromaModeDirty)wr(chromaReg,chromaNoSubsampling);
+ if(chromaBandDirty)wr(chromaBandReg,chromaTargetBand);
+ if(rd(chromaReg)!=chromaNoSubsampling || rd(chromaBandReg)!=chromaTargetBand){
+  if(restoreNativeChroma())chromaStatus="Chroma: rejected - stock restored";
+  return false;
+ }
+ chromaStatus=mode==2u?"Chroma: subsampling off / band bypass verified": "Chroma: subsampling off (register verified)";
+ return true;
+}
+// Both menu entry points use the same guarded, one-shot application.
+static void applyPendingChroma(){
+ if(!chromaPending)return;
+ chromaPending=false;
+ if(!foregroundOwned || exitRequested){chromaStatus="Chroma: select during gameplay";return;}
+ applyNativeChroma(chromaRequested);
+}
+static void OnChromaChanged(ConfigItemMultipleValues*,uint32_t value){
+ std::lock_guard<std::mutex> lock(colourLifecycleMutex);
+ if(value<=2u){chromaRequested=value;chromaPending=true;}
+}
+// Coordinate shared hardware ownership outside the quick-menu implementation.
+// The release scaler engine and its selection contract are unchanged.
+static bool applyScaler(unsigned filter){
+    const unsigned oldChroma=chromaOwned;
+    if(chromaFault || (oldChroma && !restoreNativeChroma())){
+        filterStatus="Chroma restore refused - reboot";return false;
+    }
+    const bool ok=applyScalerBaseline(filter);
+    if(oldChroma && !chromaPending && !recoveryFailed && !auxDirty){
+        if(!applyNativeChroma(oldChroma)) chromaRequested=chromaOwned;
+    }
+    return ok;
+}
 constexpr AVMTvResolution kDefaultResolution = AVM_TV_RESOLUTION_720P;
 constexpr uint32_t k480p43 = 0x100u; // Menu only, never passed to AVM.
 uint32_t gCurrentResolution = kDefaultResolution;
@@ -752,7 +1201,14 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
     // Suppress outgoing reapplication before restoring any custom state.
     gRelaunchTitleId = OSGetTitleID();
     gApplyOnMenuClose = true;
-    if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+    // Full RGB is HD-only. Do not send an owned HD patch through an SD switch.
+    if(!nativeHD(gPendingResolution) && (rgbRequested==2u || rgbOwned)){
+        gApplyOnMenuClose=false;gRelaunchTitleId=0;
+        rgbStatus="HDMI range: apply Stock at HD before switching to SD";
+        return;
+    }
+    if(gPendingResolution==gCurrentResolution)return; // No relaunch, no scaler teardown.
+    if(chromaFault || (chromaOwned && (!foregroundOwned || !restoreNativeChroma())) || exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
@@ -761,9 +1217,45 @@ void OnApplyAndRelaunchToggled(ConfigItemBoolean* item, bool value)
 }
 
 
+// Save the preference only; never persist patch addresses or hardware state.
+static bool stageRGBPreference(){
+    if(rgbRequested==1u){
+        rgbInspectNext=true;rgbArmed=true;rgbApplyPending=false;
+        rgbStatus="HDMI range: inspection staged for next title";
+        return true;
+    }
+    const uint32_t next=rgbRequested;
+    const bool changed=next!=rgbSaved;
+    if(changed){
+        if(WUPSStorageAPI_StoreU32(nullptr,"hdmiRange",next)!=WUPS_STORAGE_ERROR_SUCCESS ||
+           WUPSStorageAPI_SaveStorage(false)!=WUPS_STORAGE_ERROR_SUCCESS){
+            rgbStatus="HDMI range: preference save failed";
+            return false;
+        }
+        rgbSaved=next;
+    }
+    rgbInspectNext=false;
+    if(next==2u){
+        rgbArmed=true;rgbApplyPending=true;
+        rgbStatus=(rgbOwned && rgbActivationAttempted && rgbLiveFull())?
+            "HDMI range: FULL VERIFIED / saved":"HDMI range: Full RGB saved - next title";
+    }else if(changed || rgbOwned){
+        rgbArmed=true;rgbApplyPending=true;
+        rgbStatus="HDMI range: Stock saved - next title";
+    }else{
+        rgbArmed=false;rgbApplyPending=false;
+        rgbStatus="HDMI range: Stock";
+    }
+    return true;
+}
+
 // Persist selections only, never hardware snapshots.
 static uint32_t savedProfiles=0xffffffffu;
 static void loadProfiles(){
+    uint32_t range=0;
+    if(WUPSStorageAPI_GetU32(nullptr,"hdmiRange",&range)==WUPS_STORAGE_ERROR_SUCCESS && range==2u){
+        rgbSaved=rgbRequested=2u;rgbStatus="HDMI range: Full RGB saved - awaiting title";
+    }
     uint32_t value=0;
     if(WUPSStorageAPI_GetU32(nullptr,"displayProfiles",&value)==WUPS_STORAGE_ERROR_SUCCESS &&
        (value>>8)<=24 && (validColour(value&255u) || (value&255u)==35u)){
@@ -783,7 +1275,8 @@ static void saveProfiles(){
 static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
 static uint32_t overlayHeld=0;
-static NotificationModuleHandle overlayHandles[2]{};
+static constexpr unsigned overlayRows=3;
+static NotificationModuleHandle overlayHandles[overlayRows]{};
 static int overlayRequest=0;
 static bool overlayChordHeld=false;
 static bool compactOverlay(){
@@ -791,7 +1284,13 @@ static bool compactOverlay(){
     return id==0x0005000010110100ULL || id==0x0005000010110600ULL || id==0x0005000010136400ULL;
 }
 static void overlayText(unsigned row,char* out,size_t n){
-    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone"};
+    if(row==2u){
+        const char* name=chromaRequested==2u?"Precision + Band Bypass":chromaRequested==1u?"Precision (no subsampling)":"Stock";
+        if(chromaFault || chromaRequested!=chromaOwned) std::snprintf(out,n,"%c Chroma: %s (%.64s)",overlayRow==row?'>':' ',name,chromaStatus);
+        else std::snprintf(out,n,"%c Chroma: %s",overlayRow==row?'>':' ',name);
+        return;
+    }
+    static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth","Cinematic Shadow Depth","Cinematic Combined Depth","Cinematic Final Depth","Cinematic Final Deep","Cinematic Final Deep II","Cinematic Final Deep II Colour","Cinematic Final Deep II Neutral","Cinematic Final Deep II Gentle","Cinematic Final Deep II Rich","Cinematic Final Deep II Highlights"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
     std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
@@ -799,7 +1298,7 @@ static void overlayText(unsigned row,char* out,size_t n){
 static void closeOverlay(){
     overlayOpen=false; overlayRequest=0;
     float delay=0;
-    for(int i=1;i>=0;--i) if(overlayHandles[i]){
+    for(int i=int(overlayRows)-1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
         overlayHandles[i]=0; delay+=0.04f;
     }
@@ -809,7 +1308,7 @@ static void refreshOverlay(){
     if(compactOverlay()){
         overlayText(overlayRow,line,sizeof(line));
         if(overlayHandles[0]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[0],line);
-    }else for(unsigned i=0;i<2;i++){
+    }else for(unsigned i=0;i<overlayRows;i++){
         overlayText(i,line,sizeof(line));
         if(overlayHandles[i]) NotificationModule_UpdateDynamicNotificationText(overlayHandles[i],line);
     }
@@ -819,7 +1318,7 @@ static void toggleOverlay(){
     if(overlayOpen){closeOverlay();return;}
     overlayRow=0;overlayHeld=0;
     char line[128]{};
-    for(int i=compactOverlay()?0:1;i>=0;--i){
+    for(int i=compactOverlay()?0:int(overlayRows)-1;i>=0;--i){
         overlayText(i,line,sizeof(line));
         if(NotificationModule_AddDynamicNotification(line,&overlayHandles[i])!=NOTIFICATION_MODULE_RESULT_SUCCESS){closeOverlay();return;}
     }
@@ -837,6 +1336,11 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
         root.add(WUPSConfigItemStub::Create(colourStatus));
+        updateRGBOutputStatus();
+        root.add(WUPSConfigItemStub::Create(rgbStatus));
+        root.add(WUPSConfigItemStub::Create(chromaStatus));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma / 4:4:4 research (720p / 1080p)",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI Range (Apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("scaler"),"TV Hardware Filter (experimental)",0,pendingFilter,std::span<const WUPSConfigItemMultipleValues::ValuePair>(filterOptions),OnFilterChanged));
 
@@ -850,7 +1354,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
         root.add(WUPSConfigItemBoolean::Create(
             std::optional<const std::string>("apply_relaunch"),
-            "Apply Resolution & Restart Game",
+            "Apply (restart only if resolution changes)",
             false,
             false,
             OnApplyAndRelaunchToggled));
@@ -868,6 +1372,12 @@ void ConfigMenuClosedCallback()
     std::lock_guard<std::mutex> lock(colourLifecycleMutex);
     colourMenuOpen=false;
     if(!incomingDisplayPending) colourChecks=0;
+    // Same resolution: save/arm HDMI preference without forcing a relaunch.
+    // Keep the ordinary live colour/sharpness/chroma close path unchanged.
+    if(gApplyOnMenuClose && gPendingResolution==gCurrentResolution){
+        gApplyOnMenuClose=false;gRelaunchTitleId=0;
+        stageRGBPreference();
+    }
     if (!gApplyOnMenuClose)
     {
         // HOME may resume without a fresh application-start callback.
@@ -879,14 +1389,16 @@ void ConfigMenuClosedCallback()
             else { colourQueued=false; colourStatus="Colour: exit in progress"; }
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
+        applyPendingChroma();
         return;
     }
     colourQueued=false; colourPending=false;
+    chromaRequested=0;chromaPending=false;
     if(filterPending) desiredFilter=pendingFilter;
     filterPending=false;
     // Resolution switching does not require scaler foreground ownership
     // when no custom hardware state needs restoration.
-    if(exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
+    if(chromaFault || (chromaOwned && (!foregroundOwned || !restoreNativeChroma())) || exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
        (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
@@ -901,13 +1413,23 @@ void ConfigMenuClosedCallback()
     const uint64_t titleId = gRelaunchTitleId;
     gRelaunchTitleId = 0;
 
-    if (!SetResolution(static_cast<uint32_t>(gPendingResolution)))
-    {
+    // Actual resolution change retains the existing AVM + relaunch path.
+    // The saved RGB preference survives the outgoing title's rollback.
+    if(!nativeHD(gPendingResolution) && (rgbRequested==2u || rgbOwned)){
+        rgbStatus="HDMI range: apply Stock at HD before switching to SD";
+        exitRequested=false;
+        return;
+    }
+    if(!SetResolution(static_cast<uint32_t>(gPendingResolution))){
         exitRequested=false;
         filterStatus="Resolution apply failed (AVM)";
         return;
     }
-
+    if(!stageRGBPreference()){
+        // Resolution has already changed: allow its normal relaunch so the
+        // title uses the new raster. Do not discard the last saved preference.
+        rgbRequested=rgbSaved;
+    }
     if (titleId != 0)
     {
         SYSLaunchTitle(titleId);
@@ -934,7 +1456,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC1"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC2"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -946,6 +1468,32 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
+    chromaRequested=0;chromaPending=false;
+    if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
+    if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
+    else if(!chromaFault)chromaStatus="Chroma: Stock";
+    // Every ordinary title launch, as well as an explicit resolution
+    // relaunch, consumes the saved RGB preference. Patch only at title start.
+    const bool armed=rgbArmed;
+    const bool inspect=rgbInspectNext;
+    const bool applyStock=armed && rgbApplyPending && rgbSaved==0u;
+    rgbArmed=false;rgbInspectNext=false;rgbApplyPending=false;
+    rgbApplyAfterLaunch=false;
+    rgbRequested=rgbSaved;
+    if(rgbOwned){
+        rgbStatus="HDMI range: previous patch unresolved - power off";
+    }else if(inspect){
+        rgbTrace("APPLICATION START - inspection requested",0,0,true);
+        inspectNativeRGB(false);
+    }else if(rgbSaved==2u && nativeHD(gCurrentResolution)){
+        rgbTrace("APPLICATION START - saved full range",gCurrentResolution,2u,true);
+        if(inspectNativeRGB(true))rgbApplyAfterLaunch=true;
+        // Keep saved preference if a particular title refuses the guard.
+    }else if(applyStock && nativeHD(gCurrentResolution)){
+        rgbApplyAfterLaunch=true;rgbStatus="HDMI range: Stock staged";
+    }else if(rgbSaved==2u){
+        rgbStatus="HDMI range: Full RGB saved - HD required";
+    }else rgbStatus="HDMI range: Stock";
     if(colourActive) colourFault=true;
     colourStatus="Colour: awaiting foreground verification";
     pendingColour=desiredColour; colourPending=false; colourQueued=desiredColour!=0;
@@ -960,11 +1508,23 @@ ON_ACQUIRED_FOREGROUND()
     armColourChecks();
     foregroundOwned=true;
     exitRequested=false;
+    // One-shot HDMI reconfiguration after the new title owns foreground.
+    // Never retry, toggle intermediate modes, or call TVE from the Aroma menu.
+    if(rgbApplyAfterLaunch){
+        rgbApplyAfterLaunch=false;
+        if(nativeHD(gCurrentResolution) && (rgbSaved==0u || (rgbSaved==2u && rgbOwned))){
+            const bool alreadyFull=rgbOwned && rgbLiveFull();
+            const bool ok=alreadyFull || AVMSetTVScanResolution(static_cast<AVMTvResolution>(gCurrentResolution))==0;
+            rgbActivationAttempted=ok && rgbOwned;
+            rgbStatus=ok?(rgbOwned?"HDMI range: reapplied - reopen for verification":"HDMI range: Stock reapplied"):"HDMI range: reapply failed";
+            if(rgbActivationAttempted)updateRGBOutputStatus();
+        }else rgbStatus="HDMI range: reapply refused";
+    }
     if(colourFault || colourActive) recoverColourAtForeground();
     if(colourQueued && !gApplyOnMenuClose && !exitRequested && !colourFault) {
         colourQueued=false; applyColour(pendingColour);
     }
-    if(!gApplyOnMenuClose && !exitRequested && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+    if(!gApplyOnMenuClose && !exitRequested && !chromaOwned && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
@@ -976,7 +1536,12 @@ ON_APPLICATION_REQUESTS_EXIT()
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     exitRequested=true;
     filterPending=false;
-    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    if(chromaOwned && foregroundOwned)restoreNativeChroma();
+    chromaRequested=0;chromaPending=false;
+    if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
+    if(rgbOwned){
+        if(restoreNativeRGB())rgbStatus=rgbSaved==2u?"HDMI range: Full RGB saved - next title":"HDMI range: Stock";
+    }
     lock.unlock();
     saveProfiles();
 }
@@ -988,7 +1553,9 @@ ON_RELEASE_FOREGROUND()
     if(!colourPending) {pendingColour=desiredColour;colourQueued=desiredColour!=0;}
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
-    if(foregroundOwned && scalerActive && !restoreScaler()) recoveryFailed=true;
+    if(chromaOwned && foregroundOwned)restoreNativeChroma();
+    chromaRequested=0;chromaPending=false;
+    if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
 }
@@ -1003,6 +1570,9 @@ ON_APPLICATION_ENDS()
     colourStatus="Colour: awaiting foreground verification";
     foregroundOwned=false; exitRequested=true;
     if(scalerActive) recoveryFailed=true;
+    if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
+    if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
+    chromaRequested=0;chromaPending=false;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
 }
 DEINITIALIZE_PLUGIN()
@@ -1024,12 +1594,17 @@ DEINITIALIZE_PLUGIN()
        colourChecks=0;
        if(overlayRow==0){
          const unsigned index=desiredColour>=kCinematicDetail?desiredColour-1:desiredColour;
-         const unsigned nextIndex=(index+38+direction)%38;
+         constexpr unsigned count=sizeof(colourOptions)/sizeof(colourOptions[0]);
+         const unsigned nextIndex=(index+count+direction)%count;
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
-       }else{
+       }else if(overlayRow==1u){
          unsigned next=stepFilter(desiredFilter,direction);
          if(applyScaler(next)) desiredFilter=pendingFilter=next;
+       }else{
+         const unsigned next=(chromaRequested+3u+direction)%3u;
+         chromaRequested=next;chromaPending=true;
+         applyPendingChroma();
        }
        refreshOverlay();
      }
@@ -1074,7 +1649,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus* buffers, uint32_t co
         if(wasOpen||overlayOpen){
             if(overlayOpen){
                 if(pressed&VPAD_BUTTON_B)closeOverlay();
-                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow^=1;overlayRequest=0;refreshOverlay();}
+                else if(pressed&(VPAD_BUTTON_UP|VPAD_BUTTON_DOWN)){overlayRow=(overlayRow+overlayRows+((pressed&VPAD_BUTTON_UP)?-1:1))%overlayRows;overlayRequest=0;refreshOverlay();}
                 else if(pressed&VPAD_BUTTON_LEFT)overlayRequest=-1;
                 else if(pressed&VPAD_BUTTON_RIGHT)overlayRequest=1;
             }
