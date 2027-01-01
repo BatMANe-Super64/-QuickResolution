@@ -1319,14 +1319,15 @@ static bool compactOverlay(){
 static void overlayText(unsigned row,char* out,size_t n){
     if(row==2u){
         const char* name=chromaRequested==2u?"Precision + Band Bypass":chromaRequested==1u?"Precision (no subsampling)":"Stock";
-        if(chromaFault || chromaRequested!=chromaOwned) std::snprintf(out,n,"%c Chroma: %s (%.64s)",overlayRow==row?'>':' ',name,chromaStatus);
+        if(chromaFault || (chromaRequested!=chromaOwned && std::strcmp(chromaStatus,"Chroma: Stock")!=0))
+            std::snprintf(out,n,"%c Chroma: %s (%.64s)",overlayRow==row?'>':' ',name,chromaStatus);
         else std::snprintf(out,n,"%c Chroma: %s",overlayRow==row?'>':' ',name);
         return;
     }
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth","Cinematic Shadow Depth","Cinematic Combined Depth","Cinematic Final Depth","Cinematic Final Deep","Cinematic Final Deep II","Cinematic Final Deep II Colour","Cinematic Final Deep II Neutral","Cinematic Final Deep II Gentle","Cinematic Final Deep II Rich","Cinematic Final Deep II Highlights"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
-    if(row==1u && (desiredFilter!=appliedFilter || recoveryFailed))
+    if(row==1u && (recoveryFailed || (desiredFilter!=appliedFilter && std::strcmp(filterStatus,"Stock / not applied")!=0)))
         std::snprintf(out,n,"%c Sharpness: %.42s (%.56s)",overlayRow==row?'>':' ',name,filterStatus);
     else std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
