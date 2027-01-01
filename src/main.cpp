@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp14");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp15");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -272,7 +272,7 @@ static bool geometryOK() {
  return rd(0xFC206584u)==0x050002D0u && rd(0xFC2065B4u)==0x00AAAAA0u && rd(0xFC2065C4u)==0x00AAAAA0u && rd(H)==0 && rd(V)==0x01000000u && rd(0xFC2065A4u)==0;
 }
 static bool restoreScaler() {
- if(recoveryFailed) return false;
+ if(recoveryFailed) {filterStatus="Scaler recovery locked - reboot";return false;}
  if(nearestActive) {
  if(rd(H)!=1 || rd(V)!=0x01000001u || rd(TAP)!=0x303) { recoveryFailed=true; return false; }
  wr(H,0); wr(V,0x01000000u);
@@ -1164,8 +1164,10 @@ static void overlayText(unsigned row,char* out,size_t n){
     static const char* const cn[]={"Stock","Shadow Detail","Deep Tone","Balanced Contrast","HDR (SDR)","HDR Ultra (SDR)","High Contrast","Invert All Colours","Golden Hour","Arctic","Velvet","Cinema 35","Channel 0 Suppression","Channel 1 Suppression","Channel 2 Suppression","Silver Screen (Monochrome)","Sepia Gold","Classic Photographic","Muted Colour","Vivid Natural","Technicolor","OLED Cinema","1920s Cinema","Old West","Flavour Country","Acid Trip","Technicolor Noir","Bleach Bypass","Kodachrome","Pastel Cinema","Midnight Blue","Emerald Cinema","Silver Gelatin","Cinematic Teal & Orange","Velvia","Cinematic Detail","Cinematic Matrix","Cinematic Tone","Cinematic Tonal Depth","Cinematic Highlight Depth"};
     static const char* const fn[]={"Stock","High Detail Lanczos","Balanced Mitchell","Crisp Catmull-Rom","Reduced-ringing Lanczos","Soft B-spline","V Precision + Y","V Ultra + Y","X Catmull-Rom","Y Smoothstep","Nearest","Smoothstep Clean","Smoothstep Detail","Smoothstep Boost","Spatial Microcontrast 12%","Spatial Microcontrast 6%","Spatial Microcontrast 18%","Spatial Microcontrast 24%","Spatial Fine 24%","Spatial Wide 24%","Spatial Multi-scale 24%","Spatial Multi-scale 30%","Spatial Multi-scale 36%","Spatial Refined 30%","Spatial Refined 36%"};
     const char* name=row==0?cn[desiredColour>=kCinematicDetail?desiredColour-1:desiredColour]:fn[desiredFilter];
-    std::snprintf(out,n,"%c %s: %.60s%s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name,
-                  row==1u && (desiredFilter!=appliedFilter || recoveryFailed)?" (not applied)":"");
+    if(row==1u && (desiredFilter!=appliedFilter || recoveryFailed))
+        std::snprintf(out,n,"%c Sharpness: %.36s (not applied: %.62s)",overlayRow==row?'>':' ',name,filterStatus);
+    else
+        std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
     overlayOpen=false; overlayRequest=0;
@@ -1337,7 +1339,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 14"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 15"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1469,15 +1471,16 @@ DEINITIALIZE_PLUGIN()
          const unsigned next=nextIndex>=35?nextIndex+1:nextIndex;
          if(applyColour(next)){desiredColour=pendingColour=next;colourQueued=false;}
        }else if(overlayRow==1u){
-         // Same live apply/commit behaviour as main. A refused Chroma
-         // selection owns nothing and must not block ordinary Sharpness.
+         // Match Aroma selection: advance independently of a hardware
+         // refusal; apply immediately and retain verified appliedFilter.
          const unsigned next=stepFilter(desiredFilter,direction);
+         desiredFilter=pendingFilter=next;
          const unsigned previouslyAppliedChroma=chromaOwned;
          if(!chromaOwned || restoreNativeChroma()){
-             if(applyScaler(next)) desiredFilter=pendingFilter=next;
+             applyScaler(next);
              if(previouslyAppliedChroma && !recoveryFailed && !auxDirty)
                  applyNativeChroma(previouslyAppliedChroma);
-         }
+         }else filterStatus="Chroma restoration refused";
        }
        refreshOverlay();
      }
