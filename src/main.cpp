@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-rc3");
+WUPS_PLUGIN_VERSION("v2.2-rc4");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -1114,7 +1114,7 @@ static bool applyScaler(unsigned filter){
     }
     const bool ok=applyScalerBaseline(filter);
     if(oldChroma && !chromaPending && !recoveryFailed && !auxDirty){
-        if(!applyNativeChroma(oldChroma)) chromaRequested=chromaOwned;
+        applyNativeChroma(oldChroma); // Never discard the user's saved selection on refusal.
     }
     return ok;
 }
@@ -1255,8 +1255,12 @@ static bool stageRGBPreference(){
 }
 
 // Persist selections only, never hardware snapshots.
-static uint32_t savedProfiles=0xffffffffu;
+static uint32_t savedProfiles=0xffffffffu, savedChroma=0xffffffffu;
 static void loadProfiles(){
+    uint32_t chroma=0;
+    if(WUPSStorageAPI_GetU32(nullptr,"chromaPrecision",&chroma)==WUPS_STORAGE_ERROR_SUCCESS && chroma<=2u){
+        chromaRequested=chroma;savedChroma=chroma;chromaPending=chroma!=0;
+    }
     uint32_t range=0;
     if(WUPSStorageAPI_GetU32(nullptr,"hdmiRange",&range)==WUPS_STORAGE_ERROR_SUCCESS && range==2u){
         rgbSaved=rgbRequested=2u;rgbStatus="HDMI range: Full RGB saved - awaiting title";
@@ -1273,9 +1277,17 @@ static void loadProfiles(){
 }
 static void saveProfiles(){
     const uint32_t value=(desiredFilter<<8)|desiredColour;
-    if(value==savedProfiles) return;
-    if(WUPSStorageAPI_StoreU32(nullptr,"displayProfiles",value)==WUPS_STORAGE_ERROR_SUCCESS &&
-       WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS) savedProfiles=value;
+    const uint32_t chroma=chromaRequested;
+    const bool profileChanged=value!=savedProfiles, chromaChanged=chroma!=savedChroma;
+    if(!profileChanged && !chromaChanged) return;
+    const bool profileOK=!profileChanged || WUPSStorageAPI_StoreU32(nullptr,"displayProfiles",value)==WUPS_STORAGE_ERROR_SUCCESS;
+    const bool chromaOK=!chromaChanged || WUPSStorageAPI_StoreU32(nullptr,"chromaPrecision",chroma)==WUPS_STORAGE_ERROR_SUCCESS;
+    if((profileChanged && profileOK) || (chromaChanged && chromaOK)){
+        if(WUPSStorageAPI_SaveStorage(false)==WUPS_STORAGE_ERROR_SUCCESS){
+            if(profileOK)savedProfiles=value;
+            if(chromaOK)savedChroma=chroma;
+        }
+    }
 }
 static bool overlayReady=false, overlayOpen=false;
 static unsigned overlayRow=0;
@@ -1395,10 +1407,11 @@ void ConfigMenuClosedCallback()
         }
         if(filterPending) { filterPending=false; desiredFilter=pendingFilter; if(foregroundOwned && !exitRequested) applyScaler(desiredFilter); pendingFilter=desiredFilter; }
         applyPendingChroma();
+        saveProfiles();
         return;
     }
     colourQueued=false; colourPending=false;
-    chromaRequested=0;chromaPending=false;
+    chromaPending=chromaRequested!=0;
     if(filterPending) desiredFilter=pendingFilter;
     filterPending=false;
     // Resolution switching does not require scaler foreground ownership
@@ -1435,6 +1448,7 @@ void ConfigMenuClosedCallback()
         // title uses the new raster. Do not discard the last saved preference.
         rgbRequested=rgbSaved;
     }
+    saveProfiles();
     if (titleId != 0)
     {
         SYSLaunchTitle(titleId);
@@ -1461,7 +1475,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC3"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 RC4"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
@@ -1473,7 +1487,7 @@ ON_APPLICATION_START()
     closeOverlay();
     colourMenuOpen=false;colourChecks=0;
     incomingDisplayPending=true;
-    chromaRequested=0;chromaPending=false;
+    chromaPending=chromaRequested!=0;
     if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
     if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
     else if(!chromaFault)chromaStatus="Chroma: Stock";
@@ -1530,6 +1544,7 @@ ON_ACQUIRED_FOREGROUND()
         colourQueued=false; applyColour(pendingColour);
     }
     if(!gApplyOnMenuClose && !exitRequested && !chromaOwned && !recoveryFailed && !scalerActive && desiredFilter) applyScaler(desiredFilter);
+    if(!gApplyOnMenuClose && !exitRequested && chromaPending) applyPendingChroma();
 }
 ON_APPLICATION_REQUESTS_EXIT()
 {
@@ -1542,7 +1557,7 @@ ON_APPLICATION_REQUESTS_EXIT()
     exitRequested=true;
     filterPending=false;
     if(chromaOwned && foregroundOwned)restoreNativeChroma();
-    chromaRequested=0;chromaPending=false;
+    chromaPending=chromaRequested!=0;
     if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
     if(rgbOwned){
         if(restoreNativeRGB())rgbStatus=rgbSaved==2u?"HDMI range: Full RGB saved - next title":"HDMI range: Stock";
@@ -1559,7 +1574,7 @@ ON_RELEASE_FOREGROUND()
     if(colourActive && (foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground()))) restoreColour();
     filterPending=false;
     if(chromaOwned && foregroundOwned)restoreNativeChroma();
-    chromaRequested=0;chromaPending=false;
+    chromaPending=chromaRequested!=0;
     if(foregroundOwned && scalerActive && (chromaFault || chromaOwned || !restoreScaler())) recoveryFailed=true;
     foregroundOwned=false;
     pendingFilter=desiredFilter;
@@ -1577,7 +1592,7 @@ ON_APPLICATION_ENDS()
     if(scalerActive) recoveryFailed=true;
     if(chromaOwned && !chromaModeDirty && !chromaBandDirty){chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";}
     if(chromaOwned){chromaFault=true;chromaStatus="Chroma: previous ownership unresolved";}
-    chromaRequested=0;chromaPending=false;
+    chromaPending=chromaRequested!=0;
     appliedFilter=0; pendingFilter=desiredFilter; filterPending=false;
 }
 DEINITIALIZE_PLUGIN()
