@@ -988,7 +988,7 @@ static bool chromaModeDirty=false,chromaBandDirty=false;
 static uint32_t chromaSavedMode=0,chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0,chromaOwnedLayout=0;
 static const char* chromaStatus="Chroma: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair chromaOptions[]={
- {0,"Stock"},{1,"Chroma Precision (no subsampling)"},{2,"Chroma Precision + Band Bypass"}
+ {0,"Stock"},{1,"Chroma Precision (Chroma 4:4:4)"},{2,"Chroma Precision + Band Bypass"}
 };
 static bool chromaFrameBoundary(){
  const auto until=OSGetTime()+OSMillisecondsToTicks(50);
@@ -1318,7 +1318,7 @@ static bool compactOverlay(){
 }
 static void overlayText(unsigned row,char* out,size_t n){
     if(row==2u){
-        const char* name=chromaRequested==2u?"Precision + Band Bypass":chromaRequested==1u?"Precision (no subsampling)":"Stock";
+        const char* name=chromaRequested==2u?"Precision + Band Bypass":chromaRequested==1u?"Precision (Chroma 4:4:4)":"Stock";
         if(chromaFault || (chromaRequested!=chromaOwned && std::strcmp(chromaStatus,"Chroma: Stock")!=0))
             std::snprintf(out,n,"%c Chroma: %s (%.64s)",overlayRow==row?'>':' ',name,chromaStatus);
         else std::snprintf(out,n,"%c Chroma: %s",overlayRow==row?'>':' ',name);
