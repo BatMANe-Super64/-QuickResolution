@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("Quick Resolution");
 WUPS_PLUGIN_DESCRIPTION("Quickly change Wii U display resolution");
-WUPS_PLUGIN_VERSION("v2.2-chroma-exp5");
+WUPS_PLUGIN_VERSION("v2.2-chroma-exp6");
 WUPS_USE_STORAGE("super64_quickresolution");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
@@ -875,15 +875,17 @@ static void updateRGBOutputStatus(){
     rgbStatus=rgbOutputStatus;
 }
 
-// Native game test, not RGB10 scanout reinterpretation or verified 4:4:4.
+// Native RGB scanout research. AMD RV630 D1COLOR_SPACE_CONVERT[1:0]:
+// 0=no subsampling, 1=two-tap average, 2=even-pixel tap, 3=odd-pixel tap.
+// Only select mode 0. This does not prove upstream pixel preservation.
 static constexpr uintptr_t chromaReg=0xFC20613Cu,chromaBandReg=0xFC2065C0u;
-static constexpr uint32_t chromaBandBit=0x01000000u;
+static constexpr uint32_t chromaBandBit=0x01000000u,chromaNoSubsampling=0u;
 static unsigned chromaRequested=0,chromaOwned=0;
 static bool chromaFault=false,chromaPending=false;
-static uint32_t chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0;
+static uint32_t chromaSavedMode=0,chromaSavedBand=0,chromaTargetBand=0,chromaOwnedEN=0,chromaOwnedViewport=0,chromaOwnedH=0,chromaOwnedTap=0;
 static const char* chromaStatus="Chroma: Stock";
 static constexpr WUPSConfigItemMultipleValues::ValuePair chromaOptions[]={
- {0,"Stock"},{1,"Chroma Precision (native test)"},{2,"Chroma Precision + Band Bypass"}
+ {0,"Stock"},{1,"Chroma Precision (no subsampling)"},{2,"Chroma Precision + Band Bypass"}
 };
 static bool chromaFrameBoundary(){
  const auto until=OSGetTime()+OSMillisecondsToTicks(50);
@@ -925,9 +927,9 @@ static bool chromaOwnedGeometry(){
 }
 static bool restoreNativeChroma(){
  if(!chromaOwned)return !chromaFault;
- auto known=[&](){return (rd(chromaReg)==0u || rd(chromaReg)==2u) &&
+ auto known=[&](){return (rd(chromaReg)==chromaNoSubsampling || rd(chromaReg)==chromaSavedMode) &&
                          (rd(chromaBandReg)==chromaSavedBand || rd(chromaBandReg)==chromaTargetBand);};
- if(rd(chromaReg)==0u && rd(chromaBandReg)==chromaSavedBand){
+ if(rd(chromaReg)==chromaSavedMode && rd(chromaBandReg)==chromaSavedBand){
   chromaOwned=0;chromaFault=false;chromaStatus="Chroma: Stock";return true;
  }
  if(!chromaOwnedGeometry() || !known()){
@@ -939,8 +941,9 @@ static bool restoreNativeChroma(){
  }
  if(chromaTargetBand!=chromaSavedBand && rd(chromaBandReg)==chromaTargetBand)
   wr(chromaBandReg,chromaSavedBand);
- if(rd(chromaReg)==2u)wr(chromaReg,0u);
- chromaFault=rd(chromaReg)!=0u || rd(chromaBandReg)!=chromaSavedBand;
+ if(chromaSavedMode!=chromaNoSubsampling && rd(chromaReg)==chromaNoSubsampling)
+  wr(chromaReg,chromaSavedMode);
+ chromaFault=rd(chromaReg)!=chromaSavedMode || rd(chromaBandReg)!=chromaSavedBand;
  if(!chromaFault)chromaOwned=0;
  chromaStatus=chromaFault?"Chroma: restore failed - reboot":"Chroma: Stock";
  return !chromaFault;
@@ -952,24 +955,24 @@ static bool applyNativeChroma(unsigned mode){
  if(mode>2u || !foregroundOwned || exitRequested || recoveryFailed ||
     !AVMGetTVScanMode(&res) || !AVMGetTVAspectRatio(&aspect) || !AVMGetCurrentPort(&port) ||
     aspect!=AVM_TV_ASPECT_RATIO_16_9 || port!=TVE_PORT_HDMI ||
-    !chromaGeometry(res) || rd(chromaReg)!=0u){
+    !chromaGeometry(res) || rd(chromaReg)>3u){
   chromaStatus="Chroma: requires known 720p / 1080p HDMI layout";return false;
  }
- const uint32_t savedBand=rd(chromaBandReg);
- if(!chromaFrameBoundary() || !chromaGeometry(res) || rd(chromaReg)!=0u || rd(chromaBandReg)!=savedBand){
+ const uint32_t savedBand=rd(chromaBandReg),savedMode=rd(chromaReg);
+ if(savedMode>3u || !chromaFrameBoundary() || !chromaGeometry(res) || rd(chromaReg)!=savedMode || rd(chromaBandReg)!=savedBand){
   chromaStatus="Chroma: frame/stock guard refused";return false;
  }
  chromaOwnedEN=rd(EN);chromaOwnedViewport=rd(0xFC206584u);chromaOwnedH=rd(H);chromaOwnedTap=rd(TAP);
- chromaSavedBand=savedBand;
+ chromaSavedMode=savedMode;chromaSavedBand=savedBand;
  chromaTargetBand=mode==2u?savedBand|chromaBandBit:savedBand;
  chromaOwned=mode;
- wr(chromaReg,2u);
+ if(chromaSavedMode!=chromaNoSubsampling)wr(chromaReg,chromaNoSubsampling);
  if(chromaTargetBand!=chromaSavedBand)wr(chromaBandReg,chromaTargetBand);
- if(rd(chromaReg)!=2u || rd(chromaBandReg)!=chromaTargetBand){
+ if(rd(chromaReg)!=chromaNoSubsampling || rd(chromaBandReg)!=chromaTargetBand){
   if(restoreNativeChroma())chromaStatus="Chroma: rejected - stock restored";
   return false;
  }
- chromaStatus=mode==2u?(savedBand&chromaBandBit?"Chroma: Precision (band already bypassed)":"Chroma: Precision + Band verified (test)"):"Chroma: Precision verified (test)";
+ chromaStatus=mode==2u?"Chroma: subsampling off / band bypass verified": "Chroma: subsampling off (register verified)";
  return true;
 }
 static void OnChromaChanged(ConfigItemMultipleValues*,uint32_t value){
@@ -1111,7 +1114,7 @@ static bool compactOverlay(){
 }
 static void overlayText(unsigned row,char* out,size_t n){
     if(row==2u){
-        const char* name=chromaOwned==2u?"Precision + Band Bypass":chromaOwned==1u?"Precision":"Stock";
+        const char* name=chromaOwned==2u?"Precision + Band Bypass":chromaOwned==1u?"Precision (no subsampling)":"Stock";
         if(chromaFault || (!chromaOwned && std::strcmp(chromaStatus,"Chroma: Stock")!=0))name=chromaStatus;
         std::snprintf(out,n,"%c Chroma: %.78s",overlayRow==row?'>':' ',name);
         return;
@@ -1295,7 +1298,7 @@ INITIALIZE_PLUGIN()
     }
     gPendingResolution = gCurrentResolution;
 
-    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 5"};
+    WUPSConfigAPIOptionsV1 configOptions = {.name = "Quick Resolution v2.2 Chroma Exp 6"};
     (void)WUPSConfigAPI_Init(configOptions, ConfigMenuOpenedCallback, ConfigMenuClosedCallback);
 }
 
