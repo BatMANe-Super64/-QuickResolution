@@ -1329,10 +1329,7 @@ static void overlayText(unsigned row,char* out,size_t n){
     else std::snprintf(out,n,"%c %s: %.60s",overlayRow==row?'>':' ',row==0?"Colour":"Sharpness",name);
 }
 static void closeOverlay(){
-    const bool wasOpen=overlayOpen;
     overlayOpen=false; overlayRequest=0;
-    // Persist the selection on menu close, not on a live D-pad press.
-    if(wasOpen && chromaRequested!=savedChroma)saveProfiles();
     float delay=0;
     for(int i=int(overlayRows)-1;i>=0;--i) if(overlayHandles[i]){
         NotificationModule_FinishDynamicNotification(overlayHandles[i],delay);
