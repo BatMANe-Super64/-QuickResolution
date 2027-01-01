@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.92 — DVO pixel-map isolation with RGB10 LUT bypass.
+// ScalerProbe v0.9.93 — automatic halo register/transition trace.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -242,7 +242,7 @@ static void draw(const char* msg) {
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R reference | ZR alt map+0 | ZL stock map+0 | L sharp | Y CRC | B");
+  OSScreenPutFontEx(screen,1,2,patternPage==8?"12 rows: choose neutral smooth ramp + correct last 4 colours":patternPage==7?"ROWS 1-8: layouts / 9-16: inverted | K W R G B C M Y gray dark":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"Y auto halo trace | R reference | ZR alt map+0 | ZL stock map+0 | B");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1675,6 +1675,45 @@ static bool stopChromaTrial(FILE* f,const char* reason,bool frameSync=false) {
         reason,(unsigned long)before,(unsigned long)after,unsigned(!chromaTrialFault),unsigned(synced),(unsigned long)pos);journal(f);}
     return !chromaTrialFault;
 }
+// Passive trace of validated display controls and documented Wii U CRTC/DEINT
+// registers. No indexed coefficient/LUT data ports, interrupt ACKs or blind MMIO sweep.
+static bool haloTraceRunning=false;
+static OSTime haloWriteTime=0;
+static const char* haloStage="STOCK";
+static bool captureHaloRegisters(FILE* f,const char* point){
+    if(!f)return false;
+    static constexpr uintptr_t pipeOffsets[]={
+        0x6000,0x6004,0x6008,0x6020,0x6024,0x6028,0x6080,0x6084,0x6098,0x60A0,0x60E0,0x60EC,
+        0x6100,0x6104,0x6108,0x6120,0x6134,0x6138,0x613C,0x6140,0x6144,
+        0x6180,0x6184,0x6188,0x6300,0x6304,0x6308,
+        0x6380,0x6384,0x6388,0x638C,0x6390,0x6394,0x6398,0x639C,0x63A0,0x63A4,0x63A8,0x63AC,0x63B0,
+        0x64C0,0x64C4,0x64C8,0x64CC,0x64D0,0x64D4,0x64D8,
+        0x6578,0x6580,0x6584,0x6588,0x658C,0x6590,0x6594,0x6598,0x659C,
+        0x65A0,0x65A4,0x65A8,0x65AC,0x65B0,0x65B4,0x65B8,0x65BC,
+        0x65C0,0x65C4,0x65C8,0x65CC,0x65D0,0x65D4,0x65D8,0x65DC
+    };
+    static constexpr uintptr_t commonOffsets[]={
+        0x58A0,0x58C0,0x58C4,0x58C8, // OpenDMCUFirm DEINT config/timing
+        0x66E8,0x66F0,0x66F4,0x66FC,0x6C80,0x6C84,0x6C90, // existing CRC checkpoints (read-only)
+        0x6CBC,0x7080,0x7098,0x70C0,0x70D8, // gap, DVO A/B
+        0x7E30,0x7EE0 // DVO A/B data masks (OpenDMCUFirm)
+    };
+    constexpr unsigned n=sizeof(pipeOffsets)/sizeof(*pipeOffsets),m=sizeof(commonOffsets)/sizeof(*commonOffsets);
+    uint32_t p[2][n]{},g[m]{};
+    const OSTime now=OSGetTime();
+    // Read the whole snapshot first; no SD I/O between register reads.
+    for(unsigned bank=0;bank<2;bank++)for(unsigned i=0;i<n;i++)p[bank][i]=rd(0xFC200000u+bank*0x800u+pipeOffsets[i]);
+    for(unsigned i=0;i<m;i++)g[i]=rd(0xFC200000u+commonOffsets[i]);
+    if(fprintf(f,"HALO_SNAPSHOT stage=%s point=%s ticks=%llu since_write_ms=%llu\n",haloStage,point,(unsigned long long)now,(unsigned long long)(haloWriteTime?OSTicksToMilliseconds(now-haloWriteTime):0))<0)return false;
+    for(unsigned bank=0;bank<2;bank++)for(unsigned i=0;i<n;i++)
+        fprintf(f,"HALO_REG %s %08lX %08lX\n",bank?"DRC":"TV",(unsigned long)(0xFC200000u+bank*0x800u+pipeOffsets[i]),(unsigned long)p[bank][i]);
+    for(unsigned i=0;i<m;i++)fprintf(f,"HALO_REG COMMON %08lX %08lX\n",(unsigned long)(0xFC200000u+commonOffsets[i]),(unsigned long)g[i]);
+    for(unsigned bank=0;bank<2;bank++){
+        const uint32_t en=rd(0xFC206590u+bank*0x800u),v=rd(0xFC2065C0u+bank*0x800u);
+        fprintf(f,"HALO_FILTER %s scl_en=%08lX vert_ctl=%08lX band_bypass_bit24=%u\n",bank?"DRC":"TV",(unsigned long)en,(unsigned long)v,unsigned((v>>24)&1u));
+    }
+    return fprintf(f,"HALO_SNAPSHOT_END\n")>0 && !ferror(f);
+}
 static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool gap=false,bool lut=false,bool format3=false,bool bypass=false,bool alternateMap=false) {
     const bool identity=false; // prior experiment retained but not selected
     if(!f || chromaTrialActive || chromaTrialFault || candidate>3u || (!digital && candidate==0u) || gap || (digital && !rgb10Packing) || (lut && (!digital || candidate!=0u)) || (format3 && (!digital || lut || candidate!=0u)) || (bypass && (!digital || lut || format3 || candidate==1u)) || (alternateMap && (!bypass || (candidate!=0u && candidate!=2u))))return false;
@@ -1780,6 +1819,10 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     if(bypass)writeTrialLutSel(selStock|LUT_SEL_BYPASS);
     if(candidate)writeTvChromaTrial(candidate);
     if(alternateMap)writeTrialDvoMap(TV_DVO_MAP_ALT);
+    if(haloTraceRunning){
+        haloWriteTime=OSGetTime();
+        if(!captureHaloRegisters(f,"IMMEDIATE")){stopChromaTrial(f,"halo_log_failed",true);return false;}
+    }
     const uint32_t observed=rd(TV_CHROMA);
     fprintf(f,"CHROMA_TRIAL_READBACK %08lX boundary_pos=%08lX\n",(unsigned long)observed,(unsigned long)pos);
     const bool identityOK=!identity || trialMatrixMatches(true);
@@ -1796,6 +1839,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     fprintf(f,"RGB10_DVO_MAP_READBACK requested=%u raw=%08lX verified=%u\n",unsigned(alternateMap),(unsigned long)rd(TV_TRIAL_DVO_MAP),unsigned(mapOK));
     if(!journal(f) || observed!=candidate || !identityOK || !graphicsOK || !gapOK || !lutOK || !bypassOK || !mapOK){stopChromaTrial(f,"write_or_log_failed");return false;}
     OSSleepTicks(OSMillisecondsToTicks(50));
+    if(haloTraceRunning && !captureHaloRegisters(f,"AFTER_50MS_WAIT")){stopChromaTrial(f,"halo_log_failed",true);return false;}
     if(!snapshotChromaTrial(f,"ACTIVE_STATIC") || rd(TV_CHROMA)!=candidate || (identity && !trialMatrixMatches(true)) ||
        (digital && rd(TV_TRIAL_GRPH)!=targetGraphics) || (gap && rd(DCP_TRIAL_GAP)!=DCP_GAP_DIGITAL) || (digital && rd(TV_TRIAL_LUT)!=(lut?TV_LUT10:TV_LUT8)) || (bypass && rd(TV_TRIAL_LUT_SEL)!=(selStock|LUT_SEL_BYPASS)) || (alternateMap && rd(TV_TRIAL_DVO_MAP)!=TV_DVO_MAP_ALT)){
         stopChromaTrial(f,"active_readback_failed",true);return false;
@@ -1893,15 +1937,44 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.92 DVO MAP A/B\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.93 HALO TRACE\n")>0 && journal(f);
     bool running=true,foreground=false,prePacked=false;
     unsigned captures=0;
     unsigned crcStep=0;bool crcRun=false;
+    unsigned haloStep=0;
     while(running) {
       switch(ProcUIProcessMessages(TRUE)){
       case PROCUI_STATUS_IN_FOREGROUND:{
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
+        if(haloTraceRunning){
+          if(input && (pad.trigger&VPAD_BUTTON_B)){
+            haloTraceRunning=false;haloStep=0;stopChromaTrial(f,"HALO_cancel",true);draw("Halo trace cancelled");break;
+          }
+          patternPage=4;tvGridShift=0;rgb10Raw8=false;haloWriteTime=0;
+          haloStage=haloStep==0?"STOCK":haloStep==1?"R_MODE2":haloStep==2?"ZL_MODE0":haloStep==3?"ZR_ALT_MODE0":"RESTORED_STOCK";
+          rgb10Packing=(haloStep>=1u && haloStep<=3u)?4u:0u;
+          draw("Automatic halo diagnosis - B cancel");
+          OSSleepTicks(OSMillisecondsToTicks(34));
+          bool ok=captureHaloRegisters(f,"BEFORE") && journal(f);
+          if(ok && (haloStep==0u || haloStep==4u))ok=captureNativeHdmi(f);
+          if(ok && haloStep>=1u && haloStep<=3u){
+            ok=startChromaTrial(f,haloStep==1u?2u:0u,true,false,false,false,true,haloStep==3u);
+            if(ok){
+              OSSleepTicks(OSMillisecondsToTicks(500));
+              ok=captureHaloRegisters(f,"SETTLED") && journal(f);
+            }
+          }
+          const bool restored=stopChromaTrial(f,"HALO_step",true);
+          if(ok && restored)ok=captureHaloRegisters(f,"AFTER_RESTORE") && journal(f);
+          rgb10Packing=0;
+          if(!ok || !restored || ++haloStep>=5u){
+            haloTraceRunning=false;haloStep=0;haloWriteTime=0;
+            fprintf(f,"HALO_TRACE_END ok=%u\n",unsigned(ok&&restored));journal(f);
+            draw(ok&&restored?"Halo trace saved - send scaler-probe.txt":"Halo trace stopped - send log");
+          }
+          break;
+        }
         if(crcRun){
           if(input && (pad.trigger&VPAD_BUTTON_B)){crcRun=false;crcStep=0;stopChromaTrial(f,"CRC_cancel",true);patternPage=4;draw("Pair CRC cancelled");break;}
           const unsigned mode=crcStep<4u?0u:2u,sample=crcStep%4u;
@@ -1922,8 +1995,12 @@ int main() {
           break;
         }
         if(foreground && !chromaTrialActive && !prePacked && input && (pad.trigger&VPAD_BUTTON_Y)){
-          if(ready && !chromaTrialFault){crcRun=true;crcStep=0;fprintf(f,"PAIR_CRC_START samples=base,even_RB,odd_RB,base_repeat modes=0,2 checkpoints=DCP,SCL\n");journal(f);}
-          else draw("Pair CRC refused - see log");
+          if(ready && !chromaTrialFault){
+            if(pad.hold&VPAD_BUTTON_X){crcRun=true;crcStep=0;fprintf(f,"PAIR_CRC_START samples=base,even_RB,odd_RB,base_repeat modes=0,2 checkpoints=DCP,SCL\n");}
+            else {haloTraceRunning=true;haloStep=0;fprintf(f,"HALO_TRACE_BEGIN stock,R,ZL,ZR,restored; passive register snapshots\n");}
+            journal(f);
+          }
+          else draw("Diagnostic refused - see log");
           break;
         }
         if(prePacked && !chromaTrialActive){
@@ -1995,8 +2072,8 @@ int main() {
         }
         break;
       }
-      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");crcRun=false;crcStep=0;prePacked=false;rgb10Packing=0;foreground=false;break;
-      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");crcRun=false;crcStep=0;prePacked=false;rgb10Packing=0;foreground=false;ProcUIDrawDoneRelease();break;
+      case PROCUI_STATUS_IN_BACKGROUND: stopChromaTrial(f,"background");haloTraceRunning=false;haloStep=0;crcRun=false;crcStep=0;prePacked=false;rgb10Packing=0;foreground=false;break;
+      case PROCUI_STATUS_RELEASE_FOREGROUND: stopChromaTrial(f,"release");haloTraceRunning=false;haloStep=0;crcRun=false;crcStep=0;prePacked=false;rgb10Packing=0;foreground=false;ProcUIDrawDoneRelease();break;
       case PROCUI_STATUS_EXITING: stopChromaTrial(f,"exit");running=false;break;
       }
     }
