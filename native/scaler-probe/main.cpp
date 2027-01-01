@@ -1,4 +1,4 @@
-// ScalerProbe v0.9.78 — Native 32bpp RGB10 single-pixel scanout.
+// ScalerProbe v0.9.79 — RGB10 colour layout sweep / native pixel preservation.
 #include <coreinit/screen.h>
 #include <avm/tv.h>
 #include <coreinit/foreground.h>
@@ -20,8 +20,9 @@
 
 static uint32_t save_callback(void*) { OSSavesDone_ReadyToRelease(); return 0; }
 static unsigned page=13;
-static unsigned patternPage=4; // full-width phase-balanced 1/2/4px chart
-static unsigned rgb10Packing=0; // 0=stock RGBA, 1=ARGB2101010, 2=byte-reversed
+static unsigned patternPage=7; // RGB10 layout chart
+static unsigned rgb10Packing=0; // 0=stock, 1..8=single layout, 9=all rows
+static unsigned rgb10SelectedLayout=2;
 // Legacy experimental MMIO controls disabled. One dedicated guarded TV chroma trial below.
 static constexpr bool readOnly=true;
 static const char* pageNames[]={"SCALER LAB","MAGENTA/GREEN","RED/GREEN","COLOUR TEST SIGNAL","CBC MONOCHROME","RGB/CMY RESOLUTION","CHROMA EDGE ALIGNMENT","CHROMA CHECKERBOARD","PIXEL IMPULSE","RGB GRADIENTS","MATCHED LUMA / PHASE","EDGE LAB - A CAPTURE / HOME EXIT","V ULTRA MATH - A REPORT / MINUS PAGE","QR COLOUR LAB - LEFT/RIGHT PROFILE / X APPLY / B STOCK"};
@@ -112,6 +113,15 @@ static uint32_t pairedProbeWord(unsigned x,unsigned y,unsigned w,unsigned h){
 static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
     const unsigned yy=y-72,hh=h-72;
     const uint32_t bars[]={0xFFFFFFFFu,0xFFFF00FFu,0x00FFFFFFu,0x00FF00FFu,0xFF00FFFFu,0xFF0000FFu,0x0000FFFFu,0x000000FFu};
+    if(patternPage==7){
+        // Eight rows, each showing exactly the same ten reference colours.
+        // Stock is the reference; RGB10 trial changes only the packing per row.
+        const unsigned col=x*10/w,row=yy*8/hh;
+        const unsigned x0=(col*w+9)/10,x1=((col+1)*w+9)/10;
+        const unsigned y0=(row*hh+7)/8,y1=((row+1)*hh+7)/8;
+        if(x<x0+2||x+2>=x1||yy<y0+2||yy+2>=y1)return chartGrey(41);
+        return col<8?packingRGB[col]:chartGrey(col==8?73:29);
+    }
     if(patternPage==6)return pairTarget(x,y,w,h);
     if(patternPage==5)return packingPixel(x,y,w,h);
     if(patternPage==0){
@@ -169,8 +179,10 @@ static uint32_t chartPixel(unsigned x,unsigned y,unsigned w,unsigned h){
 // because OSScreen API words and Latte's raw graphics format may differ.
 static uint32_t packRGB10(uint32_t rgba,unsigned layout){
     const uint32_t r=((rgba>>24)&255u)*1023u/255u,g=((rgba>>16)&255u)*1023u/255u,b=((rgba>>8)&255u)*1023u/255u;
-    const uint32_t p=0xC0000000u|(r<<20)|(g<<10)|b;
-    if(layout==2)return ((p&0xFFu)<<24)|((p&0xFF00u)<<8)|((p>>8)&0xFF00u)|(p>>24);
+    const unsigned group=(layout-1u)/2u;
+    const uint32_t hi=(group&1u)?b:r,lo=(group&1u)?r:b;
+    const uint32_t p=group<2u?(0xC0000000u|(hi<<20)|(g<<10)|lo):((hi<<22)|(g<<12)|(lo<<2)|3u);
+    if((layout&1u)==0u)return ((p&0xFFu)<<24)|((p&0xFF00u)<<8)|((p>>8)&0xFF00u)|(p>>24);
     return p;
 }
 static void draw(const char* msg) {
@@ -179,14 +191,14 @@ static void draw(const char* msg) {
   OSScreenClearBufferEx(screen,0x242424FFu);
   for(unsigned y=72;y<h;y++)for(unsigned x=0;x<w;x++){
     uint32_t rgba=patternPage==6 && screen==SCREEN_TV?pairedProbeWord(x,y,w,h):chartPixel(x,y,w,h);
-    if(screen==SCREEN_TV && rgb10Packing)rgba=packRGB10(rgba,rgb10Packing);
+    if(screen==SCREEN_TV && rgb10Packing)rgba=packRGB10(rgba,rgb10Packing==9u?1u+(y-72)*8/(h-72):rgb10Packing);
     OSScreenPutPixelEx(screen,x,y,rgba);
   }
-  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y","PAIR: K W R G B C M Y"};
+  const char* labels[]={"STANDARD RGB BARS","CHROMA 1/2/4 PX VERT/HORZ/CHECK","RGB RANGE: BLACK / WHITE / RAMP","EDGE IMPULSES 1/2/4 PX","PHASE 1/2/4: V M/G, H M/G","PACK: K W R G B C M Y","PAIR: K W R G B C M Y","RGB10 LAYOUTS: K W R G B C M Y GRAY DARK"};
   char line[96];snprintf(line,sizeof(line),"%s %uX%u | %s",screen==SCREEN_TV?"TV":"DRC",w,h,labels[patternPage]);
   OSScreenPutFontEx(screen,1,0,line);
   OSScreenPutFontEx(screen,1,1,msg);
-  OSScreenPutFontEx(screen,1,2,patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"ZL mode2 | ZR mode3 | R RGB10 | L RGB10 swapped | B restore");
+  OSScreenPutFontEx(screen,1,2,patternPage==7?"ROWS: ARGB / SW / ABGR / SW / RGBA / SW / BGRA / SW":patternPage==6?"ROWS: 565 / SWAP / BYTE / BGR / YUYV / UYVY":patternPage==5?"ROWS: SOLID / A0 / EVEN / ODD / ALT / RAMP":"R layout sweep | L selected RGB10 | D-pad select | B restore");
   OSScreenFlipBuffersEx(screen);
  }
 }
@@ -1575,7 +1587,7 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
     }
     if(!journal(f) || !avm || mode!=AVM_TV_RESOLUTION_720P || aspect!=AVM_TV_ASPECT_RATIO_16_9 ||
        port!=TVE_PORT_HDMI || old!=0 || en!=0 || dvo!=1 || cfg!=0xDu || matrix!=0 ||
-       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5 && patternPage!=6) || (identity && !trialMatrixMatches(false)) ||
+       (patternPage!=1 && patternPage!=3 && patternPage!=4 && patternPage!=5 && patternPage!=6 && patternPage!=7) || (identity && !trialMatrixMatches(false)) ||
        (digital && (rd(TV_TRIAL_GRPH)!=TV_GRPH_STOCK || rd(0xFC206100u)!=1u))) {
         fprintf(f,"CHROMA_TRIAL_REFUSED stock 720p RGB and chroma/impulse pattern required\n");journal(f);return false;
     }
@@ -1608,6 +1620,13 @@ static bool startChromaTrial(FILE* f,uint32_t candidate,bool digital=false,bool 
             for(unsigned col=0;col<8;col++)
                 fprintf(f,"PAIR_TV row=%u col=%u word=%08lX\n",row,col,(unsigned long)pairedProbeWord(col*80+20,y,1280,720));
         }
+        if(!journal(f))return false;
+    }
+    if(patternPage==7){
+        fprintf(f,"RGB10_LAYOUT_TV rows=ARGB,ARGB_BSWAP,ABGR,ABGR_BSWAP,RGBA,RGBA_BSWAP,BGRA,BGRA_BSWAP\n");
+        for(unsigned layout=1;layout<=8;layout++)
+            for(unsigned col=0;col<10;col++)
+                fprintf(f,"RGB10_LAYOUT row=%u col=%u word=%08lX\n",layout,col,(unsigned long)packRGB10(col<8?packingRGB[col]:chartGrey(col==8?73:29),layout));
         if(!journal(f))return false;
     }
     if(!snapshotChromaTrial(f,"BEFORE"))return false;
@@ -1665,7 +1684,7 @@ int main() {
         int n=snprintf(path,sizeof(path),"%s/scaler-probe.txt",WHBGetSdCardMountPath());
         if(n>0 && n<(int)sizeof(path)) f=fopen(path,"a");
     }
-    bool ready=f && fprintf(f,"\nScalerProbe v0.9.78 RGB10 SINGLE PIXEL SCANOUT\n")>0 && journal(f);
+    bool ready=f && fprintf(f,"\nScalerProbe v0.9.79 RGB10 COLOUR LAYOUT SWEEP\n")>0 && journal(f);
     bool running=true,foreground=false;
     unsigned captures=0;
     while(running) {
@@ -1674,8 +1693,13 @@ int main() {
         VPADStatus pad{}; VPADReadError err;
         bool input=VPADRead(VPAD_CHAN_0,&pad,1,&err)>0 && err==VPAD_READ_SUCCESS;
         if(foreground && !chromaTrialActive && input && (pad.trigger&VPAD_BUTTON_MINUS)){
-          patternPage=(patternPage+1)%7;
+          patternPage=(patternPage+1)%8;
           draw("Pattern changed - A/X to capture");
+        }
+        if(foreground && !chromaTrialActive && input && (pad.trigger&(VPAD_BUTTON_LEFT|VPAD_BUTTON_RIGHT))){
+          rgb10SelectedLayout=(rgb10SelectedLayout+((pad.trigger&VPAD_BUTTON_RIGHT)?0u:6u))%8u+1u;
+          char msg[80];snprintf(msg,sizeof(msg),"Selected layout %u (L phase chart / R layout sweep)",rgb10SelectedLayout);
+          draw(msg);
         }
         if(chromaTrialActive){
           const bool cancel=input && (pad.trigger&VPAD_BUTTON_B);
@@ -1688,8 +1712,10 @@ int main() {
         if(foreground && input && (pad.trigger&(VPAD_BUTTON_Y|VPAD_BUTTON_ZL|VPAD_BUTTON_ZR|VPAD_BUTTON_L|VPAD_BUTTON_R))){
           const bool digital=(pad.trigger&(VPAD_BUTTON_L|VPAD_BUTTON_R))!=0;
           const bool gap=false;
-          rgb10Packing=digital?((pad.trigger&VPAD_BUTTON_R)?1u:2u):0u;
-          if(digital && patternPage==6)patternPage=4;
+          rgb10Packing=digital?((pad.trigger&VPAD_BUTTON_R)?9u:rgb10SelectedLayout):0u;
+          if(rgb10Packing==9u)patternPage=7;
+          else if(digital)patternPage=4;
+          else if(patternPage==7)patternPage=4;
           const unsigned candidate=digital?0u:(pad.trigger&VPAD_BUTTON_ZL)?2u:(pad.trigger&VPAD_BUTTON_ZR)?3u:1u;
           // Keep both scanout buffers static throughout the trial.
           char trialMsg[80];
