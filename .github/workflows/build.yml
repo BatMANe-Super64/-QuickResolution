@@ -25,7 +25,7 @@ jobs:
 
       - name: Stamp exact build version
         run: |
-          version="v2.2"
+          version="v2.3"
           sed -i -E "s/WUPS_PLUGIN_VERSION\(\"[^\"]*\"\)/WUPS_PLUGIN_VERSION(\"$version\")/; s/\.name = \"Quick Resolution [^\"]*\"/.name = \"Quick Resolution $version\"/" src/main.cpp
           grep -F "WUPS_PLUGIN_VERSION(\"$version\")" src/main.cpp
           grep -F ".name = \"Quick Resolution $version\"" src/main.cpp
