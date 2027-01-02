@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.90 — suppress the native placeholder during B-cancel return.
+// Super64 Sheikah Slate U v0.1.91 — retain the live HD map during farthest-zoom shrine confirmation.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.90");
+WUPS_PLUGIN_VERSION("0.1.91");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -3421,6 +3421,21 @@ static void associateLayout(const Surface& bindTarget) {
         return;
     }
 }
+// A shrine prompt is still live gameplay, not a full-screen menu.
+// Only the farthest-zoom regression needs this exception. The native
+// travel gate and A/B handling remain entirely owned by the existing route.
+static bool farthestPromptMapHold(){
+    if(terrainFileIntent.load()!=0||!promptState.load()||
+       promptEpoch.load()!=actionSelectionEpoch.load()||!promptMapScreen.load()||
+       !enabled||!liveRoute||state!=recording||!slateWanted.load()||
+       !hdRequested.load()||loadingMirrorState.load()||preGameMirror.load()||
+       configMenuOpen.load()||retainedMenuButton.load()||fullMapTouchOwned()||
+       interiorScene.load()>=2||inventoryReceiver.load()||cameraMirrorReceiver.load()||
+       directRequestEpoch.load())return false;
+    const auto ui=inspectUI();
+    return ui.modeOK&&ui.mapMode==0&&ui.screen==promptMapScreen.load()&&
+        ui.map.nameOK&&ui.icon.nameOK&&ui.map.ptr==watchedMap.load()&&ui.icon.ptr==watchedIcon.load();
+}
 // Protect both wide zooms and the short handoff at every manual zoom.
 // A completed scan can remain on the LCD even while its source is rewritten.
 static bool wideZoomHoldAllowed(){
@@ -3429,8 +3444,9 @@ static bool wideZoomHoldAllowed(){
     if(zoom<0||zoom>3||(zoom>1&&(!transition||now-transition>uint32_t(OSMillisecondsToTicks(1200))))||
        !enabled||state!=recording||!liveRoute.load()||!slateWanted.load()||!hdRequested.load()||
        interiorScene.load()>=2||preGameMirror.load()||loadingMirrorState.load()||
-       configMenuOpen.load()||retainedMenuButton.load()||inventoryReceiver.load()||promptState.load()||
+       configMenuOpen.load()||retainedMenuButton.load()||inventoryReceiver.load()||
        cameraMirrorReceiver.load()||cameraIntentTick.load()||directRequestEpoch.load()||fullMapTouchOwned())return false;
+    if(promptState.load())return farthestPromptMapHold();
     const auto menu=menuFrameTick.load(),intent=inventoryIntentTick.load(),interior=interiorMenuTick.load();
     return !(menu&&now-menu<=uint32_t(OSMillisecondsToTicks(150)))&&
            !(intent&&now-intent<=uint32_t(OSMillisecondsToTicks(4000)))&&
@@ -3447,7 +3463,10 @@ static unsigned zoomHoldMs(){
 }
 static bool holdZoomScan(uint32_t now){
     const auto last=lastHDMapScanTick.load();
-    return last&&now-last<=uint32_t(OSMillisecondsToTicks(zoomHoldMs()))&&wideZoomHoldAllowed();
+    if(!last||!wideZoomHoldAllowed())return false;
+    // A verified pending shrine confirmation may last longer than a zoom
+    // animation. Never expire the valid scan while that exact prompt owns it.
+    return farthestPromptMapHold()||now-last<=uint32_t(OSMillisecondsToTicks(zoomHoldMs()));
 }
 static void previewFinishTV(const LayoutToken& token) {
     if(!token.previewTV||state!=recording||!previewMode.load()||lock.test_and_set())return;
@@ -3490,7 +3509,8 @@ static void previewFinishTV(const LayoutToken& token) {
                         published.map==map&&published.icon==icon&&
                         published.desc.surface.image==hdTargets[0].texture.surface.image&&
                         hdSupportedSize(published.desc.surface.width,published.desc.surface.height)&&
-                        preview.finished>=published.tick&&preview.finished-published.tick<=OSMillisecondsToTicks(zoomHoldMs());
+                        preview.finished>=published.tick&&(farthestPromptMapHold()||
+                            preview.finished-published.tick<=OSMillisecondsToTicks(zoomHoldMs()));
                     if(hold){routeSourceLock.clear();lock.clear();return;}
                     // Publish exactly the texture the native TV picture used in this pass.
                     // The DRC never re-resolves a mutable global tier for an older ticket.
@@ -4328,7 +4348,7 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
         routeSourceLock.clear();return fallback();
     }
     const bool zoomRetained=zoomGuard&&(stale||ui.mapMode!=0)&&now>=published.tick&&
-        now-published.tick<=OSMillisecondsToTicks(zoomHoldMs())&&hdSource;
+        (farthestPromptMapHold()||now-published.tick<=OSMillisecondsToTicks(zoomHoldMs()))&&hdSource;
     if(now<published.tick||((stale||ui.mapMode!=0)&&!zoomRetained)){
         ++routeExpired;routeSourceLock.clear();return fallback();
     }
