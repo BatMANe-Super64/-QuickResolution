@@ -1432,13 +1432,30 @@ void ConfigMenuClosedCallback()
     chromaPending=chromaRequested!=0;chromaResumePending=false;
     if(filterPending) desiredFilter=pendingFilter;
     filterPending=false;
-    // Resolution switching does not require scaler foreground ownership
-    // when no custom hardware state needs restoration.
-    if(chromaFault || (chromaOwned && (!foregroundOwned || !restoreNativeChroma())) || exitRequested || colourFault || (colourActive && (!(foregroundOwned || (ProcUIIsRunning() && ProcUIInForeground())) || !restoreColour())) || recoveryFailed || ((scalerActive || auxDirty || nearestActive) &&
-       (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))) {
+    // Validate ownership by engine, not by a combined stale status flag.
+    // A previous title may already have restored stock colour hardware.
+    const char* resolutionBlock=nullptr;
+    if(exitRequested) resolutionBlock="Resolution blocked: title exiting";
+    else if(chromaOwned && (!foregroundOwned || !restoreNativeChroma()))
+        resolutionBlock="Resolution blocked: Chroma restore";
+    else if(chromaFault && (chromaModeDirty || chromaBandDirty))
+        resolutionBlock="Resolution blocked: Chroma ownership";
+    else if(colourFault || colourActive){
+        if(!foregroundOwned && !(ProcUIIsRunning() && ProcUIInForeground()))
+            resolutionBlock="Resolution blocked: Colour foreground";
+        else if((colourFault || !restoreColour()) && !recoverColourAtForeground())
+            resolutionBlock="Resolution blocked: Colour recovery";
+    }
+    if(!resolutionBlock){
+        if(recoveryFailed) resolutionBlock="Resolution blocked: scaler recovery";
+        else if((scalerActive || auxDirty || nearestActive) &&
+                (!foregroundOwned || !restoreScaler() || auxDirty || scalerActive || nearestActive))
+            resolutionBlock="Resolution blocked: scaler restore";
+    }
+    if(resolutionBlock){
         gApplyOnMenuClose=false;
         gRelaunchTitleId=0;
-        filterStatus="Resolution blocked: unsafe scaler state - reboot";
+        filterStatus=resolutionBlock;
         return;
     }
     pendingFilter=desiredFilter;
