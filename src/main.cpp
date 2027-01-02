@@ -1369,9 +1369,26 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     {
         root.add(WUPSConfigItemStub::Create("WARNING: Save game first"));
         root.add(WUPSConfigItemStub::Create(filterStatus));
-        root.add(WUPSConfigItemStub::Create(colourStatus));
         updateRGBOutputStatus();
-        root.add(WUPSConfigItemStub::Create(rgbStatus));
+        // Successful hardware verification is silent. Keep one useful line
+        // only when a preference is pending or an operation needs attention.
+        const bool colourOK=!colourFault &&
+            ((colourActive && (std::strcmp(colourStatus,"Colour: both LUTs verified")==0 ||
+                               std::strcmp(colourStatus,"Colour: both matrices verified")==0)) ||
+             (!colourActive && (std::strcmp(colourStatus,"Colour: stock")==0 ||
+                                std::strcmp(colourStatus,"Colour: both matrices stock verified")==0 ||
+                                std::strcmp(colourStatus,"Colour: both stock verified")==0 ||
+                                std::strcmp(colourStatus,"Colour: stock reset verified")==0)));
+        const bool rgbOK=std::strcmp(rgbStatus,"HDMI range: Stock")==0 ||
+                         std::strncmp(rgbStatus,"HDMI range: FULL VERIFIED",25)==0;
+        const char* rgbNotice=std::strcmp(rgbStatus,"HDMI range: both instruction patches verified")==0
+                           ?"HDMI range: awaiting activation":rgbStatus;
+        if(!colourOK || !rgbOK){
+            std::string status;
+            if(!colourOK)status=colourStatus;
+            if(!rgbOK){if(!status.empty())status+=" | ";status+=rgbNotice;}
+            root.add(WUPSConfigItemStub::Create(status.c_str()));
+        }
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_chroma"),"TV Chroma",0,chromaRequested,std::span<const WUPSConfigItemMultipleValues::ValuePair>(chromaOptions),OnChromaChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("native_rgb"),"HDMI Range (Apply, then launch title)",0,static_cast<uint32_t>(rgbRequested),std::span<const WUPSConfigItemMultipleValues::ValuePair>(rgbOptions),OnRGBChanged));
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(std::optional<const std::string>("colour"),"V Ultra Colour (TV + GamePad)",0,pendingColour,std::span<const WUPSConfigItemMultipleValues::ValuePair>(colourOptions),OnColourChanged));
