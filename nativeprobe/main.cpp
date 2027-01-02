@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.87 — retain the last complete map scan across HD zoom handoffs.
+// Super64 Sheikah Slate U v0.1.88 — preserve the farthest HD map across the native breathing trough.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.87");
+WUPS_PLUGIN_VERSION("0.1.88");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -124,7 +124,7 @@ static std::atomic_flag touchGate=ATOMIC_FLAG_INIT;
 static bool touchDown=false;
 static std::atomic<bool> touchDrain{false};
 static std::atomic<bool> touchZoomEnabled{false};
-static std::atomic<uint32_t> touchMapTick{0},gameplaySourceTick{0},hdMapDrawTick{0},lastHDMapScanTick{0};
+static std::atomic<uint32_t> touchMapTick{0},gameplaySourceTick{0},hdMapDrawTick{0},lastHDMapScanTick{0},retainedHDMapDrawTick{0};
 // Native scene identity: 0 unknown, 1 field, 2 other dungeon, 3-6 beasts, 1000+ shrine ID.
 static std::atomic<unsigned> interiorScene{0},interiorNotice{0};
 static std::atomic<uint32_t> frozenMapTick{0},frozenScanTick{0},interiorMenuTick{0},retainedMenuButton{0};
@@ -1106,7 +1106,7 @@ static std::atomic<unsigned> publishedCount{0},publishBusy{0},routePasses{0},rou
 static std::atomic<uintptr_t> routeDrcOwner{0},routeTvOwner{0},routeBgPane{0},routeTextPane{0};
 static unsigned sourceMisses=0,bgMisses=0;
 // PadFrame is owned exclusively by the thread that owns routeDrcOwner, within its native DRC pass.
-struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; bool selector=false,zoomHeld=false,hdFresh=false; };
+struct PadFrame { uintptr_t info; unsigned epoch; bool used,swapped,seenBg,touchMapReady,frozen,frozenDrawn; bool stampOverlay; unsigned stampIndex; bool selector=false,zoomHeld=false,hdFresh=false,hdRetainedDrawn=false; };
 static PadFrame pad{};
 static unsigned lastUsedSerial=0;
 static std::atomic<unsigned> bgBinds{0},bgUnit0{0},swapBinds{0},swapReturned{0};
@@ -3436,9 +3436,14 @@ static bool wideZoomHoldAllowed(){
            !(intent&&now-intent<=uint32_t(OSMillisecondsToTicks(4000)))&&
            !(interior&&now-interior<=uint32_t(OSMillisecondsToTicks(1500)));
 }
+static unsigned zoomHoldMs(){
+    // At the farthest level, the native opacity trough can outlast a short
+    // texture-streaming handoff. Keep the deadline tied to real HD evidence.
+    return terrainFileIntent.load()==0?3200u:1200u;
+}
 static bool holdZoomScan(uint32_t now){
     const auto last=lastHDMapScanTick.load();
-    return last&&now-last<=uint32_t(OSMillisecondsToTicks(1200))&&wideZoomHoldAllowed();
+    return last&&now-last<=uint32_t(OSMillisecondsToTicks(zoomHoldMs()))&&wideZoomHoldAllowed();
 }
 static void previewFinishTV(const LayoutToken& token) {
     if(!token.previewTV||state!=recording||!previewMode.load()||lock.test_and_set())return;
@@ -3447,6 +3452,7 @@ static void previewFinishTV(const LayoutToken& token) {
                            preview.map&&preview.icon&&preview.mapInfo&&preview.mapInfo==preview.iconInfo;
     if(liveRoute&&preview.owner==tid&&preview.epoch==generation) {
         if(sourceReady)sourceMisses=0;
+        else if(terrainFileIntent.load()==0&&holdZoomScan(uint32_t(OSGetTime()))){sourceMisses=0;}
         else if(++sourceMisses>=4){capturePane=0;traceFrames=0;sourceMisses=0;}
     }
     if(state==recording&&preview.owner==tid&&preview.epoch==generation&&sourceReady) {
@@ -3458,14 +3464,14 @@ static void previewFinishTV(const LayoutToken& token) {
                 else {
                     // During a manual zoom, a brief stock-resolution capture must not
                     // replace a still-valid native HD frame from the same map session.
-                    // Do not renew its timestamp. The wide-zoom streaming guard is bounded to 1200ms.
+                    // Do not renew its timestamp. The streaming/breathing guard is bounded.
                     // Each completed fresh HD render is published immediately.
                     const bool hold=preview.sampledTier>=hdTierCount&&wideZoomHoldAllowed()&&
                         published.serial&&published.epoch==generation&&published.pane==picture&&
                         published.map==map&&published.icon==icon&&
                         published.desc.surface.image==hdTargets[0].texture.surface.image&&
                         hdSupportedSize(published.desc.surface.width,published.desc.surface.height)&&
-                        preview.finished>=published.tick&&preview.finished-published.tick<=OSMillisecondsToTicks(1200);
+                        preview.finished>=published.tick&&preview.finished-published.tick<=OSMillisecondsToTicks(zoomHoldMs());
                     if(hold){routeSourceLock.clear();lock.clear();return;}
                     // Publish exactly the texture the native TV picture used in this pass.
                     // The DRC never re-resolves a mutable global tier for an older ticket.
@@ -4302,17 +4308,17 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     if(hdSource&&!hdFrameValid.load()){
         routeSourceLock.clear();return fallback();
     }
-    const bool zoomRetained=zoomGuard&&(stale||ui.mapMode!=0)&&now>=published.tick&&
-        now-published.tick<=OSMillisecondsToTicks(1200)&&
-        published.desc.surface.image==hdTargets[0].texture.surface.image&&
-        hdSupportedSize(published.desc.surface.width,published.desc.surface.height);
+    const bool breathRetained=zoomGuard&&terrainFileIntent.load()==0&&hdSource&&
+        !visiblePane(published.pane)&&named(published.pane,"P_MapCapture_00");
+    const bool zoomRetained=zoomGuard&&(stale||ui.mapMode!=0||breathRetained)&&now>=published.tick&&
+        now-published.tick<=OSMillisecondsToTicks(zoomHoldMs())&&hdSource;
     if(now<published.tick||((stale||ui.mapMode!=0)&&!zoomRetained)){
         ++routeExpired;routeSourceLock.clear();return fallback();
     }
     if(published.map!=ui.map.ptr||published.icon!=ui.icon.ptr) {
         ++routeIdentitySkip;routeSourceLock.clear();return fallback();
     }
-    if(zoomRetained&&holdZoomScan(uint32_t(now))){
+    if(zoomRetained&&terrainFileIntent.load()!=0&&holdZoomScan(uint32_t(now))){
         routeSourceLock.clear();pad.zoomHeld=true;return false;
     }
     const uintptr_t sourcePane=published.pane;
@@ -4370,7 +4376,12 @@ static void finishSwap(void* drawInfo) {
            pad.info==reinterpret_cast<uintptr_t>(drawInfo)&&state==recording) {
             pad.swapped=true;
             if(pad.selector){ /* Retained background belongs to a native selector, not live gameplay. */ }
-            else if(pad.zoomHeld){ /* Keep the picture, but do not accept map touches on old coordinates. */ }
+            else if(pad.zoomHeld){
+                // A completed HD texture was actually bound. Resubmit via the
+                // ordinary native scan instead of leaving alternating scan buffers stale.
+                pad.hdRetainedDrawn=terrainFileIntent.load()==0&&hdFrameValid.load()&&
+                    swapDesc.surface.image==hdTargets[0].texture.surface.image;
+            }
             else if(pad.frozen){pad.frozenDrawn=true;frozenMapTick=uint32_t(OSGetTime());if(!frozenNoticeShown.exchange(true))frozenNoticePending=true;}
             else {
                 frozenScanTick=0; // a real new native map draw is ready
@@ -5122,6 +5133,10 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
         const auto map=touchMapTick.load(),copied=menuCopyTick.load(),frozen=frozenMapTick.load();
         if(retainedMenuButton.load()==VPAD_BUTTON_PLUS&&currentInventoryDraw(now)&&copied&&now-copied<=uint32_t(OSMillisecondsToTicks(360)))return 1;
         if(map&&now-map<=uint32_t(OSMillisecondsToTicks(150))){frozenScanTick=0;menuCopyTick=0;return 0;}
+        const auto retained=retainedHDMapDrawTick.load();
+        if(retained&&now-retained<=uint32_t(OSMillisecondsToTicks(150))&&wideZoomHoldAllowed()){
+            menuCopyTick=0;return 0;
+        }
         if(holdZoomScan(now)){menuCopyTick=0;return 1;}
         if(frozen&&now-frozen<=uint32_t(OSMillisecondsToTicks(150))){
             const auto last=frozenScanTick.load();
@@ -7963,7 +7978,7 @@ static void activateSlate(bool manual) {
             markerCache={};markerFrameIndex=0;markerMoved=markerSkipped=markerGuard=markerTargetMiss=markerBinds=markerFaults=0;
             markerCorrected=markerLocal=markerReject=0;markerDone=false;markerTrial=false;
             navigationCache={};navigationMoveFault=false;
-            touchZoomEnabled=true;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;controlsDrawn=0;clearIconTouch();
+            touchZoomEnabled=true;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;controlsDrawn=0;clearIconTouch();
             visualControls=installMarkerModelHook()&&installControlDrawHook();
             installSensorPixelHook();
             begin(textureRouteMode);
@@ -7992,7 +8007,7 @@ static void deactivateSlate() {
             if(zoomManager&&!nativeZoomCommand(0,true))
                 debugNote("Native scale could not be restored; game owns it or flag unavailable",3.0f);
             stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
-            touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
+            touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
             hdRequested=false;hdReadySource=0;hdFrameValid=false;markerTrial=false;previewMode=0;state=stopping;
             activationNotice=false;preGameMirror=false;placeholderTick=0;
  }
@@ -8189,7 +8204,7 @@ static void finish() {
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
     preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
     pinTouchRoot=0;liveSelectorPhase=0;selectorOverlayArmed=false;selectorOverlaySeen=false;selectorOverlayReadyTick=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
-    enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
+    enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
     remove();
     if(!session)return;
     session=false;
@@ -8237,7 +8252,7 @@ ON_APPLICATION_START() {
     stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;nativeZoomRefreshTick=0;zoomGate.clear();
     terrainFileIntent=-1;terrainQualityHook=0;terrainQualityTried=false;
     cancelWorldOpenZoom();
-    touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
+    touchGate.clear();touchDown=false;touchDrain=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;
     menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();inventoryMiss=0;inventoryType32=0;inventoryType33=0;
     loadingMirrorReady=false;loadingMirrorState=0;loadingArmTick=0;loadingMirrorTick=0;loadingActiveTick=0;loadingTvMapTick=0;loadingHandoffTick=0;loadingSawGap=false;loadingArms=0;loadingCopies=0;loadingReturns=0;loadingDepartures=0;loadingHandoffs=0;
     visualControls=false;controlsDrawn=0;
@@ -8343,8 +8358,11 @@ DECL_FUNCTION(void,GX2CopyColorBufferToScanBuffer,const GX2ColorBuffer* b,GX2Sca
     if(action==2||!menu)native::lastHDMapScanTick=0;
     else if(dst==GX2_SCAN_TARGET_DRC){
         const auto now=uint32_t(OSGetTime()),draw=native::hdMapDrawTick.load();
-        native::lastHDMapScanTick=draw&&draw==native::touchMapTick.load()&&
-            now-draw<=uint32_t(OSMillisecondsToTicks(150))?draw:0;
+        const auto retained=native::retainedHDMapDrawTick.load();
+        if(draw&&draw==native::touchMapTick.load()&&now-draw<=uint32_t(OSMillisecondsToTicks(150)))
+            native::lastHDMapScanTick=draw;
+        else if(!retained||now-retained>uint32_t(OSMillisecondsToTicks(150))||!native::wideZoomHoldAllowed())
+            native::lastHDMapScanTick=0;
     }
     if(native::enabled)native::scan(b,dst,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     real_GX2CopyColorBufferToScanBuffer(b,dst);
@@ -8693,6 +8711,7 @@ DECL_FUNCTION(void,GameSceneLayout,void* userPtr,int* step) {
             if(native::pad.swapped)native::routeTextPane=0;
             if(!native::pad.touchMapReady)native::touchMapTick=0;
             native::hdMapDrawTick=native::pad.touchMapReady&&native::pad.hdFresh?native::touchMapTick.load():0;
+            native::retainedHDMapDrawTick=native::pad.hdRetainedDrawn?uint32_t(OSGetTime()):0;
             if(!native::pad.frozenDrawn)native::frozenMapTick=0;
             if(native::pad.zoomHeld||(native::pad.seenBg&&!native::pad.touchMapReady&&!native::pad.swapped&&!native::pad.frozenDrawn))native::placeholderTick=uint32_t(OSGetTime());
             else native::placeholderTick=0;
