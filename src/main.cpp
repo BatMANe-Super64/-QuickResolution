@@ -538,8 +538,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    if(!colourFault && !colourActive) return true;
    // Classify each output independently before any writes. Unknown states
    // remain locked out; only stock or our last verified target is accepted.
+   const bool ownedMatrix=matrixActive, ownedLut=lutActive;
    bool matrixNeedsRestore=false, lutNeedsRestore=false;
-   for(unsigned b=0;b<2;b++){
+   if(ownedMatrix) for(unsigned b=0;b<2;b++){
      // HOME may reset individual matrix registers before the rest of the bank.
      // Accept only stable values individually identified as stock or our target.
      uint32_t snapshot[13]{};
@@ -552,9 +553,9 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
      for(unsigned i=0;i<13;i++) if(rd(matrixAddr(b,i))!=snapshot[i]) return false;
    }
    uint32_t check[384]{};
-   for(unsigned b=0;b<2;b++){
+   if(ownedLut) for(unsigned b=0;b<2;b++){
      if(!colourTransfer(b,check,false)) return false;
-     bool stock=true, owned=lutActive;
+     bool stock=true, owned=true;
      for(unsigned i=0;i<384;i++){
        unsigned j=i/3;
        stock=stock && check[i]==(((j==127?448u:512u)<<16)|(j*512u));
@@ -565,8 +566,8 @@ void OnFilterChanged(ConfigItemMultipleValues*,uint32_t value) { if(value<=24 &&
    }
    if(matrixNeedsRestore && !restoreMatrix()) {colourFault=true;return false;}
    if(lutNeedsRestore && !rollbackColour()) {colourFault=true;return false;}
-   if(!matrixMatch(matrixStock)){colourFault=true;return false;}
-   for(unsigned b=0;b<2;b++){
+   if(ownedMatrix && !matrixMatch(matrixStock)){colourFault=true;return false;}
+   if(ownedLut) for(unsigned b=0;b<2;b++){
      if(!colourTransfer(b,check,false)){colourFault=true;return false;}
      for(unsigned i=0;i<384;i++){
        unsigned j=i/3;
@@ -1443,8 +1444,16 @@ void ConfigMenuClosedCallback()
     else if(colourFault || colourActive){
         if(!foregroundOwned && !(ProcUIIsRunning() && ProcUIInForeground()))
             resolutionBlock="Resolution blocked: Colour foreground";
-        else if((colourFault || !restoreColour()) && !recoverColourAtForeground())
-            resolutionBlock="Resolution blocked: Colour recovery";
+        else if((colourFault || !restoreColour()) && !recoverColourAtForeground()){
+            // A different SD colour layout may not match our HD snapshot.
+            // Never write an unrecognized snapshot. Let the normal AVM HD
+            // mode change and relaunch reinitialize the display, then retry
+            // verified recovery on foreground acquisition.
+            if(!nativeHD(gCurrentResolution) && nativeHD(gPendingResolution)){
+                colourFault=true;
+                colourStatus="Colour: recovery deferred until HD";
+            }else resolutionBlock="Resolution blocked: Colour recovery";
+        }
     }
     if(!resolutionBlock){
         if(recoveryFailed) resolutionBlock="Resolution blocked: scaler recovery";
