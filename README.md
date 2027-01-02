@@ -45,7 +45,7 @@ Developed alongside full-range RGB output, the new cinematic collection focuses 
 | **Cinematic Final Deep II Rich** | Deep II with a stronger 15% saturation boost. |
 | **Cinematic Final Deep II Highlights** | Alternative cinematic tone curve emphasizing highlight depth. |
 
-All 38 previous colour settings are retained, bringing the development collection to **50 colour settings, including Stock**. Colour mastering can be combined with the existing spatial microcontrast and hardware scaling profiles.
+All previous colour settings are retained. Colour mastering can be combined with the existing spatial microcontrast and hardware scaling profiles.
 
 **Recommended starting point:** Full Range RGB with a matching display setting, Chroma Precision, Cinematic Final Deep II Neutral and Spatial Refined 36% where supported.
 
