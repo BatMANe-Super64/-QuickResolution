@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.88 — preserve the farthest HD map across the native breathing trough.
+// Super64 Sheikah Slate U v0.1.89 — publish completed HD maps at the native cache handoff and bound zoom latency.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.88");
+WUPS_PLUGIN_VERSION("0.1.89");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -396,7 +396,7 @@ struct alignas(64) HDTarget {
 static HDTarget hdTargets[hdTierCount]{};
 static unsigned hdFrameTier=0; // native render owner only
 static std::atomic<unsigned> hdCompletedTier{0};
-static bool hdBound=false,hdVP=false,hdSC=false,hdFault=false;
+static bool hdBound=false,hdVP=false,hdSC=false,hdFault=false,hdFrameCompleted=false;
 static uintptr_t hdFrameSource=0,hdPendingSource=0;
 static constexpr unsigned hdCacheColor=unsigned(GX2_INVALIDATE_MODE_COLOR_BUFFER),hdCacheTexture=unsigned(GX2_INVALIDATE_MODE_TEXTURE);
 static constexpr unsigned hdCacheBoth=hdCacheColor|hdCacheTexture;
@@ -2158,7 +2158,7 @@ static bool hdOwner() {
     return tid&&tid==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
 }
 static void hdBeginFrame() {
-    hdBound=hdVP=hdSC=hdFault=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
+    hdBound=hdVP=hdSC=hdFault=hdFrameCompleted=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
     // One tier per complete native TV layout, including all terrain/marker rebinds.
     hdFrameTier=0;
     if(!hdRequested||!markerFrame.eligible)hdReadySource=0;
@@ -2223,7 +2223,7 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
        sourceDesc.compMap!=0x00010205u)return b;
     const unsigned tier=0;
     if(!hdAllocate(tier,b,sourceDesc)){hdRequested=false;hdReadySource=0;hdMessage=2;return b;}
-    hdFrameTier=tier;hdFrameValid=false;
+    hdFrameTier=tier;hdFrameValid=false;hdFrameCompleted=false;
     hdFrameSource=image;hdPendingSource=0;hdCacheMask=0;hdBound=true;hdVP=hdSC=hdFault=false;
     return &hdTargets[hdFrameTier].color;
 }
@@ -2288,7 +2288,7 @@ static void hdCompleteCache(const GX2Texture& t) {
     if(mode!=hdCachePrevious){hdCachePrevious=mode;hdCacheNotice=mode;}
     const bool tierChanged=hdCompletedTier.exchange(hdFrameTier)!=hdFrameTier;
     if(hdReadySource.exchange(hdPendingSource)!=hdPendingSource||tierChanged)hdMessage=1;
-    hdFrameValid=true;
+    hdFrameValid=true;hdFrameCompleted=true;
     hdPendingSource=0;hdCacheMask=0;
 }
 static const GX2Texture* hdSampling(const GX2Texture& tex) {
@@ -3436,9 +3436,13 @@ static bool wideZoomHoldAllowed(){
            !(intent&&now-intent<=uint32_t(OSMillisecondsToTicks(4000)))&&
            !(interior&&now-interior<=uint32_t(OSMillisecondsToTicks(1500)));
 }
+static bool zoomTransitionActive(uint32_t now){
+    const auto transition=nativeZoomRefreshTick.load();
+    return transition&&now-transition<=uint32_t(OSMillisecondsToTicks(1200));
+}
 static unsigned zoomHoldMs(){
-    // At the farthest level, the native opacity trough can outlast a short
-    // texture-streaming handoff. Keep the deadline tied to real HD evidence.
+    // A zoom command must not inherit the long idle breathing hold.
+    if(zoomTransitionActive(uint32_t(OSGetTime())))return 450u;
     return terrainFileIntent.load()==0?3200u:1200u;
 }
 static bool holdZoomScan(uint32_t now){
@@ -3448,6 +3452,21 @@ static bool holdZoomScan(uint32_t now){
 static void previewFinishTV(const LayoutToken& token) {
     if(!token.previewTV||state!=recording||!previewMode.load()||lock.test_and_set())return;
     const auto tid=reinterpret_cast<uintptr_t>(OSGetCurrentThread());
+    // When the native final picture is skipped during breathing/zoom, the
+    // offscreen map can still have completed its native color + texture
+    // cache handoff. Publish that current render, not the last visible picture.
+    // No extra invalidate or draw: require both original cache operations.
+    if(token.markerTV&&previewMode.load()==textureRouteMode&&preview.owner==tid&&
+       preview.epoch==generation&&wideZoomHoldAllowed()&&hdOwner()&&markerFrame.eligible&&
+       markerFrame.map==watchedMap.load()&&markerFrame.placeholder==watchedIcon.load()&&
+       markerFrame.sourceImage==reinterpret_cast<uintptr_t>(sourceDesc.surface.image)&&
+       named(capturePane.load(),"P_MapCapture_00")){
+        if(!hdBound&&hdPendingSource==markerFrame.sourceImage&&hdPendingSource&&
+           (hdCacheMask&hdCacheBoth)==hdCacheBoth)hdCompleteCache(sourceDesc);
+        if(hdFrameCompleted&&hdFrameValid.load()&&hdReadySource.load()==markerFrame.sourceImage){
+            preview.captured=true;preview.sampledTier=hdCompletedTier.load();
+        }
+    }
     const bool sourceReady=previewMode.load()==textureRouteMode?preview.captured:
                            preview.map&&preview.icon&&preview.mapInfo&&preview.mapInfo==preview.iconInfo;
     if(liveRoute&&preview.owner==tid&&preview.epoch==generation) {
@@ -4308,9 +4327,7 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     if(hdSource&&!hdFrameValid.load()){
         routeSourceLock.clear();return fallback();
     }
-    const bool breathRetained=zoomGuard&&terrainFileIntent.load()==0&&hdSource&&
-        !visiblePane(published.pane)&&named(published.pane,"P_MapCapture_00");
-    const bool zoomRetained=zoomGuard&&(stale||ui.mapMode!=0||breathRetained)&&now>=published.tick&&
+    const bool zoomRetained=zoomGuard&&(stale||ui.mapMode!=0)&&now>=published.tick&&
         now-published.tick<=OSMillisecondsToTicks(zoomHoldMs())&&hdSource;
     if(now<published.tick||((stale||ui.mapMode!=0)&&!zoomRetained)){
         ++routeExpired;routeSourceLock.clear();return fallback();
@@ -4326,7 +4343,9 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     swapDesc=published.desc; // immutable descriptor from the completed TV ticket
     routeSourceLock.clear();
     // Fresh source identity and exact native picture; do not retain stale pointers on title/UI transitions.
-    if(!named(sourcePane,"P_MapCapture_00")||(!zoomRetained&&!visiblePane(sourcePane))||
+    // A fresh exact HD cache handoff is valid even while the native final
+    // picture is transparent; old coordinates still use the retained path.
+    if(!named(sourcePane,"P_MapCapture_00")||(!zoomRetained&&!visiblePane(sourcePane)&&!(zoomGuard&&hdSource))||
        previewMode.load()!=textureRouteMode||state!=recording) {
         ++routeIdentitySkip;return fallback();
     }
@@ -8315,7 +8334,13 @@ DECL_FUNCTION(uintptr_t,TerrainQualityName,uint32_t x,uint32_t y,int tier,void* 
        native::interiorScene.load()<2&&!native::preGameMirror.load()&&
        !native::loadingMirrorState.load()&&!native::configMenuOpen.load()){
         const auto tick=native::gameplaySourceTick.load(),now=uint32_t(OSGetTime());
-        if(tick&&now-tick<=uint32_t(OSMillisecondsToTicks(200))){
+        const auto request=native::nativeZoomRefreshTick.load(),lastHD=native::lastHDMapScanTick.load();
+        const bool transition=request&&now-request<=uint32_t(OSMillisecondsToTicks(1200))&&
+            lastHD&&now-lastHD<=uint32_t(OSMillisecondsToTicks(1600))&&
+            !native::retainedMenuButton.load()&&!native::fullMapTouchOwned();
+        // Keep the same resource family during the requested zoom handoff,
+        // even if one publication is absent while native tiles are streaming.
+        if((tick&&now-tick<=uint32_t(OSMillisecondsToTicks(200)))||transition){
             --tier;
         }
     }
