@@ -163,7 +163,6 @@ Your selections persist across game launches and reboots and are restored after 
 
 > **TV only · Requires 720p → 1080p scaling.** Set the Wii U’s TV output to **1080p**. Custom sharpness profiles apply when the TV scaler receives a 720p picture and scales it to 1080p. A native 1080p signal skips that step, so selecting 1080p alone doesn’t guarantee the filters will engage.
 
-Here’s every setting in Quick Menu order.
 
 | Sharpness profile | Description |
 | --- | --- |
