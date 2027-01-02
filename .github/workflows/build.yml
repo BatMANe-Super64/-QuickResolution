@@ -42,7 +42,7 @@ jobs:
         id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: QuickResolution-v2.2-rc2-build-${{ github.run_number }}
+          name: QuickResolution
           path: QuickResolution.wps
           if-no-files-found: error
           compression-level: 0
