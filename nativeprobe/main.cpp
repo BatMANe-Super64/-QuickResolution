@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.93 — protect both wide HD zooms throughout the native draw handoff.
+// Super64 Sheikah Slate U v0.1.94 — protect rapid zoom handoffs and start tracking on stable full-map frames.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.93");
+WUPS_PLUGIN_VERSION("0.1.94");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -375,7 +375,7 @@ struct ResolutionTrace {
 static ResolutionTrace resolutionTrace{};
 // Separate GPU allocation. The original game's 192x192 storage never grows.
 struct HDSize { unsigned width,height; };
-// Same native resolution. The second slot is allocated only at the two wide zooms.
+// Same native resolution. The second slot protects wide zooms and manual zoom transitions.
 static constexpr HDSize hdSizes[]={{854,480},{854,480}};
 static constexpr unsigned hdTierCount=sizeof(hdSizes)/sizeof(hdSizes[0]);
 static bool hdSupportedSize(unsigned width,unsigned height) {
@@ -396,7 +396,12 @@ struct alignas(64) HDTarget {
 static HDTarget hdTargets[hdTierCount]{};
 static std::atomic<bool> hdSlotReady[hdTierCount]{};
 static std::atomic<unsigned> hdPublishedSlot{hdTierCount},hdDrcReadSlot{hdTierCount};
-static bool wideZoomBuffering(){const int zoom=terrainFileIntent.load();return zoom>=0&&zoom<=1;}
+static bool wideZoomBuffering(){
+    const auto transition=nativeZoomRefreshTick.load();
+    const auto now=uint32_t(OSGetTime());
+    const int zoom=terrainFileIntent.load();
+    return (zoom>=0&&zoom<=1)||(transition&&now-transition<=uint32_t(OSMillisecondsToTicks(1200)));
+}
 static unsigned hdSlotFor(const GX2Texture& t){
     if(!t.surface.image||!hdSupportedSize(t.surface.width,t.surface.height))return hdTierCount;
     for(unsigned i=0;i<hdTierCount;++i)if(t.surface.image==hdTargets[i].texture.surface.image)return i;
@@ -1532,7 +1537,7 @@ static bool nativeZoomCommand(int direction,bool quiet=false,bool touchStep=fals
         // The resource-name hook is installed only after a fresh, verified live-map touch.
         // It runs before the native request manager allocates or opens the resource.
         installTerrainQualityHook();
-        terrainFileIntent=wanted;nativeZoomRefreshTick=uint32_t(OSGetTime());
+        nativeZoomRefreshTick=uint32_t(OSGetTime());terrainFileIntent=wanted;
     }else {nativeZoomRefreshTick=0;terrainFileIntent=-1;}
     reinterpret_cast<SetScale>(setter)(wanted,0);
     zoomManager=wanted==-1?0:manager;zoomExpected=wanted;
@@ -2239,13 +2244,13 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
         const auto displayed=hdPublishedSlot.load();
         tier=sameMap?hdFrameTier:(displayed<hdTierCount?1u-displayed:
             (hdFrameValid.load()?1u-hdCompletedTier.load():0u));
-        // If the optional extra allocation fails, keep the original HD path.
-        if(tier&&!hdAllocate(tier,b,sourceDesc))tier=0;
-        // If the prior DRC draw is still submitting commands, never overwrite
-        // its slot or the latest published slot. Let the original native pass
-        // run; the completed HD map remains available to the GamePad.
-        if(hdDrcReadSlot.load()==tier){hdFrameDeferred=true;return b;}
+        // An unavailable alternate slot must not fall back to overwriting a
+        // published HD texture. Defer only this native composite instead.
+        if((tier&&!hdAllocate(tier,b,sourceDesc))||tier==displayed){hdFrameDeferred=true;return b;}
     }
+    // A read claimed during a transition remains protected even when the
+    // zoom changes while the DRC is still submitting its native draw.
+    if(hdDrcReadSlot.load()==tier){hdFrameDeferred=true;return b;}
     if(!hdAllocate(tier,b,sourceDesc)){hdRequested=false;hdReadySource=0;hdMessage=2;return b;}
     hdFrameTier=tier;hdSlotReady[tier]=false;
     if(tier==hdCompletedTier.load())hdFrameValid=false;
@@ -5558,6 +5563,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         now-frame<uint32_t(OSMillisecondsToTicks(120))&&!liveSlate;
     if(!fullMap) {
         stockPanModeTick=0;
+        if(automatic&&stage<=2){autoRoute.entryFrame=0;autoRoute.entrySamples=0;autoRoute.entryStable=0;}
         if(stage>=2){
             if(!automatic){stopStockPan();return;}
             if(!autoRoute.missing)autoRoute.missing=now;
@@ -5567,7 +5573,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     }
     autoRoute.missing=0;
     if(!stockPanModeTick)stockPanModeTick=now;
-    if(now-stockPanModeTick<uint32_t(OSMillisecondsToTicks(300)))return;
+    if(!automatic&&now-stockPanModeTick<uint32_t(OSMillisecondsToTicks(300)))return;
     if(stage==1) {
         if(!stockPanReleased||(!automatic&&holding))return;
         stockPanState=2;stage=2;
@@ -5582,7 +5588,7 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
     if(!aim.valid) {
         // An opening frame may still be settling. Wait without injecting
         // movement; the overall bounded map-entry watchdog still applies.
-        if(automatic)return;
+        if(automatic){if(stage==2){autoRoute.entryFrame=0;autoRoute.entrySamples=0;autoRoute.entryStable=0;}return;}
         stopStockPan("Slate: cursor/target not verified; manual map remains available");return;
     }
     const float dx=aim.targetXY[0]-aim.cursorXY[0],dy=aim.targetXY[1]-aim.cursorXY[1];
@@ -5606,8 +5612,9 @@ static void serviceStockPan(VPADStatus& p,bool requestMinus) {
         g.entryFrame=sample;g.entryX=aim.targetXY[0];g.entryY=aim.targetXY[1];
         g.entryCursorX=aim.cursorXY[0];g.entryCursorY=aim.cursorXY[1];
         g.entryScale=aim.terrainScale;g.entryMarker=autoStockFrame.marker;
-        if(g.entrySamples<4||now-g.entryStable<uint32_t(OSMillisecondsToTicks(180))||
-           now-stockPanRequestTick<uint32_t(OSMillisecondsToTicks(850)))return;
+        // Begin as soon as three consecutive native samples agree; no fixed
+        // opening delay. Unstable or missing samples restart the entry gate.
+        if(g.entrySamples<3)return;
     }
     if(stage==2) {
         stockPanState=3;stockPanHoldTick=now;stockPanPulseMs=stockPanNeutralTick=0;
