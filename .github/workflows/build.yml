@@ -25,7 +25,7 @@ jobs:
 
       - name: Stamp exact build version
         run: |
-          version="v2.2-build-${GITHUB_RUN_NUMBER}"
+          version="v2.2.0-rc2-build-${GITHUB_RUN_NUMBER}"
           sed -i -E "s/WUPS_PLUGIN_VERSION\(\"[^\"]*\"\)/WUPS_PLUGIN_VERSION(\"$version\")/; s/\.name = \"Quick Resolution [^\"]*\"/.name = \"Quick Resolution $version\"/" src/main.cpp
           grep -F "WUPS_PLUGIN_VERSION(\"$version\")" src/main.cpp
           grep -F ".name = \"Quick Resolution $version\"" src/main.cpp
@@ -37,13 +37,13 @@ jobs:
             make
             test -s QuickResolution.wps
           '
-          mv QuickResolution.wps "QuickResolution-v2.2-build-${GITHUB_RUN_NUMBER}.wps"
+          mv QuickResolution.wps "QuickResolution-v2.2.0-rc2-build-${GITHUB_RUN_NUMBER}.wps"
 
       - name: Upload WPS artifact
         id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: QuickResolution-v2.2-build-${{ github.run_number }}
-          path: QuickResolution-v2.2-build-${{ github.run_number }}.wps
+          name: QuickResolution-v2.2.0-rc2-build-${{ github.run_number }}
+          path: QuickResolution-v2.2.0-rc2-build-${{ github.run_number }}.wps
           if-no-files-found: error
           compression-level: 0
