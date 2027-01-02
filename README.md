@@ -6,6 +6,53 @@ https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
 **0 extra shader passes. 0 extra draw calls for picture processing. 100 Percent WiiU.**
 
+## Full Range RGB, Chroma Precision and Cinematic Colour Mastering
+
+> **Development preview — v2.2 RC4.** The following features are available in the [Repaint development branch](https://github.com/BatMANe-Super64/-QuickResolution/tree/experiment/repaint-rc2). The stable release and the existing profile counts below may differ.
+
+### Full Range RGB (0–255)
+
+Quick Resolution enables full-range RGB HDMI output, using the complete 8-bit range from black (0) to white (255), rather than limited-range RGB (16–235). This provides a foundation for accurate black levels, clean tonal separation and cinematic colour mastering when the display is configured to match.
+
+Set your TV or monitor's HDMI black level / RGB range to Full or the appropriate automatic setting. A range mismatch can produce washed-out blacks or crushed shadow detail. Full-range RGB is not HDR and does not increase the game's internal rendering precision.
+
+### Chroma 4:4:4 Precision and Band Bypass
+
+Quick Resolution exposes additional controls in the Wii U's native display pipeline to reduce chroma subsampling and colour bleed. Fine coloured lettering, thin lines and contrasting texture edges benefit from improved colour separation.
+
+| Chroma setting | Description |
+| --- | --- |
+| Stock | Original display processing. |
+| Chroma Precision (Chroma 4:4:4) | Disables subsampling in the supported display-controller path to preserve chroma detail. |
+| Chroma Precision + Band Bypass | Adds a bypass of the supported band-processing path for further refinement of colour edges. |
+
+Chroma controls target supported 720p and 1080p TV paths. Band Bypass is dependent on the active raster and is not available on every path. The Quick Menu (TV + ZL) includes a Chroma row alongside Colour and Sharpness in the development build.
+
+### Cinematic Colour Mastering
+
+Developed alongside full-range RGB output, the new cinematic collection focuses on tonal depth, controlled saturation and the separation of shadows, midtones and highlights. Rather than simply increasing global contrast, these profiles use the Wii U's native colour matrices and tone curves to bring out existing scene detail and preserve the artistic character of the image.
+
+| New cinematic colour profile | Description |
+| --- | --- |
+| **Cinematic Tonal Depth** | Refined tonal separation across the image. |
+| **Cinematic Highlight Depth** | Emphasizes upper-midtones and highlight definition. |
+| **Cinematic Shadow Depth** | Emphasizes shadow and darker tonal separation. |
+| **Cinematic Combined Depth** | Combines shadow and highlight depth into a single grade. |
+| **Cinematic Final Depth** | Refined overall cinematic tonal balance. |
+| **Cinematic Final Deep** | Deeper midtones and a richer tonal foundation. |
+| **Cinematic Final Deep II** | Further refinement of the deep cinematic tone curve. |
+| **Cinematic Final Deep II Colour** | Combines the Deep II tone curve with the Cinematic Detail colour matrix. |
+| **Cinematic Final Deep II Neutral** | Deep II with a neutral, luma-weighted 10% saturation boost. |
+| **Cinematic Final Deep II Gentle** | Deep II with a restrained 5% saturation boost. |
+| **Cinematic Final Deep II Rich** | Deep II with a stronger 15% saturation boost. |
+| **Cinematic Final Deep II Highlights** | Alternative cinematic tone curve emphasizing highlight depth. |
+
+All 38 previous colour settings are retained, bringing the development collection to **50 colour settings, including Stock**. Colour mastering can be combined with the existing spatial microcontrast and hardware scaling profiles.
+
+**Recommended starting point:** Full Range RGB with a matching display setting, Chroma Precision, Cinematic Final Deep II Neutral and Spatial Refined 36% where supported.
+
+These enhancements operate in the native display pipeline, with **0 additional image-processing shader passes and 0 additional draw calls**. They do not change the game's rendering resolution or texture assets.
+
 ### Colour and spatial microcontrast
 
 **Richer colour. Clearer textures. Wii U hardware unleashed.**
