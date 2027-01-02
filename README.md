@@ -8,8 +8,6 @@ https://github.com/user-attachments/assets/91b0164f-b993-4523-ae0b-2cff7a457541
 
 ## Full Range RGB, Chroma Precision and Cinematic Colour Mastering
 
-> **Development preview — v2.2 RC4.** The following features are available in the [Repaint development branch](https://github.com/BatMANe-Super64/-QuickResolution/tree/experiment/repaint-rc2). The stable release and the existing profile counts below may differ.
-
 ### Full Range RGB (0–255)
 
 Quick Resolution enables full-range RGB HDMI output, using the complete 8-bit range from black (0) to white (255), rather than limited-range RGB (16–235). This provides a foundation for accurate black levels, clean tonal separation and cinematic colour mastering when the display is configured to match.
