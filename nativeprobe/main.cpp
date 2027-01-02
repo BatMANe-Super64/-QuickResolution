@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.89 — publish completed HD maps at the native cache handoff and bound zoom latency.
+// Super64 Sheikah Slate U v0.1.90 — suppress the native placeholder during B-cancel return.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.89");
+WUPS_PLUGIN_VERSION("0.1.90");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -84,7 +84,7 @@ static std::atomic<bool> proQueryActive{false};
 static std::atomic<unsigned> proQueryHits{0},proQueryOverrides{0};
 static constexpr uintptr_t proQuerySite=0x02EA3F34u,proQueryCall=0x02F60244u;
 static std::atomic<uintptr_t> autoProbeCaller{0};
-static std::atomic<uint32_t> autoMapTick{0},autoCheckTick{0},preGameHoldTick{0},placeholderTick{0};
+static std::atomic<uint32_t> autoMapTick{0},autoCheckTick{0},preGameHoldTick{0},placeholderTick{0},cancelReturnTick{0};
 static bool diagTried=false,diagReady=false,targetTried=false,targetReady=false,geoHooksTried=false;
 static unsigned geoHooksMask=0;
 static std::atomic_flag lock=ATOMIC_FLAG_INIT;
@@ -5080,6 +5080,15 @@ static unsigned cameraScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst,uint3
     }
     return 0;
 }
+// Visual-only grace for an actual B edge on a recently presented Slate surface.
+ // B itself and all native menu/input transitions are forwarded unchanged.
+static bool holdCancelReturn(uint32_t now){
+    const auto t=cancelReturnTick.load();
+    return t&&now-t<=uint32_t(OSMillisecondsToTicks(350))&&
+        enabled&&liveRoute&&state==recording&&slateWanted.load()&&
+        !preGameMirror.load()&&!loadingMirrorState.load()&&!configMenuOpen.load()&&
+        !cameraMirrorReceiver.load()&&!directRequestEpoch.load();
+}
 static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
     if(!menuMirrorReady.load(std::memory_order_relaxed)||!enabled||!slateWanted.load()||
        (!preGameMirror.load()&&(!liveRoute||state!=recording))||loadingMirrorState.load(std::memory_order_relaxed)){
@@ -5130,6 +5139,10 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
             (!gameplaySource||inventoryIntent);
         if(mapMenu||inventoryIntent||retainedMenuButton.load())frozenScanTick=0;
         else if(holdFrozenScan(now)){menuCopyTick=0;return 0;}
+        // No native map or inventory is being mirrored in this return frame.
+        // Keep the prior GamePad scan rather than substituting a gameplay TV
+        // frame in place of the transient Tap-to-play placeholder.
+        if(!mapMenu&&!liveInventory&&holdCancelReturn(now))return 0;
         if(!mapMenu&&!liveInventory&&!inventoryIntent&&!retainedMenuButton.load()&&
            !touchMapTick.load()&&holdZoomScan(now)){menuCopyTick=0;return 0;}
         if((!mapMenu&&!fallback&&!liveInventory)||!b||!b->surface.image||
@@ -5163,6 +5176,7 @@ static unsigned menuScanAction(const GX2ColorBuffer* b,GX2ScanTarget dst) {
             frozenScanTick=now;menuCopyTick=0;return 0;
         }
         if(holdFrozenScan(now))return 1;
+        if(holdCancelReturn(now))return 1;
         return copied&&now-copied<=uint32_t(OSMillisecondsToTicks(150))?1u:0u;
     }
     return 0;
@@ -8028,12 +8042,12 @@ static void deactivateSlate() {
             stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
             touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
             hdRequested=false;hdReadySource=0;hdFrameValid=false;markerTrial=false;previewMode=0;state=stopping;
-            activationNotice=false;preGameMirror=false;placeholderTick=0;
+            activationNotice=false;preGameMirror=false;placeholderTick=0;cancelReturnTick=0;
  }
 static void serviceDefaultSlate() {
     if(configMenuOpen.load())return;
     if(!slateWanted.load()){
-        preGameMirror=false;preGameHoldTick=0;placeholderTick=0;
+        preGameMirror=false;preGameHoldTick=0;placeholderTick=0;cancelReturnTick=0;
         if(state==recording&&liveRoute)deactivateSlate();
         return;
     }
@@ -8221,7 +8235,7 @@ static void slateConfigClose(){
 static void finish() {
     finishSlatePreferences();
     stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
-    preGameMirror=false;activationNotice=false;placeholderTick=0;autoProbeCaller=0;
+    preGameMirror=false;activationNotice=false;placeholderTick=0;cancelReturnTick=0;autoProbeCaller=0;
     pinTouchRoot=0;liveSelectorPhase=0;selectorOverlayArmed=false;selectorOverlaySeen=false;selectorOverlayReadyTick=0;mapEditProbePhase=0;travelTraceState=0;resolutionState=0;promptState=0;prepareEpoch=0;promptFadeTick=0;promptCancelTick=0;hdRequested=false;hdReadySource=0;hdFrameValid=false;
     enabled=false;previewMode=0;markerTrial=false;touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
     remove();
@@ -8259,7 +8273,7 @@ ON_APPLICATION_START() {
     session=true;
     slateWanted=configuredSlate.load();configMenuOpen=false;configInputResume=false;stockInputUntilSlate=false;preGameMirror=false;activationNotice=false;launchNoticeShown=false;
     proQueryHits=0;proQueryOverrides=0;autoVisibleScreen=0;autoVisibleTick=0;autoVisibleStarts=0;
-    autoProbeCaller=0;autoMapTick=0;autoCheckTick=0;preGameHoldTick=0;placeholderTick=0;interiorScene=0;interiorNotice=0;
+    autoProbeCaller=0;autoMapTick=0;autoCheckTick=0;preGameHoldTick=0;placeholderTick=0;cancelReturnTick=0;interiorScene=0;interiorNotice=0;
     verified=false;
     titleID=unsigned(id);
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
@@ -8551,6 +8565,14 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     const uint32_t held=p.hold|p.trigger;
     const bool tv=held&VPAD_BUTTON_TV;
     if(!tv&&(p.trigger&(VPAD_BUTTON_B|VPAD_BUTTON_PLUS|VPAD_BUTTON_MINUS))){
+        if(p.trigger&(VPAD_BUTTON_PLUS|VPAD_BUTTON_MINUS))cancelReturnTick=0;
+        else if(slateWanted.load()&&liveRoute&&state==recording&&!preGameMirror.load()&&
+                !loadingMirrorState.load()&&!configMenuOpen.load()){
+            const auto now=uint32_t(OSGetTime());
+            const auto map=touchMapTick.load(),copy=menuCopyTick.load(),frozen=frozenScanTick.load(),hd=lastHDMapScanTick.load();
+            const auto recent=[now](uint32_t tick){return tick&&now-tick<=uint32_t(OSMillisecondsToTicks(180));};
+            if(recent(map)||recent(copy)||recent(frozen)||recent(hd))cancelReturnTick=now;
+        }
         stopCameraMirror();resetRuneEffect(true);
         if(p.trigger&(VPAD_BUTTON_PLUS|VPAD_BUTTON_MINUS))runeSelectionTrusted=false;
     }
@@ -8704,6 +8726,7 @@ DECL_FUNCTION(int32_t,VPADRead,VPADChan chan,VPADStatus* buffers,uint32_t count,
     // releases our own press.
     if(!((buffers[0].hold|buffers[0].trigger)&VPAD_BUTTON_MINUS)) {
         if(requestMinus) {
+            cancelReturnTick=0;
             if(liveSelectorPhase.load()==3){
                 cancelWorldOpenZoom();fullMapCancelOwner=false;menuAimActive=false;
                 retainedMenuButton=VPAD_BUTTON_MINUS;interiorMenuTick=uint32_t(OSGetTime());
