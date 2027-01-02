@@ -1,4 +1,4 @@
-// Super64 Sheikah Slate U v0.1.92 — protect the completed farthest HD map while rendering the next.
+// Super64 Sheikah Slate U v0.1.93 — protect both wide HD zooms throughout the native draw handoff.
 // Wii U v208 address references:
 // Cemu graphic packs / BreathOfTheWild / Graphics / patch_GUIAspectRatio.asm
 // WiiXLaunch BOTW / gui/map_layer.hpp and game/map.hpp.
@@ -50,7 +50,7 @@
 WUPS_PLUGIN_NAME("Sheikah Slate U");
 WUPS_USE_STORAGE("super64_sheikah_slate_u");
 WUPS_PLUGIN_DESCRIPTION("Live GamePad map, touchscreen inventory, fast travel and Pro HUD");
-WUPS_PLUGIN_VERSION("0.1.92");
+WUPS_PLUGIN_VERSION("0.1.93");
 WUPS_PLUGIN_AUTHOR("Super64");
 WUPS_PLUGIN_LICENSE("GPL-3.0");
 WUPS_USE_WUT_DEVOPTAB();
@@ -375,7 +375,7 @@ struct ResolutionTrace {
 static ResolutionTrace resolutionTrace{};
 // Separate GPU allocation. The original game's 192x192 storage never grows.
 struct HDSize { unsigned width,height; };
-// Same native resolution. The second slot is allocated only at the farthest zoom.
+// Same native resolution. The second slot is allocated only at the two wide zooms.
 static constexpr HDSize hdSizes[]={{854,480},{854,480}};
 static constexpr unsigned hdTierCount=sizeof(hdSizes)/sizeof(hdSizes[0]);
 static bool hdSupportedSize(unsigned width,unsigned height) {
@@ -395,7 +395,8 @@ struct alignas(64) HDTarget {
 // any texture still referenced by queued native rendering or the retained shrine map.
 static HDTarget hdTargets[hdTierCount]{};
 static std::atomic<bool> hdSlotReady[hdTierCount]{};
-static std::atomic<unsigned> hdPublishedSlot{hdTierCount};
+static std::atomic<unsigned> hdPublishedSlot{hdTierCount},hdDrcReadSlot{hdTierCount};
+static bool wideZoomBuffering(){const int zoom=terrainFileIntent.load();return zoom>=0&&zoom<=1;}
 static unsigned hdSlotFor(const GX2Texture& t){
     if(!t.surface.image||!hdSupportedSize(t.surface.width,t.surface.height))return hdTierCount;
     for(unsigned i=0;i<hdTierCount;++i)if(t.surface.image==hdTargets[i].texture.surface.image)return i;
@@ -406,7 +407,7 @@ static bool hdTextureReady(const GX2Texture& t){
 }
 static unsigned hdFrameTier=0; // native render owner only
 static std::atomic<unsigned> hdCompletedTier{0};
-static bool hdBound=false,hdVP=false,hdSC=false,hdFault=false,hdFrameCompleted=false;
+static bool hdBound=false,hdVP=false,hdSC=false,hdFault=false,hdFrameCompleted=false,hdFrameDeferred=false;
 static uintptr_t hdFrameSource=0,hdPendingSource=0;
 static constexpr unsigned hdCacheColor=unsigned(GX2_INVALIDATE_MODE_COLOR_BUFFER),hdCacheTexture=unsigned(GX2_INVALIDATE_MODE_TEXTURE);
 static constexpr unsigned hdCacheBoth=hdCacheColor|hdCacheTexture;
@@ -2168,7 +2169,7 @@ static bool hdOwner() {
     return tid&&tid==reinterpret_cast<uintptr_t>(OSGetCurrentThread());
 }
 static void hdBeginFrame() {
-    hdBound=hdVP=hdSC=hdFault=hdFrameCompleted=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
+    hdBound=hdVP=hdSC=hdFault=hdFrameCompleted=hdFrameDeferred=false;hdFrameSource=hdPendingSource=0;hdCacheMask=0;
     // One tier per complete native TV layout, including all terrain/marker rebinds.
     hdFrameTier=0;
     if(!hdRequested||!markerFrame.eligible)hdReadySource=0;
@@ -2232,7 +2233,7 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
        b->viewMip||b->viewFirstSlice||b->viewNumSlices!=1||b->aaBuffer||b->aaSize||
        sourceDesc.compMap!=0x00010205u)return b;
     unsigned tier=0;
-    if(terrainFileIntent.load()==0){
+    if(wideZoomBuffering()){
         // A repeated bind remains in the same native composite. A new
         // composite writes the other slot, never the published DRC texture.
         const auto displayed=hdPublishedSlot.load();
@@ -2240,6 +2241,10 @@ static const GX2ColorBuffer* hdChooseColor(const GX2ColorBuffer* b,unsigned slot
             (hdFrameValid.load()?1u-hdCompletedTier.load():0u));
         // If the optional extra allocation fails, keep the original HD path.
         if(tier&&!hdAllocate(tier,b,sourceDesc))tier=0;
+        // If the prior DRC draw is still submitting commands, never overwrite
+        // its slot or the latest published slot. Let the original native pass
+        // run; the completed HD map remains available to the GamePad.
+        if(hdDrcReadSlot.load()==tier){hdFrameDeferred=true;return b;}
     }
     if(!hdAllocate(tier,b,sourceDesc)){hdRequested=false;hdReadySource=0;hdMessage=2;return b;}
     hdFrameTier=tier;hdSlotReady[tier]=false;
@@ -2314,7 +2319,7 @@ static void hdCompleteCache(const GX2Texture& t) {
 }
 static const GX2Texture* hdSampling(const GX2Texture& tex) {
     if(interiorScene.load()>=2||!hdRequested.load()||!hdFrameValid.load()||hdReadySource.load()!=reinterpret_cast<uintptr_t>(tex.surface.image)||!hdStockSurface(tex.surface)||tex.compMap!=0x00010205u)return nullptr;
-    if(terrainFileIntent.load()==0&&hdFrameSource&&!hdFrameCompleted)return nullptr;
+    if(hdFrameDeferred||(hdFrameSource&&!hdFrameCompleted))return nullptr;
     const auto tier=hdCompletedTier.load();
     return tier<hdTierCount&&hdSlotReady[tier].load()?&hdTargets[tier].texture:nullptr;
 }
@@ -3512,7 +3517,7 @@ static void previewFinishTV(const LayoutToken& token) {
                            preview.map&&preview.icon&&preview.mapInfo&&preview.mapInfo==preview.iconInfo;
     if(liveRoute&&preview.owner==tid&&preview.epoch==generation) {
         if(sourceReady)sourceMisses=0;
-        else if(terrainFileIntent.load()==0&&holdZoomScan(uint32_t(OSGetTime()))){sourceMisses=0;}
+        else if(wideZoomBuffering()&&holdZoomScan(uint32_t(OSGetTime()))){sourceMisses=0;}
         else if(++sourceMisses>=4){capturePane=0;traceFrames=0;sourceMisses=0;}
     }
     if(state==recording&&preview.owner==tid&&preview.epoch==generation&&sourceReady) {
@@ -4376,19 +4381,20 @@ static bool prepareSwap(void* p,void* drawInfo,uintptr_t caller) {
     if(published.map!=ui.map.ptr||published.icon!=ui.icon.ptr) {
         ++routeIdentitySkip;routeSourceLock.clear();return fallback();
     }
-    if(zoomRetained&&terrainFileIntent.load()!=0&&holdZoomScan(uint32_t(now))){
+    if(zoomRetained&&!wideZoomBuffering()&&holdZoomScan(uint32_t(now))){
         routeSourceLock.clear();pad.zoomHeld=true;return false;
     }
     const uintptr_t sourcePane=published.pane;
     const unsigned serial=published.serial;
     swapDesc=published.desc; // immutable descriptor from the completed TV ticket
+    if(wideZoomBuffering()&&hdSource)hdDrcReadSlot=hdSlotFor(swapDesc);
     routeSourceLock.clear();
     // Fresh source identity and exact native picture; do not retain stale pointers on title/UI transitions.
     // A fresh exact HD cache handoff is valid even while the native final
     // picture is transparent; old coordinates still use the retained path.
     if(!named(sourcePane,"P_MapCapture_00")||(!zoomRetained&&!visiblePane(sourcePane)&&!(zoomGuard&&hdSource))||
        previewMode.load()!=textureRouteMode||state!=recording) {
-        ++routeIdentitySkip;return fallback();
+        hdDrcReadSlot=hdTierCount;++routeIdentitySkip;return fallback();
     }
     if(serial==lastUsedSerial)++routeReuse;
     lastUsedSerial=serial;
@@ -4439,7 +4445,7 @@ static void finishSwap(void* drawInfo) {
             else if(pad.zoomHeld){
                 // A completed HD texture was actually bound. Resubmit via the
                 // ordinary native scan instead of leaving alternating scan buffers stale.
-                pad.hdRetainedDrawn=terrainFileIntent.load()==0&&hdTextureReady(swapDesc);
+                pad.hdRetainedDrawn=wideZoomBuffering()&&hdTextureReady(swapDesc);
             }
             else if(pad.frozen){pad.frozenDrawn=true;frozenMapTick=uint32_t(OSGetTime());if(!frozenNoticeShown.exchange(true))frozenNoticePending=true;}
             else {
@@ -4451,6 +4457,7 @@ static void finishSwap(void* drawInfo) {
             }
         }
     }
+    hdDrcReadSlot=hdTierCount;
 }
 static SelectorOverlayTicket takeSelectorOverlay(){
     const auto tid=routeDrcOwner.load();
@@ -8081,7 +8088,7 @@ static void deactivateSlate() {
                 debugNote("Native scale could not be restored; game owns it or flag unavailable",3.0f);
             stopLoadingMirror();loadingMirrorReady=false;menuMirrorReady=false;menuFrameTick=0;menuCopyTick=0;clearInventoryMirror();
             touchZoomEnabled=false;touchMapTick=0;gameplaySourceTick=0;hdMapDrawTick=0;lastHDMapScanTick=0;retainedHDMapDrawTick=0;frozenMapTick=0;frozenScanTick=0;interiorMenuTick=0;retainedMenuButton=0;visualControls=false;clearIconTouch();
-            hdRequested=false;hdReadySource=0;hdFrameValid=false;hdPublishedSlot=hdTierCount;for(auto& ready:hdSlotReady)ready=false;markerTrial=false;previewMode=0;state=stopping;
+            hdRequested=false;hdReadySource=0;hdFrameValid=false;hdPublishedSlot=hdDrcReadSlot=hdTierCount;for(auto& ready:hdSlotReady)ready=false;markerTrial=false;previewMode=0;state=stopping;
             activationNotice=false;preGameMirror=false;placeholderTick=0;cancelReturnTick=0;
  }
 static void serviceDefaultSlate() {
@@ -8319,7 +8326,7 @@ ON_APPLICATION_START() {
     notifyReady=NotificationModule_InitLibrary()==NOTIFICATION_MODULE_RESULT_SUCCESS;
     if(!install()){debugNote("Native Map: hook setup failed");finish();return;}
     state=idle;message=0;latched=0;liveRoute=false;
-    hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;hdPublishedSlot=hdTierCount;for(auto& ready:hdSlotReady)ready=false;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
+    hdRequested=false;hdReadySource=0;hdFrameValid=false;hdCompletedTier=0;hdFrameTier=0;hdPublishedSlot=hdDrcReadSlot=hdTierCount;for(auto& ready:hdSlotReady)ready=false;frozenNoticeShown=false;frozenNoticePending=false;hdMessage=0;hdCacheNotice=0;hdCachePrevious=0;
     resolutionState=0;resolutionMessage=0;resolutionDrain=0;resolutionHooks=0;resolutionHooksTried=false;
     markerTrial=false;markerDone=false;markerCache={};navigationCache={};navigationMoveFault=false;
     stampProbePhase=StampIdle;stampProbeStablePhase=StampIdle;geoMessage=0;zoomManager=0;zoomExpected=-1;nativeZoomRefreshTick=0;zoomGate.clear();
